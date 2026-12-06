@@ -4,10 +4,12 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -18,9 +20,11 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
@@ -87,8 +91,7 @@ fun CloudScreen(
     val selectedPage = page.coerceIn(0, 1)
     val backdrop = LocalBarBackdrop.current?.rawBackdrop
     val restingBackdrop = rememberLayerBackdrop()
-    var draft by remember(state.profile.repository, state.profile.branch, state.profile.directory,
-        state.profile.uploadBlacklist, state.profile.commitName, state.profile.commitEmail) { mutableStateOf(state.profile) }
+    val profile = state.profile
     var downloadToken by remember { mutableStateOf("") }
     var uploadToken by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<DownloadTask?>(null) }
@@ -96,15 +99,12 @@ fun CloudScreen(
     var conflictConfirmed by remember(state.upload) { mutableStateOf(false) }
     val enabled = (if (selectedPage == 0) state.downloadConfigurationReady else state.configurationReady) && !state.loading && !state.busy
     val targetSelected = state.profile.targetTree.isNotEmpty()
-    val dirty = draft.repository != state.profile.repository || draft.branch != state.profile.branch ||
-        draft.directory != state.profile.directory || draft.uploadBlacklist != state.profile.uploadBlacklist ||
-        draft.commitName != state.profile.commitName || draft.commitEmail != state.profile.commitEmail
-    val blacklistError = remember(draft.uploadBlacklist) {
-        try { UploadBlacklist.compile(draft.uploadBlacklist); null }
+    val blacklistError = remember(profile.uploadBlacklist) {
+        try { UploadBlacklist.compile(profile.uploadBlacklist); null }
         catch (error: IllegalArgumentException) { error.message }
     }
-    val commitIdentityError = remember(draft.commitName, draft.commitEmail) {
-        try { draft.commitIdentity(); null }
+    val commitIdentityError = remember(profile.commitName, profile.commitEmail) {
+        try { profile.commitIdentity(); null }
         catch (error: IllegalArgumentException) { error.message }
     }
     val context = LocalContext.current
@@ -154,7 +154,7 @@ fun CloudScreen(
         },
     ) {
         key(selectedPage) {
-            CloudPanel("GitHub Token", topPadding = 3.dp, bottomPadding = if (selectedPage == 0) 0.dp else 6.dp) {
+            CloudPanel("GitHub Token", topPadding = 14.dp, bottomPadding = if (selectedPage == 0) 0.dp else 6.dp) {
                 CloudField("", if (selectedPage == 0) downloadToken else uploadToken,
                     state.configurationLoaded && !state.busy, secret = true,
                     description = if (selectedPage == 0) "下载 Token输入" else "上传 Token输入") { value ->
@@ -212,35 +212,51 @@ fun CloudScreen(
             }
         } else {
             CloudBusyLine(state, viewModel)
-            CloudPanel("Sync", trailingAction = {
-                IconButton(onClick = { commitIdentityExpanded = !commitIdentityExpanded },
-                    modifier = Modifier.size(32.dp).semantics {
-                        contentDescription = if (commitIdentityExpanded) "收起提交身份" else "展开提交身份"
-                        stateDescription = if (commitIdentityExpanded) "已展开" else "已收起"
-                    }) {
+            CloudPanel("Sync", animateContent = true, trailingAction = {
+                val interaction = remember { MutableInteractionSource() }
+                val pressed by interaction.collectIsPressedAsState()
+                val scale by animateFloatAsState(if (pressed) 0.85f else 1f, label = "commitIdentityPress")
+                Box(Modifier.size(32.dp).clickable(
+                    interactionSource = interaction, indication = null, role = Role.Button,
+                    onClick = { commitIdentityExpanded = !commitIdentityExpanded },
+                ).semantics {
+                    contentDescription = if (commitIdentityExpanded) "收起提交身份" else "展开提交身份"
+                    stateDescription = if (commitIdentityExpanded) "已展开" else "已收起"
+                }, contentAlignment = Alignment.Center) {
                     Icon(MiuixIcons.Symbol.ExpandMore1.toImageVector(weight = SymbolWeights.Demibold), null,
-                        Modifier.size(24.dp), tint = if (commitIdentityExpanded) DictTheme.palette.accent
+                        Modifier.size(24.dp).scale(scale), tint = if (commitIdentityExpanded) DictTheme.palette.accent
                         else if (DictTheme.palette.isDark) Color.White else Color.Black)
                 }
             }) {
-                CloudField("仓库（owner/repo）", draft.repository, enabled) { draft = draft.copy(repository = it) }
-                CloudField("分支（留空使用默认）", draft.branch, enabled) { draft = draft.copy(branch = it) }
-                CloudField("仓库目录", draft.directory, enabled) { draft = draft.copy(directory = it) }
-                CloudField("上传黑名单（正则表达式）", draft.uploadBlacklist, enabled,
-                    description = "上传黑名单", singleLine = false) { draft = draft.copy(uploadBlacklist = it) }
+                CloudField("仓库（owner/repo）", profile.repository, enabled) { value ->
+                    viewModel.updateUploadProfile { it.copy(repository = value) }
+                }
+                CloudField("分支（留空使用默认）", profile.branch, enabled) { value ->
+                    viewModel.updateUploadProfile { it.copy(branch = value) }
+                }
+                CloudField("仓库目录", profile.directory, enabled) { value ->
+                    viewModel.updateUploadProfile { it.copy(directory = value) }
+                }
+                CloudField("上传黑名单（正则表达式）", profile.uploadBlacklist, enabled,
+                    description = "上传黑名单", singleLine = false) { value ->
+                    viewModel.updateUploadProfile { it.copy(uploadBlacklist = value) }
+                }
                 blacklistError?.let { CloudHint(it) }
                 if (commitIdentityExpanded) {
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         CloudHint("提交身份")
-                        CloudField("名称", draft.commitName, enabled, description = "提交身份名称") { draft = draft.copy(commitName = it) }
-                        CloudField("邮箱", draft.commitEmail, enabled, description = "提交身份邮箱") { draft = draft.copy(commitEmail = it) }
+                        CloudField("名称", profile.commitName, enabled, description = "提交身份名称") { value ->
+                            viewModel.updateUploadProfile { it.copy(commitName = value) }
+                        }
+                        CloudField("邮箱", profile.commitEmail, enabled, description = "提交身份邮箱") { value ->
+                            viewModel.updateUploadProfile { it.copy(commitEmail = value) }
+                        }
                         CloudHint("名称和邮箱均留空时使用默认 GitHub bot 身份；仅控制提交信息，不改变 Token 权限。")
                     }
                 }
                 commitIdentityError?.let { CloudHint(it) }
                 if (state.profile.sourceTree.isNotEmpty()) CloudHint("已选择本地文件夹")
-                if (dirty) CloudAction("保存上传配置", enabled && blacklistError == null && commitIdentityError == null) { viewModel.saveProfile(draft) }
-                TextButton("上传", enabled = enabled && !dirty && state.tokenSaved && blacklistError == null && commitIdentityError == null,
+                TextButton("上传", enabled = enabled && state.tokenSaved && blacklistError == null && commitIdentityError == null,
                     onClick = viewModel::prepareUpload, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
             }
         }
@@ -436,10 +452,11 @@ private fun CloudBusyLine(state: CloudUiState, viewModel: CloudViewModel) {
 }
 
 @Composable
-private fun CloudPanel(title: String, topPadding: Dp = 6.dp, bottomPadding: Dp = 6.dp,
+private fun CloudPanel(title: String, topPadding: Dp = 6.dp, bottomPadding: Dp = 6.dp, animateContent: Boolean = false,
     trailingAction: (@Composable () -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
     DictCard(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = topPadding, bottom = bottomPadding)) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.fillMaxWidth().then(if (animateContent) Modifier.animateContentSize() else Modifier)
+            .padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (trailingAction == null) {
                 Text(title, color = DictTheme.palette.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
             } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

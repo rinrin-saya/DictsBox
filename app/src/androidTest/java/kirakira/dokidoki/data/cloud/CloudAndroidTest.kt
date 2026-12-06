@@ -141,6 +141,77 @@ class CloudAndroidTest {
         assertEquals(token, saved().token); assertEquals("sample-download-only", saved().downloadToken)
     }
 
+    @Test fun rapidUploadFieldEditsPersistRawValuesWithoutLosingTokensDownloadsOrBaseline() {
+        val before = CloudProfile(repository = "owner/repo", sourceTree = "content://sample/tree/source",
+            targetTree = "content://sample/tree/target", lastTarget = "kept-target", lastCommit = "1".repeat(40),
+            downloadTasks = listOf(DownloadTask("upload-kept-download", url = "https://example.com/kept.yaml")))
+        val downloadToken = "sample-upload-edit-download-token"
+        CloudPreferences(context).save(before, token, downloadToken)
+        val vm = model()
+        val expected = before.copy(repository = " owner/repo-5 ", branch = " feature/edit-5 ", directory = " scheme-5 ",
+            uploadBlacklist = "# edit 5\n^private/", commitName = " Fixture Author 5 ", commitEmail = " fixture5@example.com ")
+        main {
+            // One main-thread turn: each field must merge into the latest configuration, not a stale UI capture.
+            repeat(6) { index ->
+                vm.updateUploadProfile { it.copy(repository = " owner/repo-$index ") }
+                vm.updateUploadProfile { it.copy(branch = " feature/edit-$index ") }
+                vm.updateUploadProfile { it.copy(directory = " scheme-$index ") }
+                vm.updateUploadProfile { it.copy(uploadBlacklist = "# edit $index\n^private/") }
+                vm.updateUploadProfile { it.copy(commitName = " Fixture Author $index ") }
+                vm.updateUploadProfile { it.copy(commitEmail = " fixture$index@example.com ") }
+            }
+            assertEquals(expected, vm.state.value.profile)
+            owners.single().clear() // Final drain must not wait for the debounce timer or another UI frame.
+        }
+        await("latest raw upload edits survive immediate close") {
+            !vm.state.value.saving && runCatching { saved().let {
+                it.profile == expected && it.token == token && it.downloadToken == downloadToken
+            } }.getOrDefault(false)
+        }
+        assertEquals(expected, model().state.value.profile)
+        assertFalse(file.readText().contains(token)); assertFalse(file.readText().contains(downloadToken))
+    }
+
+    @Test fun incompleteUploadEditsAutosaveAndReloadButCannotReachSourceAccess() {
+        CloudPreferences(context).save(CloudProfile(sourceTree = "content://invalid-test-provider/tree/source"), token)
+        val vm = model()
+        main {
+            vm.updateUploadProfile { it.copy(uploadBlacklist = "[") }
+            vm.updateUploadProfile { it.copy(commitEmail = "") }
+        }
+        // No explicit flush: prove that editing itself schedules persistence, even for unfinished input.
+        await("incomplete upload text automatically saved") {
+            !vm.state.value.saving && runCatching { saved().profile.let {
+                it.uploadBlacklist == "[" && it.commitEmail.isEmpty()
+            } }.getOrDefault(false)
+        }
+        assertNull(vm.state.value.error)
+        val reloaded = model()
+        assertEquals("[", reloaded.state.value.profile.uploadBlacklist)
+        assertEquals("", reloaded.state.value.profile.commitEmail)
+        main { reloaded.prepareUpload() }
+        await("unfinished identity blocks before invalid source access") {
+            !reloaded.state.value.busy && reloaded.state.value.error != null
+        }
+        assertTrue(reloaded.state.value.error.orEmpty().contains("提交身份")); assertNull(reloaded.state.value.upload)
+        main {
+            reloaded.dismissError()
+            reloaded.updateUploadProfile { it.copy(commitName = "", commitEmail = "") }
+            reloaded.prepareUpload()
+        }
+        await("unfinished blacklist still blocks before invalid source access") {
+            !reloaded.state.value.busy && reloaded.state.value.error != null
+        }
+        assertTrue(reloaded.state.value.error.orEmpty().contains("第 1 行")); assertNull(reloaded.state.value.upload)
+        main { reloaded.dismissError(); reloaded.updateUploadProfile { it.copy(uploadBlacklist = "") } }
+        await("cleared fields remain empty instead of normalizing while typing") {
+            !reloaded.state.value.saving && runCatching { saved().profile.let {
+                it.uploadBlacklist.isEmpty() && it.commitName.isEmpty() && it.commitEmail.isEmpty() &&
+                    it.commitIdentity() == CommitIdentity()
+            } }.getOrDefault(false)
+        }
+    }
+
     @Test fun restoredInvalidCommitIdentityStopsBeforeScanningOrNetworking() {
         CloudPreferences(context).save(CloudProfile(sourceTree = "content://invalid-test-provider/tree/source", commitEmail = ""), token)
         val vm = model()
@@ -226,9 +297,12 @@ class CloudAndroidTest {
             assertEquals(CommitIdentity.DEFAULT_NAME, editor("提交身份名称").text?.toString())
             assertEquals(CommitIdentity.DEFAULT_EMAIL, editor("提交身份邮箱").text?.toString())
             edit("提交身份名称", "Fixture Author"); edit("提交身份邮箱", "fixture@example.com")
-            show(By.text("保存上传配置")).click(); device.waitForIdle()
-            await("identity saved from expanded form") {
-                !vm.state.value.saving && saved().profile.commitIdentity() == CommitIdentity("Fixture Author", "fixture@example.com")
+            assertFalse(device.hasObject(By.text("保存上传配置")))
+            assertFalse(device.hasObject(By.text("自动保存")))
+            await("identity automatically saved from expanded form") {
+                !vm.state.value.saving && runCatching {
+                    saved().profile.commitIdentity() == CommitIdentity("Fixture Author", "fixture@example.com")
+                }.getOrDefault(false)
             }
             top(); show(By.desc("收起提交身份")).click(); device.waitForIdle()
             assertTrue(device.wait(Until.gone(By.desc("提交身份名称")), 5_000))

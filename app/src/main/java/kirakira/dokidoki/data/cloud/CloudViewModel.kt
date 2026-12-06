@@ -218,6 +218,18 @@ class CloudViewModel(context: Context) : ViewModel() {
     fun cancel() { if (_state.value.cancellable) job?.cancel() }
     fun dismissError() { _state.update { it.copy(error = null, errorTitle = "操作失败") } }
 
+    /** Keep raw, possibly incomplete edits; validation still runs before upload. */
+    fun updateUploadProfile(change: (CloudProfile) -> CloudProfile) {
+        if (!_state.value.configurationReady || _state.value.busy) return
+        dismissUpload()
+        changeProfile { current ->
+            val edited = change(current)
+            current.copy(repository = edited.repository, branch = edited.branch,
+                directory = edited.directory, uploadBlacklist = edited.uploadBlacklist,
+                commitName = edited.commitName, commitEmail = edited.commitEmail)
+        }
+    }
+
     fun saveProfile(profile: CloudProfile) {
         if (!_state.value.configurationReady || _state.value.busy) return
         val identity = try { UploadBlacklist.compile(profile.uploadBlacklist); profile.commitIdentity() }
