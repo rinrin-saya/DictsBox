@@ -23,6 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -69,6 +70,9 @@ import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.glass.GlassIconButton
 import top.yukonga.miuix.kmp.glass.GlassSegmentedTabRow
+import top.yukonga.miuix.kmp.glass.GlassSegmentedTabRowDefaults
+import top.yukonga.miuix.kmp.glass.glassShadow
+import top.yukonga.miuix.kmp.material.GlassShadows
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Download
 import top.yukonga.miuix.kmp.icon.symbol.Delete
@@ -92,7 +96,7 @@ fun CloudScreen(
     var expandedTaskId by rememberSaveable { mutableStateOf<String?>(null) }
     var commitIdentityExpanded by rememberSaveable { mutableStateOf(false) }
     val selectedPage = page.coerceIn(0, 1)
-    val backdrop = LocalBarBackdrop.current?.rawBackdrop
+    val backdrop = LocalBarBackdrop.current
     val restingBackdrop = rememberLayerBackdrop()
     val profile = state.profile
     var downloadToken by remember { mutableStateOf("") }
@@ -145,13 +149,29 @@ fun CloudScreen(
                         "选择本地文件夹", Modifier.size(28.dp), tint = if (DictTheme.palette.isDark) Color.White else Color.Black)
                 }
             }, bottomContent = {
+                // c001apk OS4: one independent track material over the recorded page body.
+                // Keep the official row transparent so it does not inherit a second top-bar material.
+                val trackShape = GlassSegmentedTabRowDefaults.shape()
+                val trackColor = GlassSegmentedTabRowDefaults.restingTrackColor()
+                val trackStroke = GlassSegmentedTabRowDefaults.stroke()
                 Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
-                    GlassSegmentedTabRow(
-                        tabs = listOf("下载", "上传"), selectedIndex = selectedPage,
-                        onSelect = { page = it; viewModel.flushConfigurationNow() },
-                        backdrop = backdrop ?: restingBackdrop, surfaceAlpha = if (backdrop != null) 1f else 0f,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    Box(Modifier.fillMaxWidth().then(
+                        if (backdrop != null) Modifier
+                            .glassShadow(trackShape, GlassShadows.Float)
+                            .clip(trackShape)
+                            .then(backdrop.glassTabModifier(trackShape))
+                        else Modifier,
+                    )) {
+                        GlassSegmentedTabRow(
+                            tabs = listOf("下载", "上传"), selectedIndex = selectedPage,
+                            onSelect = { page = it; viewModel.flushConfigurationNow() },
+                            backdrop = restingBackdrop, surfaceAlpha = 0f,
+                            trackColor = if (backdrop != null) Color.Transparent else trackColor,
+                            stroke = if (backdrop != null) null else trackStroke,
+                            shadow = if (backdrop != null) null else GlassShadows.Float,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             })
         },
