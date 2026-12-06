@@ -1,0 +1,493 @@
+package box.dicts.app.data
+
+import android.content.ContentResolver
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import androidx.annotation.RequiresApi
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+data class ExportWriteResult(
+    val fileName: String,
+    val locationLabel: String,
+    val cleanupWarning: String? = null,
+    val failedFiles: List<String> = emptyList(),
+)
+
+class ExportStore(private val context: Context) {
+    private val resolver: ContentResolver
+        get() = context.contentResolver
+
+    fun canWriteDefaultDownload(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+
+    fun canWriteSourcePaths(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+        Environment.isExternalStorageManager()
+
+    fun directoryName(uri: Uri): String? {
+        val displayName = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (index >= 0 && !cursor.isNull(index)) cursor.getString(index) else null
+                } else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        val documentId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+        if (!documentId.isNullOrBlank() && documentId.contains(':')) {
+            val volume = documentId.substringBefore(':')
+            val path = documentId.substringAfter(':')
+            if (path.isNotBlank()) {
+                return (if (volume == "primary") path else volume + "/" + path)
+            }
+        }
+        return displayName
+    }
+
+    fun save(
+        payload: ExportPayload,
+        directoryUri: String?,
+        directoryName: String,
+        conflictMode: ExportConflictMode,
+        destinationDocumentId: String? = null,
+    ): ExportWriteResult {
+        val name = ExportNaming.safeName(payload.name)
+        val safePayload = if (name == payload.name) payload else payload.copy(name = name)
+        return if (!safePayload.asZip) {
+            saveAsFiles(safePayload, directoryUri, directoryName, conflictMode, destinationDocumentId)
+        } else if (directoryUri != null) {
+            saveToTree(Uri.parse(directoryUri), safePayload, directoryName, conflictMode, destinationDocumentId)
+        } else {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                error("当前系统需要选择保存位置")
+            }
+            saveToDownloads(safePayload, conflictMode)
+        }
+    }
+
+    fun saveToSourceDirectory(
+        payload: ExportPayload,
+        directoryPath: String,
+        conflictMode: ExportConflictMode,
+    ): ExportWriteResult {
+        require(payload.entries.size == 1) { "原路径导出必须逐个写入文件" }
+        if (!canWriteSourcePaths()) throw SecurityException("需要开启所有文件访问权限")
+        val directory = resolveSharedStorageDirectory(directoryPath)
+        val listed = directory.listFiles() ?: error("无法读取原文件夹")
+        val existingNames = listed.map { it.name }.toMutableSet()
+        val directories = listed.filter { it.isDirectory }.map { it.name }.toSet()
+        val safeName = ExportNaming.safeName(payload.name)
+        val finalName = when (conflictMode) {
+            ExportConflictMode.OVERWRITE ->
+                if (safeName in directories) ExportNaming.uniqueName(safeName, existingNames) else safeName
+            ExportConflictMode.RENAME -> ExportNaming.uniqueName(safeName, existingNames)
+        }
+        val temporary = createTemporaryFile(directory, safeName, existingNames)
+        var backup: File? = null
+        var newFileSaved = false
+        try {
+            FileOutputStream(temporary).use { output ->
+                writePayload(payload.copy(name = safeName), output)
+                output.flush()
+                output.fd.sync()
+            }
+
+            val target = File(directory, finalName)
+            if (conflictMode == ExportConflictMode.OVERWRITE && target.exists()) {
+                backup = moveToUniqueBackup(target, directory, existingNames + temporary.name)
+            }
+            java.nio.file.Files.move(temporary.toPath(), target.toPath())
+            newFileSaved = true
+            val warning = backup?.let {
+                if (it.delete()) null else "新文件已保存；旧同名文件清理失败，旧副本仍保留：" + it.name
+            }
+            return ExportWriteResult(finalName, directory.path, warning)
+        } catch (error: Throwable) {
+            runCatching { java.nio.file.Files.deleteIfExists(temporary.toPath()) }
+            val old = backup
+            if (old != null && !newFileSaved) {
+                val target = File(directory, finalName)
+                if (!target.exists()) runCatching { java.nio.file.Files.move(old.toPath(), target.toPath()) }
+            }
+            throw error
+        }
+    }
+
+    private fun resolveSharedStorageDirectory(path: String): File {
+        val requested = File(path).canonicalFile
+        val roots = sharedStorageRoots()
+        val root = roots.firstOrNull { requested.path == it.path || requested.path.startsWith(it.path + File.separator) }
+            ?: error("原路径不在可访问的共享存储中")
+        val relative = requested.relativeTo(root).invariantSeparatorsPath
+        if (relative == "Android" || relative.startsWith("Android/")) {
+            throw SecurityException("Android 系统目录受系统限制，无法写入")
+        }
+        if (!requested.isDirectory) error("原文件夹已不存在或无法访问")
+        if (!requested.canWrite()) throw SecurityException("无法写入原文件夹")
+        return requested
+    }
+
+    private fun sharedStorageRoots(): List<File> {
+        val roots = mutableListOf<File>()
+        runCatching { Environment.getExternalStorageDirectory().canonicalFile }.getOrNull()?.let(roots::add)
+        context.getExternalFilesDirs(null).filterNotNull().forEach { appFiles ->
+            var root: File? = runCatching { appFiles.canonicalFile }.getOrNull()
+            repeat(4) { root = root?.parentFile }
+            root?.takeIf { it.isDirectory }?.let { candidate ->
+                if (roots.none { it.path == candidate.path }) roots.add(candidate)
+            }
+        }
+        return roots
+    }
+
+    private fun createTemporaryFile(directory: File, name: String, existing: Set<String>): File {
+        while (true) {
+            val candidate = File(directory, temporaryName(name, existing))
+            if (candidate.createNewFile()) return candidate
+        }
+    }
+
+    private fun moveToUniqueBackup(source: File, directory: File, occupied: Collection<String>): File {
+        while (true) {
+            val candidate = File(directory, temporaryName(source.name + ".backup", occupied))
+            try {
+                java.nio.file.Files.move(source.toPath(), candidate.toPath())
+                return candidate
+            } catch (_: java.nio.file.FileAlreadyExistsException) {
+                // Retry with a fresh random backup name if another writer collided.
+            }
+        }
+    }
+
+    /**
+     * Streams the payload into [output]. Multiple outputs are packed as a ZIP on the fly so the
+     * caller never has to build a potentially huge archive on the UI thread.
+     */
+    fun writePayload(payload: ExportPayload, output: OutputStream) {
+        if (!payload.asZip) error("普通文件导出需要选择保存目录")
+        if (payload.entries.size == 1) {
+            FileInputStream(payload.entries[0].file).use { input ->
+                input.copyTo(output, 64 * 1024)
+            }
+            return
+        }
+        // ZipOutputStream 默认会关闭底层流；导出调用方还需要继续 flush/close，包装成不关闭底层流。
+        val nonClosing = object : OutputStream() {
+            override fun write(b: Int) = output.write(b)
+
+            override fun write(b: ByteArray, off: Int, len: Int) = output.write(b, off, len)
+
+            override fun flush() = output.flush()
+
+            override fun close() {
+                flush()
+            }
+        }
+        val zip = ZipOutputStream(nonClosing, Charsets.UTF_8)
+        try {
+            for (entry in payload.entries) {
+                zip.putNextEntry(ZipEntry(entry.name))
+                FileInputStream(entry.file).use { input ->
+                    input.copyTo(zip, 64 * 1024)
+                }
+                zip.closeEntry()
+            }
+            zip.finish()
+        } finally {
+            runCatching { zip.close() }
+        }
+    }
+
+    private fun saveAsFiles(
+        payload: ExportPayload,
+        directoryUri: String?,
+        directoryName: String,
+        conflictMode: ExportConflictMode,
+        destinationDocumentId: String?,
+    ): ExportWriteResult {
+        val results = payload.entries.map { entry ->
+            save(
+                payload.copy(
+                    name = entry.name,
+                    entries = listOf(entry),
+                    fileId = null,
+                    asZip = true,
+                ),
+                directoryUri,
+                directoryName,
+                conflictMode,
+                destinationDocumentId,
+            )
+        }
+        if (results.size == 1) return results.first()
+        val warnings = results.mapNotNull { it.cleanupWarning }
+        return ExportWriteResult(
+            fileName = "${results.size} 个文件",
+            locationLabel = results.firstOrNull()?.locationLabel ?: directoryName.ifBlank { "Download" },
+            cleanupWarning = warnings.takeIf { it.isNotEmpty() }?.joinToString("；"),
+        )
+    }
+
+    private fun saveToTree(
+        treeUri: Uri,
+        payload: ExportPayload,
+        directoryName: String,
+        conflictMode: ExportConflictMode,
+        destinationDocumentId: String?,
+    ): ExportWriteResult {
+        val treeDocumentId = DocumentsContract.getTreeDocumentId(treeUri)
+        val parentDocumentId = destinationDocumentId ?: treeDocumentId
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocumentId)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocumentId)
+        val existing = linkedMapOf<String, String>()
+        val directories = linkedSetOf<String>()
+        resolver.query(
+            childrenUri,
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+            ),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            val idIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+                if (idIndex < 0 || nameIndex < 0) continue
+                val id = cursor.getString(idIndex)
+                val name = cursor.getString(nameIndex)
+                val mime = if (mimeIndex >= 0) cursor.getString(mimeIndex) else null
+                // 目录不是覆盖对象；只在自动编号时避开同名目录，避免创建文件失败。
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    if (!name.isNullOrBlank()) directories.add(name)
+                    continue
+                }
+                if (!id.isNullOrBlank() && !name.isNullOrBlank()) existing[name] = id
+            }
+        }
+
+        val finalName = when (conflictMode) {
+            // 目标同名项是文件夹时不能覆盖，自动改用不冲突的文件名。
+            ExportConflictMode.OVERWRITE ->
+                if (payload.name in directories) ExportNaming.uniqueName(payload.name, existing.keys + directories) else payload.name
+            ExportConflictMode.RENAME -> ExportNaming.uniqueName(payload.name, existing.keys + directories)
+        }
+        val tempName = temporaryName(payload.name, existing.keys + directories)
+        val tempUri = DocumentsContract.createDocument(
+            resolver,
+            parentUri,
+            ExportNaming.mimeFor(finalName),
+            tempName,
+        ) ?: error("无法在所选目录创建临时文件")
+        var tempExists = true
+        var backupUri: Uri? = null
+        var finalCreated = false
+        try {
+            resolver.openOutputStream(tempUri, "w")?.use { out ->
+                writePayload(payload, out)
+                out.flush()
+            } ?: error("无法写入所选目录")
+
+            val oldDocumentId = if (conflictMode == ExportConflictMode.OVERWRITE) existing[finalName] else null
+            if (oldDocumentId != null) {
+                val oldUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, oldDocumentId)
+                val backupName = temporaryName(payload.name + ".backup", existing.keys + directories + tempName)
+                backupUri = DocumentsContract.renameDocument(resolver, oldUri, backupName)
+                    ?: error("当前文件提供方不支持安全覆盖，请改用“不覆盖，自动加序号”")
+            }
+
+            DocumentsContract.renameDocument(resolver, tempUri, finalName)
+                ?: error("无法在所选目录创建文件")
+            finalCreated = true
+            tempExists = false
+            val cleanupWarning = backupUri?.let { backup ->
+                val removed = runCatching { DocumentsContract.deleteDocument(resolver, backup) }.getOrDefault(false)
+                if (removed) null else "新文件已保存；旧同名文件清理失败，旧副本以备份名保留：" + (backup.lastPathSegment ?: backup.toString())
+            }
+            backupUri = null
+
+            return ExportWriteResult(finalName, directoryName.ifBlank { "已选目录" }, cleanupWarning)
+        } catch (t: Throwable) {
+            if (tempExists) runCatching { DocumentsContract.deleteDocument(resolver, tempUri) }
+            val backup = backupUri
+            if (backup != null && !finalCreated) {
+                runCatching { DocumentsContract.renameDocument(resolver, backup, finalName) }
+            }
+            throw t
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun saveToDownloads(payload: ExportPayload, conflictMode: ExportConflictMode): ExportWriteResult {
+        val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        val exactPath = Environment.DIRECTORY_DOWNLOADS + "/"
+        val existing = linkedMapOf<String, MutableList<Uri>>()
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.RELATIVE_PATH,
+        )
+        resolver.query(collection, projection, null, null, null)?.use { cursor ->
+            val idIndex = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+            val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+            val pathIndex = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+            while (cursor.moveToNext()) {
+                if (idIndex < 0 || nameIndex < 0) continue
+                val path = if (pathIndex >= 0) cursor.getString(pathIndex).orEmpty() else ""
+                // 只看 Download 根目录，子目录里的同名文件不参与覆盖/编号。
+                if (!path.trimEnd('/').equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true)) continue
+                val name = cursor.getString(nameIndex) ?: continue
+                val id = cursor.getLong(idIndex)
+                existing.getOrPut(name) { mutableListOf() }.add(Uri.withAppendedPath(collection, id.toString()))
+            }
+        }
+
+        val finalName = when (conflictMode) {
+            ExportConflictMode.OVERWRITE -> payload.name
+            ExportConflictMode.RENAME -> ExportNaming.uniqueName(payload.name, existing.keys)
+        }
+        val tempName = temporaryName(payload.name, existing.keys)
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, tempName)
+            put(MediaStore.MediaColumns.MIME_TYPE, ExportNaming.mimeFor(finalName))
+            put(MediaStore.MediaColumns.RELATIVE_PATH, exactPath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(collection, values) ?: error("无法创建下载文件")
+        var newFileSaved = false
+        val backups = mutableListOf<DownloadBackup>()
+        try {
+            resolver.openOutputStream(uri, "w")?.use { out ->
+                writePayload(payload, out)
+                out.flush()
+            } ?: error("无法写入下载目录")
+
+            val occupiedBackupNames = (existing.keys + tempName).toMutableSet()
+            if (conflictMode == ExportConflictMode.OVERWRITE) {
+                for (old in existing[finalName].orEmpty()) {
+                    val backupName = temporaryName(payload.name, occupiedBackupNames)
+                    occupiedBackupNames.add(backupName)
+                    backups += DownloadBackup(old, finalName, backupName)
+                    if (!setDownloadDisplayName(old, backupName)) error("无法确认旧同名文件已安全移开")
+                }
+            }
+            if (downloadNameExists(finalName)) error("Download 中仍有同名文件，未完成覆盖")
+            if (!setDownloadDisplayName(uri, finalName)) error("无法确认新文件使用目标文件名：$finalName")
+            if (queryDownloadEntry(uri)?.isPending != 1) error("无法确认新文件仍处于待发布状态")
+
+            resolver.update(uri, ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }, null, null)
+            val published = queryDownloadEntry(uri)
+            if (published == null || published.displayName != finalName ||
+                !isDownloadRoot(published.relativePath) || published.isPending != 0
+            ) error("无法确认 Download 文件已用目标名称完成保存：$finalName")
+            newFileSaved = true
+
+            val failedBackups = backups.filterNot { runCatching { deleteDownloadEntry(it.uri) }.getOrDefault(false) }
+            val warning = failedBackups.takeIf { it.isNotEmpty() }?.joinToString(
+                prefix = "新文件已保存；旧副本清理失败，备份仍保留：", separator = "、",
+            ) { backup -> runCatching { queryDownloadEntry(backup.uri)?.displayName }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: backup.backupName }
+            return ExportWriteResult(finalName, Environment.DIRECTORY_DOWNLOADS, warning)
+        } catch (t: Throwable) {
+            if (!newFileSaved) {
+                val rollbackProblems = mutableListOf<String>()
+                if (!runCatching { deleteDownloadEntry(uri) }.getOrDefault(false)) {
+                    val actualName = runCatching { queryDownloadEntry(uri)?.displayName }.getOrNull()
+                        ?.takeIf { it.isNotBlank() } ?: tempName
+                    rollbackProblems += "新文件 $actualName 未能清理"
+                    backups.forEach { rollbackProblems += "旧文件备份仍保留：${it.backupName}" }
+                } else {
+                    for (backup in backups.asReversed()) {
+                        if (!runCatching { setDownloadDisplayName(backup.uri, backup.originalName) }.getOrDefault(false)) {
+                            val actualName = runCatching { queryDownloadEntry(backup.uri)?.displayName }.getOrNull()
+                                ?.takeIf { it.isNotBlank() } ?: backup.backupName
+                            rollbackProblems += "旧文件还原失败，副本仍为：$actualName"
+                        }
+                    }
+                }
+                if (rollbackProblems.isNotEmpty()) throw IllegalStateException(
+                    (t.message ?: "Download 覆盖失败") + "；回滚未完成：" + rollbackProblems.joinToString("；"), t,
+                )
+                throw t
+            }
+            throw IllegalStateException("新文件已保存；后续旧文件清理失败：" + (t.message ?: "未知错误"), t)
+        }
+    }
+
+    private data class DownloadBackup(val uri: Uri, val originalName: String, val backupName: String)
+    private data class DownloadEntry(val displayName: String, val relativePath: String, val isPending: Int)
+
+    private fun queryDownloadEntry(uri: Uri): DownloadEntry? {
+        val cursor = resolver.query(
+            uri,
+            arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.IS_PENDING),
+            null, null, null,
+        ) ?: error("无法核对 Download 文件状态")
+        return cursor.use {
+            if (!it.moveToFirst()) return@use null
+            val nameIndex = it.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+            val pathIndex = it.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+            val pendingIndex = it.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+            if (nameIndex < 0 || pathIndex < 0 || pendingIndex < 0 || it.isNull(nameIndex)) {
+                error("Download 文件状态缺少必要字段")
+            }
+            DownloadEntry(it.getString(nameIndex), it.getString(pathIndex).orEmpty(), it.getInt(pendingIndex))
+        }
+    }
+
+    private fun isDownloadRoot(path: String): Boolean =
+        path.trimEnd('/').equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true)
+
+    private fun setDownloadDisplayName(uri: Uri, name: String): Boolean {
+        val before = queryDownloadEntry(uri) ?: return false
+        if (!isDownloadRoot(before.relativePath)) return false
+        if (before.displayName != name) resolver.update(uri, ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+        }, null, null)
+        val after = queryDownloadEntry(uri) ?: return false
+        return after.displayName == name && isDownloadRoot(after.relativePath)
+    }
+
+    private fun downloadNameExists(name: String): Boolean {
+        val projection = arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH)
+        return resolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, projection, null, null, null)?.use { cursor ->
+            val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+            val pathIndex = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+            if (nameIndex < 0 || pathIndex < 0) return@use true
+            while (cursor.moveToNext()) {
+                if (!cursor.isNull(nameIndex) && isDownloadRoot(cursor.getString(pathIndex).orEmpty()) &&
+                    cursor.getString(nameIndex).equals(name, ignoreCase = true)) return@use true
+            }
+            false
+        } ?: error("无法核对 Download 中的目标文件名")
+    }
+
+    private fun deleteDownloadEntry(uri: Uri): Boolean {
+        runCatching { resolver.delete(uri, null, null) }
+        return queryDownloadEntry(uri) == null
+    }
+
+    private fun temporaryName(name: String, existing: Collection<String>): String {
+        val extension = name.substringAfterLast('.', "")
+        val suffix = if (extension.isBlank()) "" else "." + extension
+        while (true) {
+            val candidate = "dict-tmp-" + UUID.randomUUID().toString().take(8) + suffix
+            if (candidate !in existing) return candidate
+        }
+    }
+}

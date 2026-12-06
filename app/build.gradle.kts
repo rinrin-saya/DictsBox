@@ -25,7 +25,7 @@ if (buildsApk && !isCiBuild) {
 }
 
 android {
-    namespace = "kirakira.dokidoki"
+    namespace = "box.dicts.app"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2
@@ -34,8 +34,8 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = if (cloudPreviewBuild) "kirakira.dokidoki.cloudpreview" else "kirakira.dokidoki"
-        manifestPlaceholders["appLabel"] = if (cloudPreviewBuild) "kirakira 云端预览" else "kirakira"
+        applicationId = if (cloudPreviewBuild) "box.dicts.app.cloudpreview" else "box.dicts.app"
+        manifestPlaceholders["appLabel"] = if (cloudPreviewBuild) "DictsBox 云端预览" else "DictsBox"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 33
         targetSdk = 37

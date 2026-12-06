@@ -1,4 +1,4 @@
-package kirakira.dokidoki.data
+package box.dicts.app.data
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

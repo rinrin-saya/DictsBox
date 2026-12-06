@@ -1,4 +1,4 @@
-# kirakira 方案仓库发布模板。复制到私有仓库 .github/workflows/scheme-release.yml。
+# DictsBox 方案仓库发布模板。复制到私有仓库 .github/workflows/scheme-release.yml。
 # 默认main分支、scheme目录；更改分支须同时改push、分支守卫和两处HEAD/main。
 # 固定tag仅为Release容器锚点；当前版本只认body中的Package-commit及版本化附件。
 # 不加工词库、不执行方案脚本、不部署输入法；仅保留目录打包并更新固定 Release。
