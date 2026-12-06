@@ -130,7 +130,7 @@ fun CloudScreen(
                         "选择解压路径", Modifier.size(28.dp), tint = if (DictTheme.palette.isDark) Color.White else Color.Black)
                 } else GlassIconButton(onClick = { if (enabled) directoryPickerPage = true }, size = 44.dp) {
                     Icon(MiuixIcons.Symbol.MoveFile.toImageVector(weight = SymbolWeights.Medium),
-                        "选择本地文件夹", Modifier.size(28.dp), tint = if (enabled) DictTheme.palette.accent else DictTheme.palette.text2)
+                        "选择本地文件夹", Modifier.size(28.dp), tint = if (DictTheme.palette.isDark) Color.White else Color.Black)
                 }
             }, bottomContent = {
                 Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
@@ -160,7 +160,7 @@ fun CloudScreen(
         }
         if (selectedPage == 0) {
             val batchEnabled = enabled && targetSelected && state.selectedDownloadIds.isNotEmpty()
-            Row(Modifier.fillMaxWidth().padding(start = 40.dp, end = 24.dp, top = 6.dp, bottom = 12.dp),
+            Row(Modifier.fillMaxWidth().padding(start = 40.dp, end = 24.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("下载任务", modifier = Modifier.weight(1f).clickable(
                     interactionSource = remember { MutableInteractionSource() }, indication = null, enabled = enabled,
@@ -226,12 +226,8 @@ fun CloudScreen(
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 TextButton("取消", onClick = { directoryPickerPage = null }, modifier = Modifier.weight(1f))
-                Box(Modifier.weight(1f)
-                    .background(if (enabled) DictTheme.palette.accent else DictTheme.palette.card2, RoundedCornerShape(12.dp))
-                    .clickable(enabled = enabled) { directoryPickerPage = null; onPickDirectory(source) }
-                    .padding(horizontal = 16.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
-                    Text("选择文件夹", color = if (enabled) DictTheme.palette.onAccent else DictTheme.palette.text2, fontSize = 14.sp)
-                }
+                TextButton("选择文件夹", enabled = enabled,
+                    onClick = { directoryPickerPage = null; onPickDirectory(source) }, modifier = Modifier.weight(1f))
             }
         }
     }
