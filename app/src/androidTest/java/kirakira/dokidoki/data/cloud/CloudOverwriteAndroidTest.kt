@@ -12,9 +12,12 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -67,7 +70,8 @@ class CloudOverwriteAndroidTest {
     }
 
     /** Use the actual VM, HTTP client and resolver streams without any network or real SAF grant. */
-    private fun withDownloadModel(tasks: List<DownloadTask>, action: (CloudViewModel, List<java.net.HttpURLConnection>) -> Unit) {
+    private fun withDownloadModel(tasks: List<DownloadTask>, payloads: Map<String, ByteArray> = emptyMap(),
+        action: (CloudViewModel, List<java.net.HttpURLConnection>) -> Unit) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         CloudPreferences(context).save(CloudProfile(targetTree = tree.toString(), downloadTasks = tasks),
             "sample-upload-never-for-download", "sample-download-only")
@@ -80,10 +84,10 @@ class CloudOverwriteAndroidTest {
         vm.downloadConnectionFactory = { url ->
             val names = listOf("a.yaml", "b.yaml", "c.yaml")
             val asset = if ("/releases/assets/" in url.path) url.path.substringAfterLast('/').toInt() - 1 else null
-            val bytes = if (asset != null) "new-${names[asset].substringBefore('.')}".toByteArray()
+            val bytes = if (asset != null) payloads[names[asset]] ?: "new-${names[asset].substringBefore('.')}".toByteArray()
                 else org.json.JSONObject().put("assets", org.json.JSONArray().apply {
                     names.forEachIndexed { index, name -> put(org.json.JSONObject().put("id", index + 1)
-                        .put("name", name).put("size", 5)) }
+                        .put("name", name).put("size", payloads[name]?.size ?: 5)) }
                 }).toString().toByteArray()
             check(url.host == "api.github.com" && "/releases/" in url.path) { "Unexpected fake request" }
             object : java.net.HttpURLConnection(url) {
@@ -148,6 +152,90 @@ class CloudOverwriteAndroidTest {
             }
             assertEquals(0, provider.deleteCalls)
             assertNull(vm.state.value.notice)
+        }
+    }
+
+    @Test fun mixedBatchRoutesZipContentsAndOrdinaryFilesUsingEachOriginalUrl() {
+        val bytes = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { zip ->
+                for ((path, text) in linkedMapOf("nested/words.yaml" to "words", "dicts/inner.yaml" to "inner", "user.yaml" to "blocked")) {
+                    zip.putNextEntry(ZipEntry(path)); zip.write(text.toByteArray()); zip.closeEntry()
+                }
+            }
+        }.toByteArray()
+        val tasks = listOf(
+            DownloadTask("routed-zip", url = "https://github.com/owner/repo/releases/download/DiCtS/a.yaml"),
+            DownloadTask("plain-zip", name = "dicts is only a name", url = "https://github.com/owner/repo/releases/download/v1/b.yaml"),
+            DownloadTask("routed-file", url = "https://github.com/owner/repo/releases/download/dicts/c.yaml"),
+        )
+        File(documents, "user.yaml").writeText("original user state")
+        File(documents, "c.yaml").writeText("unrelated root file")
+        withDownloadModel(tasks, mapOf("a.yaml" to bytes, "b.yaml" to bytes)) { vm, _ ->
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                vm.setAllDownloadsSelected(true); vm.downloadSelectedTasks()
+            }
+            waitFor("mixed routed batch completed") { !vm.state.value.busy }
+            assertNull(vm.state.value.error)
+            assertTrue(vm.state.value.downloadProgress.values.all { it.phase == DownloadPhase.COMPLETE })
+            assertEquals(listOf("dicts/dicts/inner.yaml", "dicts/nested/words.yaml", "dicts/inner.yaml", "nested/words.yaml", "dicts/c.yaml"),
+                provider.openedForWrite)
+            for (path in listOf("dicts/nested/words.yaml", "nested/words.yaml")) assertEquals("words", File(documents, path).readText())
+            for (path in listOf("dicts/dicts/inner.yaml", "dicts/inner.yaml")) assertEquals("inner", File(documents, path).readText())
+            assertEquals("new-c", File(documents, "dicts/c.yaml").readText())
+            assertEquals("unrelated root file", File(documents, "c.yaml").readText())
+            assertEquals("original user state", File(documents, "user.yaml").readText())
+            assertFalse(File(documents, "dicts/user.yaml").exists())
+            assertFalse(File(documents, "a.yaml").exists()); assertFalse(File(documents, "b.yaml").exists())
+            val routed = vm.state.value.downloadProgress.getValue("routed-zip")
+            assertEquals(listOf("dicts/dicts/inner.yaml", "dicts/nested/words.yaml"), routed.completedPaths)
+            assertEquals(listOf("dicts/user.yaml"), routed.skippedPaths)
+            assertEquals(listOf("dicts", "dicts/dicts", "dicts/nested"), routed.createdDirectories)
+            assertEquals(listOf("dicts/inner.yaml", "nested/words.yaml"), vm.state.value.downloadProgress.getValue("plain-zip").completedPaths)
+            assertEquals(listOf("user.yaml"), vm.state.value.downloadProgress.getValue("plain-zip").skippedPaths)
+            assertEquals(listOf("dicts/c.yaml"), vm.state.value.downloadProgress.getValue("routed-file").completedPaths)
+            assertEquals(tree.toString(), routed.targetTree)
+            assertEquals(0, provider.deleteCalls)
+        }
+    }
+
+    @Test fun releaseAttachmentSelectionKeepsTheOriginalTaskUrlForDestinationRouting() {
+        val task = DownloadTask("routed-page", url = "https://github.com/owner/repo/releases/tag/DiCtS")
+        withDownloadModel(listOf(task)) { vm, _ ->
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            instrumentation.runOnMainSync { vm.downloadTask(task.id) }
+            waitFor("routed attachment picker") { !vm.state.value.busy }
+            assertNull(vm.state.value.error)
+            assertEquals(DownloadPhase.NOT_STARTED, vm.state.value.downloadProgress.getValue(task.id).phase)
+            assertTrue(provider.openedForWrite.isEmpty())
+            instrumentation.runOnMainSync { vm.downloadAsset(vm.state.value.assets.first()) }
+            waitFor("selected attachment written below dicts") { !vm.state.value.busy }
+            assertNull(vm.state.value.error)
+            val progress = vm.state.value.downloadProgress.getValue(task.id)
+            assertEquals(DownloadPhase.COMPLETE, progress.phase)
+            assertEquals(listOf("dicts/a.yaml"), progress.completedPaths)
+            assertEquals(listOf("dicts/a.yaml"), provider.openedForWrite)
+            assertEquals("new-a", File(documents, "dicts/a.yaml").readText())
+            assertFalse(File(documents, "a.yaml").exists())
+        }
+    }
+
+    @Test fun routedWriteFailureReportsThePrefixedPathWithoutRetryOrRollback() {
+        File(documents, "dicts").apply { check(mkdir()); resolve("a.yaml").writeText("original routed file") }
+        File(documents, "a.yaml").writeText("unrelated root file")
+        provider.failAfterTruncate = "dicts/a.yaml"
+        val task = DownloadTask("routed-failure", url = "https://github.com/owner/repo/releases/download/DICTS/a.yaml")
+        withDownloadModel(listOf(task)) { vm, _ ->
+            InstrumentationRegistry.getInstrumentation().runOnMainSync { vm.downloadTask(task.id) }
+            waitFor("routed target write stopped") { !vm.state.value.busy }
+            assertNotNull(vm.state.value.error)
+            val progress = vm.state.value.downloadProgress.getValue(task.id)
+            assertEquals(DownloadPhase.FAILED, progress.phase)
+            assertTrue(progress.completedPaths.isEmpty())
+            assertEquals(listOf("dicts/a.yaml"), progress.possiblyIncompletePaths)
+            assertEquals(listOf("dicts/a.yaml"), provider.openedForWrite)
+            assertEquals("", File(documents, "dicts/a.yaml").readText())
+            assertEquals("unrelated root file", File(documents, "a.yaml").readText())
+            assertEquals(0, provider.deleteCalls)
         }
     }
 

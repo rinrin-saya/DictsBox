@@ -12,6 +12,10 @@ data class DownloadTask(val id: String, val name: String = "", val url: String =
 internal object DownloadTasks {
     const val MAX_TASKS = 200
 
+    /** Route by the original task URL, not a temporary or redirected download address. */
+    fun targetPath(task: DownloadTask, path: String): String =
+        SafePackage.safeRelativePath(if (task.url.contains("dicts", ignoreCase = true)) "dicts/$path" else path)
+
     fun read(json: JSONObject, previousUrl: String = "", previousFileName: String = ""): List<DownloadTask> {
         if (!json.has("downloadTasks")) return if (previousUrl.isBlank()) emptyList()
             else listOf(DownloadTask("imported-download", "下载任务", previousUrl, previousFileName))

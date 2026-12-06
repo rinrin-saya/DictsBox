@@ -413,8 +413,9 @@ class CloudViewModel(context: Context) : ViewModel() {
                     if (!fetchTask(task, allowAssetPicker && tasks.size == 1, selectedAsset)) false
                     else {
                         check()
+                        val files = downloaded.mapKeys { (path, _) -> DownloadTasks.targetPath(task, path) }
                         taskProgress(task.id) { it.copy(phase = DownloadPhase.WRITING, message = "") }
-                        downloadStore.overwrite(Uri.parse(target), downloaded, ::check) { report ->
+                        downloadStore.overwrite(Uri.parse(target), files, ::check) { report ->
                             taskProgress(task.id) { it.copy(completedPaths = report.completedPaths,
                                 possiblyIncompletePaths = report.possiblyIncompletePaths, skippedPaths = report.skippedPaths,
                                 createdDirectories = report.createdDirectories, notStartedPaths = report.notStartedPaths) }

@@ -6,6 +6,55 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DownloadTasksTest {
+    @Test fun dictsAnywhereInTheOriginalUrlRoutesToALowercaseDirectoryIgnoringCase() {
+        val urls = listOf(
+            "https://example.com/dicts/words.zip",
+            "https://example.com/DICTS.zip",
+            "https://example.com/my-dIcTs-v1.zip",
+            "https://dicts.example.com/package.zip",
+            "https://example.com/package.zip?group=DiCtS",
+            "https://github.com/owner/repo/releases/download/DiCtS/package.zip",
+        )
+        for (url in urls) {
+            val task = DownloadTask("routed", url = url)
+            for (path in listOf("words.yaml", "nested/words.yaml", "dicts/words.yaml")) {
+                assertEquals("dicts/$path", DownloadTasks.targetPath(task, path))
+            }
+        }
+    }
+
+    @Test fun otherUrlsKeepTheirPathsRegardlessOfTaskNameOrSavedFilename() {
+        for (url in listOf("https://example.com/package.zip", "https://example.com/dict.zip")) {
+            val task = DownloadTask("plain", name = "DICTS", url = url, fileName = "dicts.zip")
+            for (path in listOf("words.yaml", "nested/words.yaml", "dicts/words.yaml")) {
+                assertEquals(path, DownloadTasks.targetPath(task, path))
+            }
+        }
+    }
+
+    @Test fun destinationRoutingStillRejectsUnsafeOrOverLimitPathsBeforeWriting() {
+        val plain = DownloadTask("plain", url = "https://example.com/package.zip")
+        val routed = plain.copy(url = "https://example.com/DiCtS.zip")
+        for (task in listOf(plain, routed)) {
+            for (path in listOf("../outside.yaml", "/absolute.yaml", "nested/../../outside.yaml", "nested\\bad.yaml")) {
+                assertThrows(IllegalArgumentException::class.java) { DownloadTasks.targetPath(task, path) }
+            }
+        }
+        val deepest = (List(SafePackage.MAX_DEPTH - 1) { "d" } + "words.yaml").joinToString("/")
+        assertEquals(deepest, DownloadTasks.targetPath(plain, deepest))
+        assertThrows(IllegalArgumentException::class.java) { DownloadTasks.targetPath(routed, deepest) }
+        val longest = listOf("a".repeat(255), "b".repeat(255), "c".repeat(255), "d".repeat(254), "x").joinToString("/")
+        assertEquals(1024, longest.length)
+        assertEquals(longest, DownloadTasks.targetPath(plain, longest))
+        assertThrows(IllegalArgumentException::class.java) { DownloadTasks.targetPath(routed, longest) }
+    }
+
+    @Test fun routedPathsStillRejectTargetFileAndCaseConflicts() {
+        val path = DownloadTasks.targetPath(DownloadTask("routed", url = "https://example.com/dicts.zip"), "words.yaml")
+        assertThrows(CloudException::class.java) { SyncDecisions.checkPaths(setOf(path), setOf("dicts"), emptySet()) }
+        assertThrows(CloudException::class.java) { SyncDecisions.checkPaths(setOf(path), emptySet(), setOf("Dicts")) }
+    }
+
     @Test fun selectedDownloadsRunInListOrderNotCheckboxOrder() {
         val tasks = listOf(DownloadTask("a"), DownloadTask("b"), DownloadTask("c"))
         val ordered = DownloadBatch.selected(tasks, linkedSetOf("c", "a", "b"))
