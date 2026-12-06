@@ -58,7 +58,7 @@ class GitHubProtocolTest {
         }
     }
 
-    @Test fun sizeFailureAndCancellationNeverPublishATargetOrReplayTheDownload() {
+    @Test fun shortStreamRetriesFiveTimesButCancellationNeverReplaysOrPublishesTheDownload() {
         val body = ByteArray(256 * 1024) { 3 }
         for (cancel in listOf(false, true)) {
             var cancelled = false
@@ -79,10 +79,28 @@ class GitHubProtocolTest {
             val failure = runCatching { client.downloadUrl("https://example.com/data", target) }.exceptionOrNull()
             assertTrue(if (cancel) failure is CancellationException else failure is CloudException)
             assertFalse(target.exists())
-            assertEquals(1, requests)
+            assertEquals(if (cancel) 1 else DownloadRetry.MAX_RETRIES + 1, requests)
+            if (!cancel) assertTrue(failure!!.message.orEmpty().contains("重试5次"))
             assertTrue(events.last().first < requireNotNull(events.last().second))
             assertFalse(temporary.root.listFiles().orEmpty().any { it.name.endsWith(".part") })
         }
+    }
+
+    @Test fun unknownLengthWithKnownAssetSizeRejectsExcessBytesWithoutNetworkRetries() {
+        var requests = 0
+        val client = GitHubCloudClient().apply {
+            connectionFactory = { url ->
+                requests++
+                Reply(url, 200, byteArrayOf(1, 2, 3, 4), "application/octet-stream", advertisedLength = -1)
+            }
+        }
+        val target = File(temporary.root, "overlong")
+        val failure = assertThrows(CloudException::class.java) {
+            client.download(RemoteAsset("a", "https://example.com/data", 3), target)
+        }
+        assertEquals(1, requests)
+        assertFalse(target.exists())
+        assertFalse(failure.message.orEmpty().contains("重试5次"))
     }
 
     @Test fun movingRefIsResolvedOnceAndMetadataAndBytesUseFullCommit() {

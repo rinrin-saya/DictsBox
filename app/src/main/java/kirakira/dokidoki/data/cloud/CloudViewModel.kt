@@ -78,6 +78,8 @@ class CloudViewModel(context: Context) : ViewModel() {
     private var downloaded = emptyMap<String, File>()
     private var install: CloudDirectoryStore.InstallPlan? = null
     private val stages = File(context.cacheDir, "cloud-staging").apply { mkdirs() }
+    // Resumable bytes survive stage pruning, cache clearing and process restarts; never resume SAF writes.
+    private val downloadResumes = File(context.noBackupFilesDir, "cloud-downloads")
     private val backups = File(context.noBackupFilesDir, "cloud-recovery").apply { mkdirs() }
 
     init { reloadConfiguration() }
@@ -412,7 +414,7 @@ class CloudViewModel(context: Context) : ViewModel() {
                         is CloudException, is IllegalArgumentException -> error.message ?: "下载或写入失败"
                         else -> "下载或写入失败，请检查目录授权、网络及剩余空间"
                     }
-                    taskProgress(task.id) { it.copy(message = message + "；未自动重试或回滚") }
+                    taskProgress(task.id) { it.copy(message = message + "；目标写入未自动重试或回滚") }
                     throw error
                 }
             }
@@ -428,7 +430,11 @@ class CloudViewModel(context: Context) : ViewModel() {
         }, ::check, { bytes, total ->
             taskProgress(task.id) { it.copy(phase = DownloadPhase.DOWNLOADING,
                 downloadedBytes = offset + bytes, totalBytes = repositoryTotal ?: total) }
-        }).apply { downloadConnectionFactory?.let { connectionFactory = it } }
+        }).apply {
+            resumeDirectory = downloadResumes
+            resumeNamespace = task.id
+            downloadConnectionFactory?.let { connectionFactory = it }
+        }
         if (selectedAsset != null) {
             stagePackage(connection.download(selectedAsset, File(stage(), "payload")), selectedAsset.name, task.id)
             return true

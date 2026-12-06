@@ -33,6 +33,9 @@ class GitHubCloudClient(
     private val onDownloadProgress: (Long, Long?) -> Unit = { _, _ -> },
 ) {
     internal var connectionFactory: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }
+    internal var resumeDirectory: File? = null
+    internal var resumeNamespace: String = ""
+    internal var downloadWorkers: Int = ParallelDownload.DEFAULT_WORKERS
     private val accessToken = token.trim()
     private val plans = IdentityHashMap<UploadPreview, UploadPlan>()
 
@@ -218,12 +221,8 @@ class GitHubCloudClient(
 
     fun download(asset: RemoteAsset, destination: File): File = guardedDownload {
         val url = CloudChecks.httpsUrl(asset.url)
-        downloadTo(url, destination, asset.size, asset.sha256?.let(::validSha256), CloudChecks.isApi(url)).also { file ->
-            if (asset.gitBlob != null && CloudChecks.gitBlobSha(file) != CloudChecks.commit(asset.gitBlob)) {
-                Files.deleteIfExists(file.toPath())
-                throw CloudException("Git blob校验失败，已清除暂存文件")
-            }
-        }
+        downloadTo(url, destination, asset.size, asset.sha256?.let(::validSha256), CloudChecks.isApi(url),
+            expectedBlob = asset.gitBlob?.let(CloudChecks::commit))
     }
 
     /** Custom links are anonymous, HTTPS-only; they never receive the GitHub token, even on api.github.com. */
@@ -549,14 +548,15 @@ class GitHubCloudClient(
     private fun downloadConnection(url: URL, authorize: Boolean): HttpURLConnection {
         val rawContents = CloudChecks.isApi(url) && url.path.startsWith("/repos/") && "/contents/" in url.path
         val accept = if (rawContents) "application/vnd.github.raw+json" else "application/octet-stream"
-        return connection(url, authorize, accept).apply {
+        return DownloadRetry.network { connection(url, authorize, accept).apply {
             connectTimeout = 30_000
             readTimeout = 120_000 // Per-read idle timeout, not a total transfer duration.
-        }
+        } }
     }
 
     private fun downloadTo(
         original: URL, destination: File, expectedSize: Long, expectedSha: String?, authorize: Boolean,
+        expectedBlob: String? = null,
     ): File {
         if (expectedSize !in 0..CloudChecks.MAX_DOWNLOAD_BYTES) throw CloudException("下载文件超过512MiB或大小无效")
         val absolute = destination.toPath().toAbsolutePath().normalize()
@@ -564,88 +564,138 @@ class GitHubCloudClient(
         val target = parent.resolve(absolute.fileName)
         if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) throw CloudException("下载目标已存在，请使用新的暂存文件")
         val temporary = Files.createTempFile(parent, ".github-", ".part")
+        var checkpoint: DownloadCheckpoint? = null
+        var staged = temporary
+        var published = false
+        var primaryFailure: Throwable? = null
+        val key = DownloadCheckpoint.hash(resumeNamespace + "\n" + original.toExternalForm())
+        // Stable original URL, never a short-lived redirect URL. No URL/token plaintext enters the manifest.
+        val identity = DownloadCheckpoint.hash("$key\n$expectedSize\n$expectedSha\n$expectedBlob\n${if (authorize) accessToken else ""}")
         try {
-            var url = original
-            var sendAuthorization = authorize
-            val visited = hashSetOf<String>()
-            for (redirects in 0..MAX_REDIRECTS) {
-                checkCancelled()
-                if (!visited.add(url.toExternalForm())) throw CloudException("下载重定向循环")
-                val connection = downloadConnection(url, sendAuthorization)
-                try {
-                    val status = connection.responseCode
-                    if (status in listOf(301, 302, 303, 307, 308)) {
-                        if (redirects == MAX_REDIRECTS) throw CloudException("下载重定向次数过多")
-                        val location = connection.getHeaderField("Location") ?: throw CloudException("下载重定向缺少目标")
-                        val next = CloudChecks.httpsUrl(URL(url, location).toExternalForm())
-                        sendAuthorization = sendAuthorization && CloudChecks.retainAuthorization(url, next)
-                        url = next
-                        continue
-                    }
-                    if (status != 200) throw httpFailure(connection, readBounded(connection.errorStream, MAX_ERROR_BYTES), CloudChecks.isApi(url))
-                    val length = connection.contentLengthLong
-                    if (length > CloudChecks.MAX_DOWNLOAD_BYTES) throw CloudException("下载超过512MiB")
-                    if (expectedSize > 0 && length >= 0 && length != expectedSize) throw CloudException("下载资源大小已变化，请刷新后重试")
-                    val type = connection.contentType.orEmpty().substringBefore(';').trim().lowercase(Locale.ROOT)
-                    if (type == "text/html" || type == "application/xhtml+xml") throw CloudException("下载返回HTML错误页，已拒绝保存")
-                    if (CloudChecks.isApi(url) && "/releases/assets/" in url.path && type.contains("json")) {
-                        throw CloudException("GitHub未返回资源文件，请刷新发行资源后重试")
-                    }
-                    val encoding = connection.contentEncoding
-                    if (!encoding.isNullOrBlank() && !encoding.equals("identity", true)) throw CloudException("下载返回不支持的内容编码")
-                    val required = expectedSize.takeIf { it > 0 } ?: length
-                    val available = parent.toFile().usableSpace
-                    if (required > 0 && available > 0 && available < required) throw CloudException("应用下载暂存空间不足，请先释放空间")
-                    val progressSize = expectedSize.takeIf { it > 0 } ?: length.takeIf { it >= 0 }
-                    onDownloadProgress(0L, progressSize)
-                    var nextProgress = 1024L * 1024
-                    val report: (Long) -> Unit = { bytes ->
-                        onDownloadProgress(bytes, progressSize)
-                        if (bytes >= nextProgress) {
-                            onProgress("已下载 ${bytes / (1024 * 1024)} MiB")
-                            nextProgress = bytes + 1024 * 1024
+            DownloadRetry.run(checkCancelled, { attempt -> onProgress("网络中断，立即重试 $attempt/${DownloadRetry.MAX_RETRIES}（单流重新开始）") }) {
+                checkpoint?.close()
+                checkpoint = null
+                staged = temporary
+                var url = original
+                var sendAuthorization = authorize
+                val visited = hashSetOf<String>()
+                var ready = false
+                for (redirects in 0..MAX_REDIRECTS) {
+                    checkCancelled()
+                    if (!visited.add(url.toExternalForm())) throw CloudException("下载重定向循环")
+                    val connection = downloadConnection(url, sendAuthorization)
+                    try {
+                        val status = DownloadRetry.network { connection.responseCode }
+                        if (status in listOf(301, 302, 303, 307, 308)) {
+                            if (redirects == MAX_REDIRECTS) throw CloudException("下载重定向次数过多")
+                            val location = connection.getHeaderField("Location") ?: throw CloudException("下载重定向缺少目标")
+                            val next = CloudChecks.httpsUrl(URL(url, location).toExternalForm())
+                            sendAuthorization = sendAuthorization && CloudChecks.retainAuthorization(url, next)
+                            url = next
+                            continue
                         }
-                    }
-                    val parallel = connection.getHeaderField("Accept-Ranges").orEmpty().trim().equals("bytes", true) &&
-                        ParallelDownload.transfer(url, sendAuthorization, temporary.toFile(), length,
-                            connection.getHeaderField("ETag"), expectedSha != null,
-                            connect = ::downloadConnection, checkCancelled = checkCancelled,
-                            onSupported = { workers -> connection.disconnect(); onProgress("动态分段下载（${workers}线程）") }, onBytes = report)
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    var total = 0L
-                    // Parallel workers have closed and joined. Verify the assembled file before publication.
-                    BufferedInputStream(if (parallel) Files.newInputStream(temporary) else connection.inputStream).use { input ->
-                        checkCancelled()
-                        rejectHtml(input)
-                        val output = if (parallel) null else Files.newOutputStream(temporary).buffered()
-                        output.use {
-                            val buffer = ByteArray(64 * 1024)
-                            while (true) {
-                                checkCancelled()
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                if (read == 0) continue
-                                if (read.toLong() > CloudChecks.MAX_DOWNLOAD_BYTES - total) throw CloudException("下载实际大小超过512MiB")
-                                total += read
-                                digest.update(buffer, 0, read)
-                                output?.write(buffer, 0, read)
-                                if (!parallel) report(total)
+                        if (DownloadRetry.transientStatus(status)) throw DownloadRetry.NetworkFailure("下载服务暂时不可用（HTTP $status）")
+                        if (status != 200) throw httpFailure(connection, readBounded(connection.errorStream, MAX_ERROR_BYTES), CloudChecks.isApi(url))
+                        val length = connection.contentLengthLong
+                        if (length > CloudChecks.MAX_DOWNLOAD_BYTES) throw CloudException("下载超过512MiB")
+                        if (expectedSize > 0 && length >= 0 && length != expectedSize) throw CloudException("下载资源大小已变化，请刷新后重试")
+                        val type = connection.contentType.orEmpty().substringBefore(';').trim().lowercase(Locale.ROOT)
+                        if (type == "text/html" || type == "application/xhtml+xml" || type.startsWith("multipart/")) throw CloudException("下载返回HTML或无效多段响应，已拒绝保存")
+                        if (CloudChecks.isApi(url) && "/releases/assets/" in url.path && type.contains("json")) {
+                            throw CloudException("GitHub未返回资源文件，请刷新发行资源后重试")
+                        }
+                        val encoding = connection.contentEncoding
+                        if (!encoding.isNullOrBlank() && !encoding.equals("identity", true)) throw CloudException("下载返回不支持的内容编码")
+                        val etag = ParallelDownload.strongEtag(connection.getHeaderField("ETag"))
+                        val rangeSupported = connection.getHeaderField("Accept-Ranges").orEmpty().trim().equals("bytes", true) &&
+                            ParallelDownload.canTransfer(length, etag, expectedSha != null || expectedBlob != null)
+                        resumeDirectory?.takeIf { rangeSupported }?.let { directory ->
+                            checkpoint = DownloadCheckpoint.open(directory, key, identity, length, etag, checkCancelled)
+                            staged = checkpoint!!.file.toPath()
+                        }
+                        val required = expectedSize.takeIf { it > 0 } ?: length
+                        val available = parent.toFile().usableSpace
+                        if (checkpoint == null && required > 0 && available > 0 && available < required) throw CloudException("应用下载暂存空间不足，请先释放空间")
+                        val progressSize = expectedSize.takeIf { it > 0 } ?: length.takeIf { it >= 0 }
+                        onDownloadProgress(0L, progressSize)
+                        var nextProgress = 1024L * 1024
+                        val report: (Long) -> Unit = { bytes ->
+                            onDownloadProgress(bytes, progressSize)
+                            if (bytes >= nextProgress) {
+                                onProgress("已下载 ${bytes / (1024 * 1024)} MiB")
+                                nextProgress = bytes + 1024 * 1024
                             }
                         }
-                    }
-                    if ((length >= 0 && total != length) || (expectedSize > 0 && total != expectedSize)) throw CloudException("下载不完整或资源大小已变化")
-                    if (expectedSha != null && CloudChecks.hex(digest.digest()) != expectedSha) throw CloudException("SHA-256校验失败，已拒绝保存")
-                    checkCancelled()
-                    Files.move(temporary, target) // No REPLACE_EXISTING: never overwrite a user file.
-                    onProgress("下载完成")
-                    return target.toFile()
-                } finally {
-                    connection.disconnect()
+                        val parallel = rangeSupported && ParallelDownload.transfer(url, sendAuthorization, staged.toFile(), length,
+                            etag, expectedSha != null || expectedBlob != null,
+                            connect = ::downloadConnection, checkCancelled = checkCancelled,
+                            onSupported = { workers -> connection.disconnect(); onProgress(if (workers == 0) "校验已恢复的完整下载" else "动态分段下载（${workers}线程，8MiB分块）") },
+                            onBytes = report, requestedWorkers = downloadWorkers, checkpoint = checkpoint,
+                            onRetry = { attempt -> onProgress("分块网络中断，立即重试 $attempt/${DownloadRetry.MAX_RETRIES}") })
+                        if (!parallel) {
+                            checkpoint?.discard() // A probe returning 200 must not retain old completed blocks.
+                            staged = temporary
+                        }
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        var total = 0L
+                        val input = BufferedInputStream(if (parallel) Files.newInputStream(staged) else DownloadRetry.network { connection.inputStream })
+                        DownloadRetry.useInput(input, remote = !parallel) {
+                            checkCancelled()
+                            if (parallel) rejectHtml(input) else DownloadRetry.network { rejectHtml(input) }
+                            val output = if (parallel) null else Files.newOutputStream(temporary).buffered() // Truncate every single-stream attempt.
+                            output.use {
+                                val buffer = ByteArray(64 * 1024)
+                                while (true) {
+                                    checkCancelled()
+                                    val read = if (parallel) input.read(buffer) else DownloadRetry.network { input.read(buffer) }
+                                    if (read < 0) break
+                                    if (read == 0) continue
+                                    if (read.toLong() > CloudChecks.MAX_DOWNLOAD_BYTES - total) throw CloudException("下载实际大小超过512MiB")
+                                    total += read
+                                    if ((length >= 0 && total > length) || (expectedSize > 0 && total > expectedSize)) {
+                                        throw CloudException("下载实际大小超过声明长度，已拒绝保存")
+                                    }
+                                    digest.update(buffer, 0, read)
+                                    output?.write(buffer, 0, read)
+                                    if (!parallel) report(total)
+                                }
+                            }
+                        }
+                        if ((length >= 0 && total != length) || (expectedSize > 0 && total != expectedSize)) {
+                            val expectedTotal = length.takeIf { it >= 0 } ?: expectedSize.takeIf { it > 0 }
+                            if (!parallel && expectedTotal != null && total < expectedTotal) throw DownloadRetry.NetworkFailure("下载响应提前结束")
+                            throw CloudException("下载不完整或资源大小已变化")
+                        }
+                        if (expectedSha != null && CloudChecks.hex(digest.digest()) != expectedSha) throw CloudException("SHA-256校验失败，已拒绝保存")
+                        if (expectedBlob != null && CloudChecks.gitBlobSha(staged.toFile()) != expectedBlob) throw CloudException("Git blob校验失败，已拒绝保存")
+                        checkCancelled()
+                        ready = true
+                        break
+                    } finally { connection.disconnect() }
                 }
+                if (!ready) throw CloudException("下载重定向次数过多")
             }
-            throw CloudException("下载重定向次数过多")
+            checkCancelled()
+            // Publication is OUTSIDE all retries; never replace an existing target or replay an uncertain write.
+            Files.move(staged, target)
+            published = true
+            try { checkpoint?.discard() }
+            catch (_: IOException) { throw CloudException("下载数据已完整暂存，但断点记录清理失败；未继续写入目标目录") }
+            onProgress("下载完成")
+            return target.toFile()
+        } catch (error: Throwable) {
+            primaryFailure = error
+            // transfer() has joined every worker. A cleanup error must not change a primary failure into a retry.
+            if (error is CloudException && !published) {
+                try { checkpoint?.discard() }
+                catch (_: IOException) { throw CloudException("${error.message}；断点清理失败，下次下载将重新核验") }
+            }
+            throw error
         } finally {
-            runCatching { Files.deleteIfExists(temporary) }
+            try { checkpoint?.close() }
+            catch (_: IOException) {
+                if (primaryFailure == null) throw CloudException("下载数据已完整暂存，但断点句柄清理失败；未继续写入目标目录")
+            } finally { runCatching { Files.deleteIfExists(temporary) } }
         }
     }
 
@@ -675,6 +725,9 @@ class GitHubCloudClient(
     private inline fun <T> guardedDownload(block: () -> T): T = guarded {
         try {
             block()
+        } catch (error: DownloadRetry.Exhausted) {
+            checkCancelled()
+            throw CloudException("${error.reason}；已立即重试${DownloadRetry.MAX_RETRIES}次，请检查网络后重新发起下载")
         } catch (error: CloudException) {
             checkCancelled()
             throw error

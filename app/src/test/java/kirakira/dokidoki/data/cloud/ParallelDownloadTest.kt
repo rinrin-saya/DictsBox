@@ -25,7 +25,7 @@ import org.junit.rules.TemporaryFolder
 /** Real client/file IO and concurrent workers; deterministic HTTPS replies, no live service. */
 class ParallelDownloadTest {
     @get:Rule val temporary = TemporaryFolder()
-    private val body = ByteArray(4 * 1024 * 1024 + 127) { (it * 31).toByte() }
+    private val body = ByteArray(8 * 8 * 1024 * 1024 + 127) { (it * 31).toByte() }
     private fun digest() = CloudChecks.hex(MessageDigest.getInstance("SHA-256").digest(body))
     private fun target() = File(temporary.newFolder(), "payload")
 
@@ -37,9 +37,10 @@ class ParallelDownloadTest {
         val maximumStreams = AtomicInteger()
         val releasedByDisconnect = AtomicInteger()
         val workerCount = ParallelDownload.workerCountFor(body.size.toLong())
+        private val failures = AtomicInteger(2)
         private val gate = CountDownLatch(workerCount)
         private val blockedReaders = CountDownLatch(workerCount - 1)
-        private data class Response(val code: Int, val bytes: ByteArray, val headers: Map<String, String>,
+        private data class Response(val code: Int, var bytes: ByteArray, val headers: Map<String, String>,
             val length: Long = bytes.size.toLong(), val type: String = "application/octet-stream")
         fun range(connection: HttpURLConnection): LongRange? = connection.getRequestProperty("Range")?.let {
             val match = requireNotNull(Regex("bytes=([0-9]+)-([0-9]+)").matchEntire(it))
@@ -59,20 +60,21 @@ class ParallelDownloadTest {
             }
             val headers = mutableMapOf("Accept-Ranges" to "bytes")
             etag?.let { headers["ETag"] = it }
-            if (mode == "no-range") headers.remove("Accept-Ranges")
+            if (mode == "no-range" || mode == "single-flaky") headers.remove("Accept-Ranges")
             if (range == null || mode == "ignore") {
                 return Response(200, body, headers, if (mode == "unknown") -1L else body.size.toLong())
             }
             headers["Content-Range"] = "bytes ${range.first}-${range.last}/${body.size}"
             val bytes = body.copyOfRange(range.first.toInt(), range.last.toInt() + 1)
             if (range.first == range.last) return Response(206, bytes, headers)
+            if (mode == "later-status" && range.first >= ParallelDownload.CHUNK_BYTES) return Response(503, byteArrayOf(), headers)
             return when (mode) {
                 "range" -> Response(206, bytes, headers + ("Content-Range" to "bytes ${range.first + 1}-${range.last}/${body.size}"))
                 "total" -> Response(206, bytes, headers + ("Content-Range" to "bytes ${range.first}-${range.last}/${body.size + 1}"))
                 "length" -> Response(206, bytes, headers, bytes.size.toLong() + 1)
                 "etag" -> Response(206, bytes, headers + ("ETag" to "\"changed\""))
                 "short" -> Response(206, bytes.copyOf(bytes.size - 1), headers, bytes.size.toLong())
-                "long" -> Response(206, bytes.copyOf(bytes.size + 1), headers, bytes.size.toLong())
+                "long", "long-close" -> Response(206, bytes.copyOf(bytes.size + 1), headers, bytes.size.toLong())
                 "changed" -> Response(200, bytes, headers)
                 "status" -> Response(416, byteArrayOf(), headers)
                 "encoding" -> Response(206, bytes, headers + ("Content-Encoding" to "gzip"))
@@ -85,10 +87,14 @@ class ParallelDownloadTest {
             val disconnected = AtomicBoolean()
             val requested = AtomicBoolean()
             private val disconnectSignal = CountDownLatch(1)
-            private val response by lazy { respond(this) }
+            private val responseDelegate = lazy { respond(this) }
+            private val response by responseDelegate
             override fun connect() {}
             override fun usingProxy() = false
-            override fun disconnect() { disconnected.set(true); disconnectSignal.countDown() }
+            override fun disconnect() {
+                disconnected.set(true); disconnectSignal.countDown()
+                if (responseDelegate.isInitialized()) response.bytes = byteArrayOf() // Keep large retry fixtures bounded.
+            }
             override fun getResponseCode(): Int { requested.set(true); return response.code }
             override fun getContentLengthLong() = response.length
             override fun getContentType() = response.type
@@ -103,9 +109,12 @@ class ParallelDownloadTest {
                 return object : ByteArrayInputStream(response.bytes) {
                     private var started = false
                     private var closed = false
+                    private var delivered = 0
+                    private val failAfterBuffer = worker && mode == "flaky" && range!!.first == 0L && failures.getAndDecrement() > 0
                     private fun beforeRead() {
                         if (started) return
                         started = true
+                        if (mode == "single-flaky" && failures.getAndDecrement() > 0) throw IOException("fixture transient read")
                         if (!worker) return
                         if (barrier) {
                             gate.countDown()
@@ -129,10 +138,15 @@ class ParallelDownloadTest {
                         if (mode == "io") throw IOException("https://example.com/private?signature=must-not-leak")
                     }
                     override fun read(): Int { beforeRead(); return super.read() }
-                    override fun read(bytes: ByteArray, offset: Int, count: Int): Int { beforeRead(); return super.read(bytes, offset, count) }
+                    override fun read(bytes: ByteArray, offset: Int, count: Int): Int {
+                        beforeRead()
+                        if (failAfterBuffer && delivered > 0) throw IOException("fixture interrupted block")
+                        return super.read(bytes, offset, count).also { if (it > 0) delivered += it }
+                    }
                     override fun close() {
                         if (!closed) { closed = true; streams.decrementAndGet() }
                         super.close()
+                        if (worker && mode == "long-close") throw IOException("fixture close failure")
                     }
                 }
             }
@@ -161,7 +175,7 @@ class ParallelDownloadTest {
         assertEquals(server.workerCount, server.maximumStreams.get())
         val ranges = server.requests.mapNotNull { server.range(it) }.drop(1)
         assertTrue(ranges.size > server.workerCount)
-        assertTrue(ranges.all { it.last - it.first + 1 <= 4L * 1024 * 1024 })
+        assertTrue(ranges.all { it.last - it.first + 1 <= ParallelDownload.CHUNK_BYTES })
         assertTrue(ranges.map { it.last - it.first + 1 }.distinct().size > 1)
         assertEquals(0L to body.size.toLong(), events.first())
         assertEquals(body.size.toLong() to body.size.toLong(), events.last())
@@ -182,12 +196,14 @@ class ParallelDownloadTest {
         server.assertClosed()
     }
 
-    @Test fun workerPolicyCapsAtSixteenAndAdaptsRangeSize() {
+    @Test fun workerPolicyUsesEightMiBBlocksWithDefaultEightAndMaximumSixteen() {
         assertEquals(1, ParallelDownload.workerCountFor(256L * 1024))
-        assertEquals(4, ParallelDownload.workerCountFor(4L * 1024 * 1024))
-        assertEquals(16, ParallelDownload.workerCountFor(16L * 1024 * 1024))
-        assertEquals(16, ParallelDownload.workerCountFor(512L * 1024 * 1024))
-        assertTrue(ParallelDownload.chunkBytesFor(64L * 1024 * 1024, 16) > ParallelDownload.chunkBytesFor(8L * 1024 * 1024, 16))
+        assertEquals(1, ParallelDownload.workerCountFor(4L * 1024 * 1024))
+        assertEquals(2, ParallelDownload.workerCountFor(16L * 1024 * 1024))
+        assertEquals(8, ParallelDownload.workerCountFor(512L * 1024 * 1024))
+        assertEquals(16, ParallelDownload.workerCountFor(512L * 1024 * 1024, 16))
+        assertEquals(ParallelDownload.CHUNK_BYTES, ParallelDownload.chunkBytesFor(64L * 1024 * 1024, 16))
+        assertEquals(127L, ParallelDownload.chunkBytesFor(127, 8))
     }
 
     @Test fun weakOrMalformedValidatorsAndMissingRangeAdvertisementStaySingleStream() {
@@ -307,4 +323,216 @@ class ParallelDownloadTest {
             assertTrue(target.parentFile!!.listFiles().orEmpty().isEmpty())
         }
     }
+    @Test fun transportRetriesExactlyFiveTimesWithoutRetryingProtocolOrDiskFailures() {
+        var attempts = 0
+        val retries = mutableListOf<Int>()
+        assertThrows(DownloadRetry.Exhausted::class.java) {
+            DownloadRetry.run({}, { retries += it }) { attempts++; throw DownloadRetry.NetworkFailure("下载中断") }
+        }
+        assertEquals(6, attempts)
+        assertEquals(listOf(1, 2, 3, 4, 5), retries)
+        for (error in listOf(IOException("disk"), CloudException("invalid range"))) {
+            attempts = 0
+            assertThrows(IOException::class.java) { DownloadRetry.run({}) { attempts++; throw error } }
+            assertEquals(1, attempts)
+        }
+        attempts = 0
+        assertThrows(DownloadRetry.Exhausted::class.java) {
+            DownloadRetry.run({}) { DownloadRetry.run({}) { attempts++; throw DownloadRetry.NetworkFailure("下载中断") } }
+        }
+        assertEquals("An exhausted block must not receive another outer retry budget", 6, attempts)
+    }
+
+    @Test fun cancellationDuringRetryDoesNotOpenAnotherConnection() {
+        var attempts = 0
+        var cancelled = false
+        assertThrows(CancellationException::class.java) {
+            DownloadRetry.run({ if (cancelled) throw CancellationException() }, { cancelled = true }) {
+                attempts++; throw DownloadRetry.NetworkFailure("下载中断")
+            }
+        }
+        assertEquals(1, attempts)
+    }
+
+    @Test fun failedBlockRetriesOnlyThatBlockAndDoesNotDoubleCountPartialBytes() {
+        val server = Fixture(body, "flaky")
+        val events = CopyOnWriteArrayList<Long>()
+        val file = server.client(progress = { bytes, _ -> events += bytes })
+            .download(RemoteAsset("a", "https://example.com/data", body.size.toLong(), digest()), target())
+        assertArrayEquals(body, file.readBytes())
+        val chunks = server.requests.mapNotNull { server.range(it) }.filter { it.first != it.last }
+        assertEquals(3, chunks.count { it.first == 0L })
+        assertTrue(chunks.filter { it.first != 0L }.groupingBy { it }.eachCount().values.all { it == 1 })
+        assertTrue(events.zipWithNext().all { (a, b) -> a <= b })
+        assertTrue(events.all { it <= body.size })
+        assertEquals(body.size.toLong(), events.last())
+        server.assertClosed()
+    }
+
+    @Test fun singleStreamRetriesStartFromZeroAndPublishOnlyTheCompleteResponse() {
+        val server = Fixture(body, "single-flaky")
+        assertArrayEquals(body, server.client().downloadUrl("https://example.com/data", target()).readBytes())
+        assertEquals(3, server.requests.size)
+        assertTrue(server.requests.all { server.range(it) == null })
+        server.assertClosed()
+    }
+
+    private fun pauseWithOneCompletedBlock(root: File) {
+        val server = Fixture(body)
+        val cancelled = AtomicBoolean()
+        val client = server.client(check = { if (cancelled.get()) throw CancellationException() },
+            progress = { bytes, _ -> if (bytes > ParallelDownload.CHUNK_BYTES) cancelled.set(true) }).apply {
+            downloadWorkers = 1; resumeDirectory = root; resumeNamespace = "stable-task"
+        }
+        val file = target()
+        assertThrows(CancellationException::class.java) { client.downloadUrl("https://example.com/data", file) }
+        assertFalse(file.exists())
+        assertEquals(1, root.listFiles().orEmpty().count { it.name.endsWith(".part") })
+        val record = root.listFiles().orEmpty().single { it.name.endsWith(".json") }.readText()
+        assertFalse(record.contains("https://"))
+        assertFalse(record.contains("sample-token"))
+        server.assertClosed()
+    }
+
+    @Test fun newClientResumesVerifiedBlocksAcrossDifferentStagingDirectories() {
+        val root = temporary.newFolder()
+        pauseWithOneCompletedBlock(root)
+        val server = Fixture(body)
+        val client = server.client().apply { resumeDirectory = root; resumeNamespace = "stable-task" }
+        assertArrayEquals(body, client.downloadUrl("https://example.com/data", target()).readBytes())
+        val chunks = server.requests.mapNotNull { server.range(it) }.filter { it.first != it.last }
+        assertTrue(chunks.isNotEmpty())
+        assertTrue("The synced first block must not be downloaded again", chunks.all { it.first >= ParallelDownload.CHUNK_BYTES })
+        assertFalse(root.listFiles().orEmpty().any { it.name.endsWith(".part") || it.name.endsWith(".json") })
+        server.assertClosed()
+    }
+
+    @Test fun changedRemoteVersionRestartsInsteadOfMixingSameSizeResources() {
+        val root = temporary.newFolder()
+        pauseWithOneCompletedBlock(root)
+        val changed = body.copyOf().apply { this[0] = (this[0].toInt() xor 1).toByte() }
+        val server = Fixture(changed, etag = "\"version-2\"")
+        val client = server.client().apply { resumeDirectory = root; resumeNamespace = "stable-task" }
+        assertArrayEquals(changed, client.downloadUrl("https://example.com/data", target()).readBytes())
+        assertTrue(server.requests.mapNotNull { server.range(it) }.any { it.first == 0L && it.last > 0L })
+        server.assertClosed()
+    }
+
+    @Test fun damagedSavedBlockIsFetchedAgainBeforePublication() {
+        val root = temporary.newFolder()
+        pauseWithOneCompletedBlock(root)
+        val partial = root.listFiles().orEmpty().single { it.name.endsWith(".part") }
+        java.io.RandomAccessFile(partial, "rw").use { it.write(123) }
+        val server = Fixture(body)
+        val client = server.client().apply { resumeDirectory = root; resumeNamespace = "stable-task" }
+        assertArrayEquals(body, client.downloadUrl("https://example.com/data", target()).readBytes())
+        assertTrue(server.requests.mapNotNull { server.range(it) }.any { it.first == 0L && it.last > 0L })
+        server.assertClosed()
+    }
+
+    @Test fun malformedManifestIsSafelyRebuilt() {
+        val root = temporary.newFolder()
+        pauseWithOneCompletedBlock(root)
+        root.listFiles().orEmpty().single { it.name.endsWith(".json") }.writeText("{broken")
+        val server = Fixture(body)
+        val client = server.client().apply { resumeDirectory = root; resumeNamespace = "stable-task" }
+        assertArrayEquals(body, client.downloadUrl("https://example.com/data", target()).readBytes())
+        assertTrue(server.requests.mapNotNull { server.range(it) }.any { it.first == 0L && it.last > 0L })
+        server.assertClosed()
+    }
+
+    @Test fun checkpointRejectsConcurrentWritersWithoutDeletingTheLockInode() {
+        val root = temporary.newFolder()
+        val key = DownloadCheckpoint.hash("task")
+        DownloadCheckpoint.open(root, key, "identity", 4L * 1024 * 1024, "\"v1\"", {}).use { checkpoint ->
+            assertThrows(CloudException::class.java) { DownloadCheckpoint.open(root, key, "identity", 4L * 1024 * 1024, "\"v1\"", {}) }
+            checkpoint.discard()
+            assertTrue(File(root, "$key.lock").isFile)
+            assertThrows(CloudException::class.java) { DownloadCheckpoint.open(root, key, "identity", 4L * 1024 * 1024, "\"v1\"", {}) }
+        }
+    }
+
+    @Test fun socketCloseFailureCannotMaskProtocolCancellationOrDiskErrors() {
+        for (primary in listOf(CloudException("bad range"), IOException("disk full"), CancellationException())) {
+            var attempts = 0
+            val input = object : ByteArrayInputStream(byteArrayOf()) {
+                override fun close() { throw IOException("https://example.com/private?secret=hidden") }
+            }
+            val actual = assertThrows(primary.javaClass) {
+                DownloadRetry.run({}) {
+                    attempts++
+                    DownloadRetry.useInput(input) { throw primary }
+                }
+            }
+            assertSame(primary, actual)
+            assertEquals(1, attempts)
+        }
+    }
+
+    @Test fun invalidRangeWithFailingCloseIsNotRetried() {
+        val server = Fixture(body, "long-close")
+        val file = target()
+        val client = server.client().apply { downloadWorkers = 1 }
+        val failure = assertThrows(CloudException::class.java) { client.downloadUrl("https://example.com/data", file) }
+        assertFalse(failure.message.orEmpty().contains("重试5次"))
+        assertEquals(3, server.requests.size) // Initial response, probe, one invalid block only.
+        assertUnpublished(file, server)
+    }
+
+    @Test fun transientHttpExhaustionRetainsCompletedBlocksForTheNextClient() {
+        val root = temporary.newFolder()
+        val server = Fixture(body, "later-status")
+        val client = server.client().apply { downloadWorkers = 1; resumeDirectory = root; resumeNamespace = "stable-task" }
+        val file = target()
+        val failure = assertThrows(CloudException::class.java) { client.downloadUrl("https://example.com/data", file) }
+        assertTrue(failure.message.orEmpty().contains("重试5次"))
+        assertEquals(6, server.requests.mapNotNull { server.range(it) }.count { it.first == ParallelDownload.CHUNK_BYTES })
+        assertFalse(file.exists())
+        server.assertClosed()
+        val resumed = Fixture(body)
+        val next = resumed.client().apply { resumeDirectory = root; resumeNamespace = "stable-task" }
+        assertArrayEquals(body, next.downloadUrl("https://example.com/data", target()).readBytes())
+        assertTrue(resumed.requests.mapNotNull { resumed.range(it) }.filter { it.first != it.last }.all { it.first >= ParallelDownload.CHUNK_BYTES })
+        resumed.assertClosed()
+    }
+
+    @Test fun fullyCompletedCheckpointStillChecksRemoteAndFileWithoutStartingWorkers() {
+        val root = temporary.newFolder()
+        val key = DownloadCheckpoint.hash("stable-task\nhttps://example.com/data")
+        val identity = DownloadCheckpoint.hash("$key\n0\nnull\nnull\n")
+        DownloadCheckpoint.open(root, key, identity, body.size.toLong(), "\"version-1\"", {}).use { checkpoint ->
+            java.io.RandomAccessFile(checkpoint.file, "rw").use { output -> output.write(body); output.fd.sync() }
+            val chunks = (body.size - 1) / ParallelDownload.CHUNK_BYTES.toInt() + 1
+            repeat(chunks) { index ->
+                val start = index * ParallelDownload.CHUNK_BYTES.toInt()
+                val length = minOf(ParallelDownload.CHUNK_BYTES.toInt(), body.size - start)
+                val digest = MessageDigest.getInstance("SHA-256").apply { update(body, start, length) }
+                checkpoint.complete(index, CloudChecks.hex(digest.digest()))
+            }
+        }
+        val server = Fixture(body)
+        val client = server.client().apply { resumeDirectory = root; resumeNamespace = "stable-task" }
+        assertArrayEquals(body, client.downloadUrl("https://example.com/data", target()).readBytes())
+        assertEquals(2, server.requests.size)
+        assertTrue(server.workers.isEmpty())
+        server.assertClosed()
+    }
+
+    @Test fun checkpointQuotaNeverEvictsAnActiveFileAndEvictsUnusedPayloadOnly() {
+        val root = temporary.newFolder()
+        val first = DownloadCheckpoint.hash("first")
+        val second = DownloadCheckpoint.hash("second")
+        val size = 300L * 1024 * 1024
+        DownloadCheckpoint.open(root, first, "one", size, "\"v1\"", {}).use { active ->
+            assertThrows(CloudException::class.java) { DownloadCheckpoint.open(root, second, "two", size, "\"v1\"", {}) }
+            assertEquals(size, active.file.length())
+        }
+        DownloadCheckpoint.open(root, second, "two", size, "\"v1\"", {}).use {
+            assertFalse(File(root, "$first.part").exists())
+            assertFalse(File(root, "$first.json").exists())
+            assertTrue(File(root, "$first.lock").isFile)
+            assertTrue(root.listFiles().orEmpty().filter { file -> file.name.endsWith(".part") }.sumOf { file -> file.length() } <= CloudChecks.MAX_DOWNLOAD_BYTES)
+        }
+    }
+
 }

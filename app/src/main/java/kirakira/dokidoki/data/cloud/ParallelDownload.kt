@@ -4,6 +4,7 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.CancellationException
@@ -19,29 +20,33 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Single-file transfer only. The caller retains the original, unread 200 response for fallback. */
 internal object ParallelDownload {
     internal const val MAX_WORKERS = 16
+    internal const val DEFAULT_WORKERS = 8
+    internal const val CHUNK_BYTES = 8L * 1024 * 1024
     internal const val MIN_TRANSFER_BYTES = 4L * 1024 * 1024
-    private const val WORKER_TARGET_BYTES = 1024L * 1024
-    private const val MIN_CHUNK_BYTES = 256L * 1024
-    private const val MAX_CHUNK_BYTES = 4L * 1024 * 1024
     private const val MAX_REDIRECTS = 5
     private val contentRange = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)", RegexOption.IGNORE_CASE)
 
-    internal fun workerCountFor(size: Long): Int = if (size <= 0L) 1 else
-        (((size - 1) / WORKER_TARGET_BYTES + 1).coerceIn(1L, MAX_WORKERS.toLong())).toInt()
+    internal fun workerCountFor(size: Long, requested: Int = DEFAULT_WORKERS): Int {
+        require(requested in 1..MAX_WORKERS)
+        return if (size <= 0L) 1 else ((size - 1) / CHUNK_BYTES + 1).coerceAtMost(requested.toLong()).toInt()
+    }
 
     internal fun chunkBytesFor(remaining: Long, workers: Int): Long {
         require(remaining > 0L && workers in 1..MAX_WORKERS)
-        val slices = workers.toLong() * 4
-        return ((remaining + slices - 1) / slices).coerceIn(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES).coerceAtMost(remaining)
+        return minOf(CHUNK_BYTES, remaining)
     }
+
+    internal fun canTransfer(size: Long, etag: String?, hasDigest: Boolean) =
+        size in MIN_TRANSFER_BYTES..CloudChecks.MAX_DOWNLOAD_BYTES && (strongEtag(etag) != null || hasDigest)
 
     fun transfer(
         original: URL, authorize: Boolean, destination: File, size: Long, initialEtag: String?, hasDigest: Boolean,
         connect: (URL, Boolean) -> HttpURLConnection, checkCancelled: () -> Unit,
         onSupported: (Int) -> Unit, onBytes: (Long) -> Unit,
+        requestedWorkers: Int = DEFAULT_WORKERS, checkpoint: DownloadCheckpoint? = null, onRetry: (Int) -> Unit = {},
     ): Boolean {
         val etag = strongEtag(initialEtag)
-        if (size < MIN_TRANSFER_BYTES || size > CloudChecks.MAX_DOWNLOAD_BYTES || (etag == null && !hasDigest)) return false
+        if (!canTransfer(size, etag, hasDigest)) return false
         val stopped = AtomicBoolean(false)
         val connections = ConcurrentHashMap.newKeySet<HttpURLConnection>()
         fun checkActive() {
@@ -63,10 +68,10 @@ internal object ParallelDownload {
                 var retained = false
                 try {
                     connections.add(connection)
-                    checkActive() // Also closes a connection registered concurrently with cancellation.
+                    checkActive()
                     connection.setRequestProperty("Range", "bytes=$start-$end")
                     if (etag != null) connection.setRequestProperty("If-Range", etag)
-                    val status = connection.responseCode
+                    val status = DownloadRetry.network { connection.responseCode }
                     if (status in listOf(301, 302, 303, 307, 308)) {
                         if (redirects == MAX_REDIRECTS) throw CloudException("分段下载重定向次数过多")
                         val location = connection.getHeaderField("Location") ?: throw CloudException("分段下载重定向缺少目标")
@@ -85,8 +90,9 @@ internal object ParallelDownload {
         }
         fun validate(connection: HttpURLConnection, start: Long, end: Long) {
             checkActive()
-            val status = connection.responseCode
-            if (status != 206) throw CloudException("分段下载失败（HTTP $status），已停止；不会自动重试")
+            val status = DownloadRetry.network { connection.responseCode }
+            if (DownloadRetry.transientStatus(status)) throw DownloadRetry.NetworkFailure("分段下载服务暂时不可用（HTTP $status）")
+            if (status != 206) throw CloudException("分段下载失败（HTTP $status），已停止以避免混合不同版本")
             val range = contentRange.matchEntire(connection.getHeaderField("Content-Range").orEmpty().trim())
             if (range == null || range.groupValues[1].toLongOrNull() != start ||
                 range.groupValues[2].toLongOrNull() != end || range.groupValues[3].toLongOrNull() != size) {
@@ -108,78 +114,93 @@ internal object ParallelDownload {
             }
         }
 
-        val probe = open(0, 0)
-        try {
-            // No transferred bytes or worker threads yet: a server ignoring Range uses the original 200.
-            if (probe.responseCode == 200) return false
-            validate(probe, 0, 0)
-            probe.inputStream.use { input ->
-                checkActive()
-                if (input.read() < 0 || input.read() != -1) throw CloudException("分段下载探测不完整，已停止")
-            }
-            checkActive()
-        } finally {
-            close(probe)
+        val supported = DownloadRetry.run(::checkActive, onRetry) {
+            val probe = open(0, 0)
+            try {
+                if (DownloadRetry.network { probe.responseCode } == 200) false else {
+                    validate(probe, 0, 0)
+                    val input = DownloadRetry.network { probe.inputStream }
+                    DownloadRetry.useInput(input) {
+                        checkActive()
+                        if (DownloadRetry.network { input.read() } < 0) throw DownloadRetry.NetworkFailure("分段下载探测不完整")
+                        if (DownloadRetry.network { input.read() } != -1) throw CloudException("分段下载探测超出请求范围")
+                    }
+                    checkActive()
+                    true
+                }
+            } finally { close(probe) }
         }
-        val workerCount = workerCountFor(size)
+        if (!supported) return false
+        val blockCount = ((size - 1) / CHUNK_BYTES + 1).toInt()
+        val pending = (0 until blockCount).filter { checkpoint?.isComplete(it) != true }
+        val workerCount = minOf(workerCountFor(size, requestedWorkers), pending.size)
         onSupported(workerCount)
         checkActive()
-        RandomAccessFile(destination, "rw").use { it.setLength(size) }
+        if (checkpoint == null) RandomAccessFile(destination, "rw").use { it.setLength(size) }
+        val progressLock = Any()
+        val highWater = LongArray(blockCount) { index ->
+            if (checkpoint?.isComplete(index) == true) minOf(CHUNK_BYTES, size - index * CHUNK_BYTES) else 0L
+        }
+        var total = highWater.sum()
+        onBytes(total)
+        if (pending.isEmpty()) return true // Still probed the remote version; caller must verify the whole file.
         val threads = CopyOnWriteArrayList<Thread>()
         val pool = Executors.newFixedThreadPool(workerCount) { task ->
             Thread(task, "cloud-range-download").also { threads += it }
         }
         val completed = ExecutorCompletionService<Unit>(pool)
         val futures = mutableListOf<Future<Unit>>()
-        val progressLock = Any()
         val rangeLock = Any()
-        var nextStart = 0L
-        fun claimRange(): LongRange? = synchronized(rangeLock) {
-            val remaining = size - nextStart
-            if (remaining <= 0L) null else {
-                val length = chunkBytesFor(remaining, workerCount)
-                val start = nextStart
-                val end = start + length - 1
-                nextStart = end + 1
-                start..end
-            }
-        }
-        var total = 0L
+        var next = 0
+        fun claimBlock(): Int? = synchronized(rangeLock) { if (next == pending.size) null else pending[next++] }
         try {
             repeat(workerCount) {
                 futures += completed.submit(Callable {
                     while (true) {
                         checkActive()
-                        val range = claimRange() ?: break
-                        val start = range.first
-                        val end = range.last
-                        val connection = open(start, end)
-                        try {
-                            validate(connection, start, end)
-                            RandomAccessFile(destination, "rw").use { output ->
-                                output.seek(start)
-                                connection.inputStream.buffered().use { input ->
-                                    val buffer = ByteArray(64 * 1024)
-                                    var remaining = end - start + 1
-                                    while (true) {
-                                        checkActive()
-                                        val count = input.read(buffer)
-                                        if (count < 0) break
-                                        if (count == 0) continue
-                                        if (count.toLong() > remaining) throw CloudException("分段下载超出请求范围，已拒绝保存")
-                                        output.write(buffer, 0, count)
-                                        remaining -= count
-                                        synchronized(progressLock) {
+                        val index = claimBlock() ?: break
+                        val start = index * CHUNK_BYTES
+                        val end = minOf(start + CHUNK_BYTES, size) - 1
+                        DownloadRetry.run(::checkActive, onRetry) {
+                            val connection = open(start, end)
+                            try {
+                                validate(connection, start, end)
+                                RandomAccessFile(destination, "rw").use { output ->
+                                    output.seek(start)
+                                    val input = DownloadRetry.network { connection.inputStream.buffered() }
+                                    val digest = MessageDigest.getInstance("SHA-256")
+                                    DownloadRetry.useInput(input) {
+                                        val buffer = ByteArray(64 * 1024)
+                                        var received = 0L
+                                        val length = end - start + 1
+                                        while (true) {
                                             checkActive()
-                                            total += count
-                                            onBytes(total)
+                                            val count = DownloadRetry.network { input.read(buffer) }
+                                            if (count < 0) break
+                                            if (count == 0) continue
+                                            if (count.toLong() > length - received) throw CloudException("分段下载超出请求范围，已拒绝保存")
+                                            output.write(buffer, 0, count)
+                                            digest.update(buffer, 0, count)
+                                            received += count
+                                            synchronized(progressLock) {
+                                                checkActive()
+                                                if (received > highWater[index]) {
+                                                    total += received - highWater[index]
+                                                    highWater[index] = received
+                                                    onBytes(total)
+                                                }
+                                            }
                                         }
+                                        if (received != length) throw DownloadRetry.NetworkFailure("分段下载响应提前结束")
                                     }
-                                    if (remaining != 0L) throw CloudException("分段下载不完整，已拒绝保存")
+                                    checkActive()
+                                    if (checkpoint != null) {
+                                        output.fd.sync()
+                                        checkActive()
+                                        checkpoint.complete(index, CloudChecks.hex(digest.digest()))
+                                    }
                                 }
-                            }
-                        } finally {
-                            close(connection)
+                            } finally { close(connection) }
                         }
                     }
                     Unit
@@ -205,7 +226,7 @@ internal object ParallelDownload {
             futures.forEach { it.cancel(true) }
             connections.forEach { close(it) }
             pool.shutdownNow()
-            // Future cancellation is not a closed socket/file handle. Join before the caller removes .part.
+            // Cancellation is not a closed socket/file handle. Join before checkpoint cleanup/publication.
             var interrupted = Thread.interrupted()
             while (!pool.isTerminated) {
                 try { pool.awaitTermination(100, TimeUnit.MILLISECONDS) }
@@ -221,8 +242,8 @@ internal object ParallelDownload {
         }
     }
 
-    private fun strongEtag(value: String?): String? = value?.trim()?.takeIf { tag ->
+    internal fun strongEtag(value: String?): String? = value?.trim()?.takeIf { tag ->
         tag.length in 2..1024 && tag.first() == '"' && tag.last() == '"' &&
-            tag.substring(1, tag.lastIndex).all { it == '\u0021' || it in '\u0023'..'\u007e' || it in '\u0080'..'\u00ff' }
+            tag.substring(1, tag.lastIndex).all { it.code == 0x21 || it.code in 0x23..0x7e || it.code in 0x80..0xff }
     }
 }

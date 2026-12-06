@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -126,7 +127,7 @@ fun CloudScreen(
             DictTopBar("云端", trailingAction = {
                 if (selectedPage == 0) GlassIconButton(onClick = { if (enabled) directoryPickerPage = false }, size = 44.dp) {
                     Icon(MiuixIcons.Symbol.MoveFile.toImageVector(weight = SymbolWeights.Medium),
-                        "选择解压路径", Modifier.size(28.dp), tint = if (enabled) DictTheme.palette.accent else DictTheme.palette.text2)
+                        "选择解压路径", Modifier.size(28.dp), tint = if (DictTheme.palette.isDark) Color.White else Color.Black)
                 } else GlassIconButton(onClick = { if (enabled) directoryPickerPage = true }, size = 44.dp) {
                     Icon(MiuixIcons.Symbol.MoveFile.toImageVector(weight = SymbolWeights.Medium),
                         "选择本地文件夹", Modifier.size(28.dp), tint = if (enabled) DictTheme.palette.accent else DictTheme.palette.text2)
@@ -159,7 +160,7 @@ fun CloudScreen(
         }
         if (selectedPage == 0) {
             val batchEnabled = enabled && targetSelected && state.selectedDownloadIds.isNotEmpty()
-            Row(Modifier.fillMaxWidth().padding(start = 40.dp, end = 24.dp, top = 6.dp, bottom = 6.dp),
+            Row(Modifier.fillMaxWidth().padding(start = 40.dp, end = 24.dp, top = 6.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("下载任务", modifier = Modifier.weight(1f).clickable(
                     interactionSource = remember { MutableInteractionSource() }, indication = null, enabled = enabled,
@@ -172,7 +173,7 @@ fun CloudScreen(
                         if (!batchEnabled) disabled()
                     }) {
                     Icon(MiuixIcons.Symbol.Download.toImageVector(weight = SymbolWeights.Medium), null,
-                        Modifier.size(24.dp), tint = if (batchEnabled) DictTheme.palette.accent else DictTheme.palette.text2)
+                        Modifier.size(24.dp), tint = DictTheme.palette.accent)
                 }
             }
             if (state.profile.downloadTasks.isEmpty()) {
@@ -222,14 +223,15 @@ fun CloudScreen(
         OverlayDialog(show = true, title = if (source) "上传文件夹" else "解压路径",
             summary = if (path.isBlank()) "尚未选择文件夹" else directoryLabel(path),
             onDismissRequest = { directoryPickerPage = null }) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(Modifier.fillMaxWidth()
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                TextButton("取消", onClick = { directoryPickerPage = null }, modifier = Modifier.weight(1f))
+                Box(Modifier.weight(1f)
                     .background(if (enabled) DictTheme.palette.accent else DictTheme.palette.card2, RoundedCornerShape(12.dp))
                     .clickable(enabled = enabled) { directoryPickerPage = null; onPickDirectory(source) }
                     .padding(horizontal = 16.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
                     Text("选择文件夹", color = if (enabled) DictTheme.palette.onAccent else DictTheme.palette.text2, fontSize = 14.sp)
                 }
-                TextButton("取消", onClick = { directoryPickerPage = null }, modifier = Modifier.fillMaxWidth())
             }
         }
     }
