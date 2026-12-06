@@ -144,9 +144,8 @@ fun CloudScreen(
             })
         },
     ) {
-        Spacer(Modifier.height(8.dp))
         key(selectedPage) {
-            CloudPanel("GitHub Token") {
+            CloudPanel("GitHub Token", topPadding = 0.dp, bottomPadding = if (selectedPage == 0) 0.dp else 6.dp) {
                 CloudField("", if (selectedPage == 0) downloadToken else uploadToken,
                     state.configurationLoaded && !state.busy, secret = true,
                     description = if (selectedPage == 0) "下载 Token输入" else "上传 Token输入") { value ->
@@ -227,7 +226,8 @@ fun CloudScreen(
                 verticalAlignment = Alignment.CenterVertically) {
                 TextButton("取消", onClick = { directoryPickerPage = null }, modifier = Modifier.weight(1f))
                 TextButton("选择文件夹", enabled = enabled,
-                    onClick = { directoryPickerPage = null; onPickDirectory(source) }, modifier = Modifier.weight(1f))
+                    onClick = { directoryPickerPage = null; onPickDirectory(source) }, modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.textButtonColorsPrimary())
             }
         }
     }
@@ -408,8 +408,8 @@ private fun CloudBusyLine(state: CloudUiState, viewModel: CloudViewModel) {
 }
 
 @Composable
-private fun CloudPanel(title: String, content: @Composable ColumnScope.() -> Unit) {
-    DictCard(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp)) {
+private fun CloudPanel(title: String, topPadding: Dp = 6.dp, bottomPadding: Dp = 6.dp, content: @Composable ColumnScope.() -> Unit) {
+    DictCard(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = topPadding, bottom = bottomPadding)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(title, color = DictTheme.palette.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
             content()
