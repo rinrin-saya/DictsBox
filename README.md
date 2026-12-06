@@ -6,7 +6,7 @@
 
 基于 Kotlin、Compose Multiplatform 与 Miuix 的离线词库处理工具。
 
-[![Release](https://img.shields.io/github/v/release/LikeLucia/dict?style=flat-square)](https://github.com/rinrin-saya/DictsBox/releases/latest)
+[![Release](https://img.shields.io/github/v/release/rinrin-saya/DictsBox?style=flat-square)](https://github.com/rinrin-saya/DictsBox/releases/latest)
 [![Build](https://github.com/rinrin-saya/DictsBox/actions/workflows/Android-APK.yml/badge.svg)](https://github.com/rinrin-saya/DictsBox/actions/workflows/Android-APK.yml)
 [![Android](https://img.shields.io/badge/Android-13.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](#下载)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-607D8B?style=flat-square)](LICENSE)
