@@ -485,6 +485,60 @@ class GitHubProtocolTest {
         return client to replies
     }
 
+    @Test fun uploadIdentityIsAppliedToBothInitializationAndSnapshotCommits() {
+        for (identity in listOf(CommitIdentity(), CommitIdentity(" Fixture Author ", " fixture@example.com "), CommitIdentity("", ""))) {
+            val file = temporary.newFile().apply { writeText("local") }
+            val (client, requests) = emptyClient(file)
+            val files = mapOf("a.yaml" to file); val location = GitHubLocation("owner/repo")
+            client.upload(location, files, client.previewUpload(location, files, null), identity)
+            val writes = requests.filter { it.requestMethod == "PUT" || (it.requestMethod == "POST" && it.url.path.endsWith("/git/commits")) }
+            assertEquals(2, writes.size)
+            for (write in writes) {
+                val body = JSONObject(write.sent.toString("UTF-8"))
+                for (role in listOf("author", "committer")) {
+                    val metadata = body.getJSONObject(role)
+                    assertEquals(identity.normalized().name, metadata.getString("name"))
+                    assertEquals(identity.normalized().email, metadata.getString("email"))
+                    assertFalse(metadata.has("date"))
+                }
+            }
+            assertTrue(requests.all { it.getRequestProperty("Authorization") == "Bearer sample-token" })
+            assertFalse(requests.any { it.url.path == "/user" })
+        }
+    }
+
+    @Test fun nonemptyUploadUsesTheSelectedIdentityWithoutChangingAuthorizationOrForce() {
+        for (identity in listOf(CommitIdentity(), CommitIdentity(" Fixture Author ", " fixture@example.com "))) {
+            val file = temporary.newFile().apply { writeText("local") }
+            val (client, requests) = existingClient(file)
+            val files = mapOf("a.yaml" to file); val location = GitHubLocation("owner/repo")
+            client.upload(location, files, client.previewUpload(location, files, null), identity)
+            val body = JSONObject(requests.single { it.requestMethod == "POST" && it.url.path.endsWith("/git/commits") }.sent.toString("UTF-8"))
+            for (role in listOf("author", "committer")) {
+                assertEquals(identity.normalized().name, body.getJSONObject(role).getString("name"))
+                assertEquals(identity.normalized().email, body.getJSONObject(role).getString("email"))
+            }
+            assertFalse(requests.any { it.url.path.endsWith("/contents/README.md") })
+            assertTrue(requests.all { it.getRequestProperty("Authorization") == "Bearer sample-token" })
+            assertFalse(JSONObject(requests.single { it.requestMethod == "PATCH" }.sent.toString("UTF-8")).getBoolean("force"))
+        }
+    }
+
+    @Test fun invalidCommitIdentityCannotStartRequestsOrConsumeTheUploadPlan() {
+        val file = temporary.newFile().apply { writeText("local") }
+        val (client, requests) = existingClient(file)
+        val files = mapOf("a.yaml" to file); val location = GitHubLocation("owner/repo")
+        val preview = client.previewUpload(location, files, null)
+        val count = requests.size
+        for (identity in listOf(CommitIdentity("", "fixture@example.com"), CommitIdentity("Fixture", "bad"),
+            CommitIdentity("bad\nname", "fixture@example.com"), CommitIdentity("Fixture", "@example.com"))) {
+            val failure = assertThrows(CloudException::class.java) { client.upload(location, files, preview, identity) }
+            assertTrue(failure.message.orEmpty().contains("提交身份"))
+            assertEquals(count, requests.size)
+        }
+        assertEquals(commit, client.upload(location, files, preview, CommitIdentity()).commit)
+    }
+
     @Test fun emptyRepositoryReadsSeedCommitBeforePublishingOneCompleteSchemeCommit() {
         val file = temporary.newFile().apply { writeText("patch: {}\n") }
         val (client, requests) = emptyClient(file)

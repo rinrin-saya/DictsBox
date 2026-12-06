@@ -27,7 +27,10 @@ data class CloudProfile(
     val lastTarget: String = "",
     val lastCommit: String = "",
     val uploadBlacklist: String = "",
+    val commitName: String = CommitIdentity.DEFAULT_NAME,
+    val commitEmail: String = CommitIdentity.DEFAULT_EMAIL,
 ) {
+    fun commitIdentity() = CommitIdentity(commitName, commitEmail).normalized()
     fun location() = GitHubLocation(repository.trim(), branch.trim(), directory.trim())
     fun targetKey() = listOf(repository.trim().lowercase(java.util.Locale.ROOT), branch.trim(), directory.trim(), sourceTree).joinToString("\n")
 }
@@ -59,6 +62,8 @@ internal class CloudPreferences(context: Context) {
             repository = json.optString("repository"), branch = json.optString("branch"),
             directory = json.optString("directory", "scheme"), sourceTree = json.optString("sourceTree"),
             targetTree = json.optString("targetTree"), uploadBlacklist = json.optString("uploadBlacklist"),
+            commitName = json.optString("commitName", CommitIdentity.DEFAULT_NAME),
+            commitEmail = json.optString("commitEmail", CommitIdentity.DEFAULT_EMAIL),
             downloadUrl = download.url, legacyDownload = download.legacy, fileName = download.fileName,
             downloadTasks = DownloadTasks.read(json, download.url, download.fileName),
             lastTarget = json.optString("lastTarget"), lastCommit = json.optString("lastCommit"),
@@ -89,6 +94,7 @@ internal class CloudPreferences(context: Context) {
             put("repository", profile.repository); put("branch", profile.branch); put("directory", profile.directory)
             put("sourceTree", profile.sourceTree); put("targetTree", profile.targetTree)
             put("uploadBlacklist", profile.uploadBlacklist)
+            put("commitName", profile.commitName); put("commitEmail", profile.commitEmail)
             put("downloadUrl", profile.downloadUrl); put("fileName", profile.fileName)
             put("legacyDownload", profile.legacyDownload)
             put("downloadTasks", DownloadTasks.json(profile.downloadTasks))

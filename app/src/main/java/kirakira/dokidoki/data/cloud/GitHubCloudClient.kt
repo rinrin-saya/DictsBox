@@ -166,7 +166,10 @@ class GitHubCloudClient(
 
     /** Calling this authorizes the current preview's conflict overwrites; remote-only files are NEVER deleted. */
     @Synchronized
-    fun upload(location: GitHubLocation, files: Map<String, File>, preview: UploadPreview): UploadResult = guarded {
+    fun upload(location: GitHubLocation, files: Map<String, File>, preview: UploadPreview,
+        identity: CommitIdentity = CommitIdentity()): UploadResult = guarded {
+        val commitIdentity = try { identity.normalized() }
+        catch (error: IllegalArgumentException) { throw CloudException(error.message ?: "提交身份无效") }
         val plan = plans[preview] ?: throw CloudException("预览已失效，请使用同一客户端重新预览")
         if (preview.branch != plan.target.branch || preview.head != plan.head || preview.added != plan.added ||
             preview.changed != plan.changed || preview.unchanged != plan.unchanged ||
@@ -187,7 +190,7 @@ class GitHubCloudClient(
         var rootTree = plan.rootTree
         if (baseHead == null) {
             onProgress("初始化空仓库（只创建安全README，不上传半套方案）")
-            baseHead = initializeEmpty(plan.target, info)
+            baseHead = initializeEmpty(plan.target, info, commitIdentity)
             rootTree = apiObject("GET", "/repos/${plan.target.repository}/git/commits/$baseHead")
                 .getJSONObject("tree").gitSha()
         }
@@ -206,6 +209,8 @@ class GitHubCloudClient(
         checkCancelled()
         val commit = apiObject("POST", "/repos/${plan.target.repository}/git/commits",
             JSONObject().put("message", "Sync scheme snapshot")
+                .put("author", JSONObject().put("name", commitIdentity.name).put("email", commitIdentity.email))
+                .put("committer", JSONObject().put("name", commitIdentity.name).put("email", commitIdentity.email))
                 .put("tree", newTree).put("parents", JSONArray().put(baseHead))).gitSha()
         // Check again immediately before publication. Blobs/trees/commits above are not visible snapshots yet.
         verifyLocal(files, plan.local)
@@ -345,12 +350,14 @@ class GitHubCloudClient(
         if (localSnapshot(files) != expected) throw CloudException("本地快照在预览后变化，请重新预览；未发布旧计划")
     }
 
-    private fun initializeEmpty(target: Target, info: RepositoryInfo): String {
+    private fun initializeEmpty(target: Target, info: RepositoryInfo, identity: CommitIdentity): String {
         if (currentHead(target.repository, target.branch) != null) throw staleRemote()
         if (uploadRepository(target.repository).isPrivate != info.isPrivate) throw visibilityChanged()
         val content = "# Scheme snapshots\n\nInitialized safely before the first complete scheme snapshot.\n"
         val created = apiObject("PUT", "/repos/${target.repository}/contents/README.md",
             JSONObject().put("message", "Initialize snapshot repository")
+                .put("author", JSONObject().put("name", identity.name).put("email", identity.email))
+                .put("committer", JSONObject().put("name", identity.name).put("email", identity.email))
                 .put("content", Base64.getEncoder().encodeToString(content.toByteArray(Charsets.UTF_8))))
         val seed = created.getJSONObject("commit").gitSha()
         val seedCommit = apiObject("GET", "/repos/${target.repository}/git/commits/$seed")

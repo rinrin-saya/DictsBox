@@ -19,6 +19,34 @@ data class GitHubLocation(
     val directory: String = "scheme",
 )
 
+/** Commit metadata only: repository access still uses the configured upload token. */
+data class CommitIdentity(
+    val name: String = DEFAULT_NAME,
+    val email: String = DEFAULT_EMAIL,
+) {
+    fun normalized(): CommitIdentity {
+        require(listOf(name, email).all { value -> value.none {
+            Character.isISOControl(it) || Character.getType(it) == Character.FORMAT.toInt()
+        } }) { "提交身份不能包含换行或控制字符" }
+        val cleanName = name.trim()
+        val cleanEmail = email.trim()
+        if (cleanName.isEmpty() && cleanEmail.isEmpty()) return CommitIdentity()
+        require(cleanName.isNotEmpty() && cleanEmail.isNotEmpty()) { "提交身份的名称和邮箱需同时填写；均留空使用默认" }
+        require(cleanName.length <= 256 && cleanName.none { it == '<' || it == '>' } &&
+            Charsets.UTF_8.newEncoder().canEncode(cleanName)) { "提交身份名称无效或超过256字符" }
+        require(cleanEmail.length <= 254 && cleanEmail.none { it.isWhitespace() || it in "<>" } &&
+            cleanEmail.count { it == '@' } == 1 && cleanEmail.substringBefore('@').isNotEmpty() &&
+            cleanEmail.substringAfter('@').split('.').let { it.size >= 2 && it.all { part -> part.isNotEmpty() } } &&
+            Charsets.UTF_8.newEncoder().canEncode(cleanEmail)) { "提交身份邮箱格式无效或超过254字符" }
+        return CommitIdentity(cleanName, cleanEmail)
+    }
+
+    companion object {
+        const val DEFAULT_NAME = "github-actions[bot]"
+        const val DEFAULT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+    }
+}
+
 data class RemoteAsset(
     val name: String,
     val url: String,

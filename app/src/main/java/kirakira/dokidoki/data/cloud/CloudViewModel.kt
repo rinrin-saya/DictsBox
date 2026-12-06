@@ -220,11 +220,12 @@ class CloudViewModel(context: Context) : ViewModel() {
 
     fun saveProfile(profile: CloudProfile) {
         if (!_state.value.configurationReady || _state.value.busy) return
-        try { UploadBlacklist.compile(profile.uploadBlacklist) }
+        val identity = try { UploadBlacklist.compile(profile.uploadBlacklist); profile.commitIdentity() }
         catch (error: IllegalArgumentException) { _state.update { it.copy(error = error.message) }; return }
         dismissUpload()
         changeProfile { it.copy(repository = profile.repository, branch = profile.branch,
-            directory = profile.directory, uploadBlacklist = profile.uploadBlacklist) }
+            directory = profile.directory, uploadBlacklist = profile.uploadBlacklist,
+            commitName = identity.name, commitEmail = identity.email) }
     }
 
     fun addDownloadTask(): String? {
@@ -310,6 +311,7 @@ class CloudViewModel(context: Context) : ViewModel() {
     fun prepareUpload() = launchOperation("检查上传文件") {
         dismissUpload()
         val profile = _state.value.profile
+        profile.commitIdentity() // Validate restored metadata before reading files or contacting GitHub.
         if (profile.sourceTree.isEmpty()) throw CloudException("请先选择本地文件夹")
         val blacklist = UploadBlacklist.compile(profile.uploadBlacklist)
         val files = directories.snapshot(Uri.parse(profile.sourceTree), stage(), ::check, blacklist)
@@ -326,13 +328,14 @@ class CloudViewModel(context: Context) : ViewModel() {
         val profile = uploadProfile ?: throw CloudException("请重新点击上传")
         val preview = _state.value.upload ?: throw CloudException("请重新点击上传")
         if (profile.targetKey() != _state.value.profile.targetKey() ||
-            profile.uploadBlacklist != _state.value.profile.uploadBlacklist) throw CloudException("上传目标或黑名单已变化，请重新操作")
+            profile.uploadBlacklist != _state.value.profile.uploadBlacklist ||
+            profile.commitIdentity() != _state.value.profile.commitIdentity()) throw CloudException("上传目标、黑名单或提交身份已变化，请重新操作")
         if (preview.conflicts.isNotEmpty() && !allowConflicts) throw CloudException("请确认覆盖差异")
         val connection = uploadClient ?: throw CloudException("上传检查已失效")
         val files = uploadFiles
         dismissUpload() // Consume the plan even when a later verification/write fails.
         directories.verifySnapshot(Uri.parse(profile.sourceTree), files, ::check, UploadBlacklist.compile(profile.uploadBlacklist))
-        val result = connection.upload(profile.location(), files, preview)
+        val result = connection.upload(profile.location(), files, preview, profile.commitIdentity())
         changeProfile(schedule = false) { latest ->
             if (latest.targetKey() == profile.targetKey()) latest.copy(lastTarget = profile.targetKey(), lastCommit = result.commit)
             else latest

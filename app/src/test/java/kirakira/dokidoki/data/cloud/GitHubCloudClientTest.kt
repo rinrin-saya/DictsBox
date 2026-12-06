@@ -57,6 +57,33 @@ class GitHubCloudClientTest {
         }
     }
 
+    @Test fun commitIdentityDefaultsAndNormalizationKeepTheBotAddressValid() {
+        val bot = CommitIdentity()
+        assertEquals("github-actions[bot]", bot.name)
+        assertEquals("41898282+github-actions[bot]@users.noreply.github.com", bot.email)
+        assertEquals(bot, bot.normalized())
+        assertEquals(bot, CommitIdentity("  ", " ").normalized())
+        assertEquals(CommitIdentity("Fixture Author", "fixture@example.com"),
+            CommitIdentity("  Fixture Author  ", " fixture@example.com ").normalized())
+    }
+
+    @Test fun commitIdentityRejectsPartialOrMalformedMetadataWithoutEchoingIt() {
+        for (identity in listOf(
+            CommitIdentity("", "fixture@example.com"), CommitIdentity("Fixture", ""),
+            CommitIdentity("bad\nname", "fixture@example.com"), CommitIdentity("bad\u0000name", "fixture@example.com"),
+            CommitIdentity("bad\u202Ename", "fixture@example.com"), CommitIdentity("bad<name", "fixture@example.com"),
+            CommitIdentity("a".repeat(257), "fixture@example.com"), CommitIdentity("Fixture", "@example.com"),
+            CommitIdentity("Fixture", "bad@@example.com"), CommitIdentity("Fixture", "bad@localhost"),
+            CommitIdentity("Fixture", "bad@example..com"), CommitIdentity("Fixture", "bad name@example.com"),
+            CommitIdentity("Fixture", "bad@example.com\n"), CommitIdentity("\n", "\t"),
+            CommitIdentity("Fixture", "a".repeat(250) + "@example.com"),
+        )) {
+            val failure = assertThrows(IllegalArgumentException::class.java) { identity.normalized() }
+            assertTrue(failure.message.orEmpty().contains("提交身份"))
+            assertFalse(failure.message.orEmpty().contains("fixture@example.com"))
+        }
+    }
+
     @Test fun sharedModelsKeepUiContractAndChangeDetection() {
         assertEquals("scheme", GitHubLocation("owner/repo").directory)
         assertEquals("", GitHubLocation("owner/repo").branch)

@@ -1,6 +1,7 @@
 package kirakira.dokidoki.data.cloud
 
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.unit.dp
 import android.graphics.Color
 import android.os.SystemClock
@@ -99,6 +100,145 @@ class CloudAndroidTest {
         assertEquals(before.downloadTasks, reloaded.state.value.profile.downloadTasks)
         main { reloaded.saveProfile(reloaded.state.value.profile.copy(uploadBlacklist = "")); reloaded.flushConfigurationNow() }
         await("blacklist explicitly cleared") { !reloaded.state.value.saving && saved().profile.uploadBlacklist.isEmpty() }
+    }
+
+    @Test fun commitIdentityPersistencePreservesTokensDownloadsAndSyncBaseline() {
+        val before = CloudProfile(repository = "owner/repo", targetTree = "content://sample/tree/target",
+            lastTarget = "kept-target", lastCommit = "1".repeat(40), downloadTasks = listOf(
+                DownloadTask("identity-download", url = "https://example.com/kept.yaml")))
+        CloudPreferences(context).save(before, token, "sample-download-only")
+        val vm = model()
+        val stored = file.readText()
+        main { vm.saveProfile(vm.state.value.profile.copy(commitName = "")); vm.flushConfigurationNow() }
+        assertTrue(vm.state.value.error.orEmpty().contains("提交身份"))
+        assertEquals(before, vm.state.value.profile); assertEquals(stored, file.readText())
+        main {
+            vm.dismissError()
+            vm.saveProfile(vm.state.value.profile.copy(commitName = " Fixture Author ", commitEmail = " fixture@example.com "))
+            vm.flushConfigurationNow()
+        }
+        await("commit identity saved independently") {
+            !vm.state.value.saving && runCatching { saved().let {
+                it.profile.commitName == "Fixture Author" && it.profile.commitEmail == "fixture@example.com" &&
+                    it.token == token && it.downloadToken == "sample-download-only"
+            } }.getOrDefault(false)
+        }
+        val reloaded = model()
+        assertEquals(before.targetKey(), reloaded.state.value.profile.targetKey())
+        assertEquals(before.downloadTasks, reloaded.state.value.profile.downloadTasks)
+        assertEquals(before.targetTree, reloaded.state.value.profile.targetTree)
+        assertEquals(before.lastTarget, reloaded.state.value.profile.lastTarget)
+        assertEquals(before.lastCommit, reloaded.state.value.profile.lastCommit)
+        main {
+            reloaded.saveProfile(reloaded.state.value.profile.copy(commitName = " ", commitEmail = ""))
+            reloaded.flushConfigurationNow()
+        }
+        await("both blank identity fields restore bot defaults") {
+            !reloaded.state.value.saving && saved().profile.commitIdentity() == CommitIdentity()
+        }
+        assertEquals(CommitIdentity.DEFAULT_NAME, saved().profile.commitName)
+        assertEquals(CommitIdentity.DEFAULT_EMAIL, saved().profile.commitEmail)
+        assertEquals(token, saved().token); assertEquals("sample-download-only", saved().downloadToken)
+    }
+
+    @Test fun restoredInvalidCommitIdentityStopsBeforeScanningOrNetworking() {
+        CloudPreferences(context).save(CloudProfile(sourceTree = "content://invalid-test-provider/tree/source", commitEmail = ""), token)
+        val vm = model()
+        main { vm.prepareUpload() }
+        await("invalid restored identity rejected before source access") { !vm.state.value.busy && vm.state.value.error != null }
+        assertTrue(vm.state.value.error.orEmpty().contains("提交身份"))
+        assertNull(vm.state.value.upload)
+        assertEquals("", saved().profile.commitEmail)
+    }
+
+    @Test fun uploadCommitIdentityExpandsEditsAndUsesThemeSpecificIconColors() {
+        val vm = model()
+        val dark = androidx.compose.runtime.mutableStateOf(false)
+        val device = UiDevice.getInstance(instrumentation)
+        device.wakeUp(); device.executeShellCommand("wm dismiss-keyguard"); device.pressHome(); device.waitForIdle()
+        fun top() {
+            repeat(3) {
+                device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 10,
+                    device.displayWidth / 2, device.displayHeight * 8 / 10, 20)
+                device.waitForIdle()
+            }
+        }
+        fun show(selector: androidx.test.uiautomator.BySelector): androidx.test.uiautomator.UiObject2 {
+            device.wait(Until.findObject(selector), 1_000)?.let { return it }
+            top()
+            repeat(8) {
+                device.findObject(selector)?.let { return it }
+                device.swipe(device.displayWidth / 2, device.displayHeight * 8 / 10,
+                    device.displayWidth / 2, device.displayHeight * 3 / 10, 20)
+                device.waitForIdle()
+            }
+            throw AssertionError("Commit identity UI target missing")
+        }
+        fun nodes(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> = sequence {
+            yield(node)
+            for (index in 0 until node.childCount) node.getChild(index)?.let { yieldAll(nodes(it)) }
+        }
+        fun editor(description: String): AccessibilityNodeInfo {
+            show(By.desc(description))
+            val root = requireNotNull(instrumentation.uiAutomation.rootInActiveWindow)
+            val label = requireNotNull(nodes(root).firstOrNull { it.contentDescription?.toString() == description })
+            return requireNotNull(generateSequence(label) { it.parent }.firstOrNull { it.isEditable }
+                ?: nodes(label).firstOrNull { it.isEditable })
+        }
+        fun edit(description: String, value: String) {
+            val arguments = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) }
+            assertTrue(editor(description).performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments))
+            device.waitForIdle()
+        }
+        fun iconColor(description: String, expected: Int) {
+            top(); show(By.desc(description))
+            await("commit identity icon color") {
+                val bounds = device.findObject(By.desc(description))?.visibleBounds
+                val bitmap = instrumentation.uiAutomation.takeScreenshot()
+                if (bounds == null || bitmap == null) { bitmap?.recycle(); false } else try {
+                    var matches = 0
+                    for (y in bounds.top.coerceAtLeast(0) until bounds.bottom.coerceAtMost(bitmap.height)) {
+                        for (x in bounds.left.coerceAtLeast(0) until bounds.right.coerceAtMost(bitmap.width)) {
+                            val pixel = bitmap.getPixel(x, y)
+                            if (kotlin.math.abs(Color.red(pixel) - Color.red(expected)) < 16 &&
+                                kotlin.math.abs(Color.green(pixel) - Color.green(expected)) < 16 &&
+                                kotlin.math.abs(Color.blue(pixel) - Color.blue(expected)) < 16) matches++
+                        }
+                    }
+                    matches > 6
+                } finally { bitmap.recycle() }
+            }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    kirakira.dokidoki.ui.theme.DictTheme(darkTheme = dark.value) {
+                        kirakira.dokidoki.ui.screens.CloudScreen(state = vm.state.collectAsState().value, viewModel = vm,
+                            onPickDirectory = {}, onExportPackage = {}, bottomPadding = 0.dp)
+                    }
+                }
+            }
+            show(By.text("上传")).click(); device.waitForIdle()
+            assertFalse(device.hasObject(By.desc("提交身份名称")))
+            iconColor("展开提交身份", Color.BLACK)
+            show(By.desc("展开提交身份")).click(); device.waitForIdle()
+            iconColor("收起提交身份", Color.rgb(52, 130, 255))
+            assertEquals(CommitIdentity.DEFAULT_NAME, editor("提交身份名称").text?.toString())
+            assertEquals(CommitIdentity.DEFAULT_EMAIL, editor("提交身份邮箱").text?.toString())
+            edit("提交身份名称", "Fixture Author"); edit("提交身份邮箱", "fixture@example.com")
+            show(By.text("保存上传配置")).click(); device.waitForIdle()
+            await("identity saved from expanded form") {
+                !vm.state.value.saving && saved().profile.commitIdentity() == CommitIdentity("Fixture Author", "fixture@example.com")
+            }
+            top(); show(By.desc("收起提交身份")).click(); device.waitForIdle()
+            assertTrue(device.wait(Until.gone(By.desc("提交身份名称")), 5_000))
+            main { dark.value = true }; device.waitForIdle()
+            iconColor("展开提交身份", Color.WHITE)
+            show(By.desc("展开提交身份")).click(); device.waitForIdle()
+            iconColor("收起提交身份", Color.rgb(39, 122, 247))
+            assertEquals("Fixture Author", editor("提交身份名称").text?.toString())
+            assertEquals("fixture@example.com", editor("提交身份邮箱").text?.toString())
+        }
     }
 
     @Test fun restoredInvalidUploadBlacklistStopsBeforeScanningOrNetworking() {
@@ -304,6 +444,8 @@ class CloudAndroidTest {
         val vm = model()
         assertEquals(token, vm.tokenInputValue()); assertEquals("", vm.downloadTokenInputValue())
         assertEquals("", vm.state.value.profile.uploadBlacklist)
+        assertEquals(CommitIdentity.DEFAULT_NAME, vm.state.value.profile.commitName)
+        assertEquals(CommitIdentity.DEFAULT_EMAIL, vm.state.value.profile.commitEmail)
         assertTrue(vm.state.value.tokenSaved); assertFalse(vm.state.value.downloadTokenSaved)
         main { vm.updateDownloadToken("sample-new-download"); vm.flushConfigurationNow() }
         await("legacy upload plus explicit download") {
@@ -312,6 +454,8 @@ class CloudAndroidTest {
             } }.getOrDefault(false)
         }
         assertFalse(file.readText().contains(token)); assertFalse(file.readText().contains("sample-new-download"))
+        assertEquals(CommitIdentity.DEFAULT_NAME, JSONObject(file.readText()).getString("commitName"))
+        assertEquals(CommitIdentity.DEFAULT_EMAIL, JSONObject(file.readText()).getString("commitEmail"))
     }
 
     @Test fun unreadableDownloadCredentialIsPreservedWhileUploadAndProfileCanStillSave() {
