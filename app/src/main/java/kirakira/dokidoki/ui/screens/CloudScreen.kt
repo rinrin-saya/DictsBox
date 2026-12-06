@@ -218,7 +218,7 @@ fun CloudScreen(
             CloudPanel("Sync", trailingAction = {
                 val interaction = remember { MutableInteractionSource() }
                 val pressed by interaction.collectIsPressedAsState()
-                val scale by animateFloatAsState(if (pressed) 0.65f else 1f, label = "commitIdentityPress")
+                val scale by animateFloatAsState(if (pressed) 0.75f else 1f, label = "commitIdentityPress")
                 Box(Modifier.size(32.dp).clickable(
                     interactionSource = interaction, indication = null, role = Role.Button,
                     onClick = { commitIdentityExpanded = !commitIdentityExpanded },
