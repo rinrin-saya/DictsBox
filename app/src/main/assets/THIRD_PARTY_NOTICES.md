@@ -19,6 +19,7 @@
 ## 移植的界面代码
 
 - **c001apk**（[KiritoXDone/c001apk](https://github.com/KiritoXDone/c001apk)，参考提交 `8cfc1c099c5b473614e02f68de3fd1091cd571dc`）：GNU Affero General Public License v3.0（AGPL-3.0）。`Api33BarBackdrop.kt`、`BarBackdrop.kt` 的模糊栏管线，以及顶栏、底栏、词库分类轨道的玻璃布局与交互，参考/移植自该项目的 `app/src/main/java/com/example/c001apk/compose/ui/component/Api33BarBackdrop.kt`、`BlurredBar.kt`、`MiuixScaffold.kt`、`MiuixNavigationScaffold.kt`、`MiuixTabs.kt`；关于页的居中图标、版本信息与项目列表布局参考该项目的 `ui/settings/AboutScreen.kt`；`FlowLightBackground.kt` 的流光渐变背景移植自该项目的 `ui/component/FlowLightBackground.kt`。
+- **云端页胶囊分层材质**：参考 c001apk 提交 [`dbde3bab396f99ed4de4dd7ec1a56f18f7f022e6`](https://github.com/KiritoXDone/c001apk/blob/dbde3bab396f99ed4de4dd7ec1a56f18f7f022e6/app/src/main/java/com/example/c001apk/compose/ui/component/MiuixTabs.kt) 的 `Os4TabRow`：外层独立绘制玻璃材质、内层官方页签关闭重复材质。本项目复用已有 `Api33BarBackdrop.glassTabModifier`，保留其 c001apk AGPL-3.0 和 BoxProxy GPL-3.0 来源；官方页签继续使用 Miuix 0.9.5-rc04（Apache-2.0）。
 - **BoxProxy**（[boxproxy/boxproxy](https://github.com/boxproxy/boxproxy)，提交 `bf0b1d5`）：GNU General Public License v3.0（GPL-3.0）。c001apk 的渐进模糊与标签材质实现注明参考该项目，本次移植一并保留该来源说明。
 - **Mishka**（[YuKongA/Mishka](https://github.com/YuKongA/Mishka)）：GNU General Public License v3.0（GPL-3.0）。固定顶栏滚动页与玻璃底栏参数参考该项目。
 - **bdFun**（[QxTeak/bdFun](https://github.com/QxTeak/bdFun)，来源提交 `ba8f58107bdc0b8c7cee1a3ee192de11b32ff064`）：GNU General Public License v3.0 only（GPL-3.0-only）。词库多选操作条及配套玻璃材质组件移植自该项目，保留原包名与实现，集成在 `app/src/main/java/com/aritxonly/teak/common/`，不再依赖独立本地 Gradle 模块。

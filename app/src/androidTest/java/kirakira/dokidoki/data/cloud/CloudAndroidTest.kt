@@ -1,0 +1,1007 @@
+package kirakira.dokidoki.data.cloud
+
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.SideEffect
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.AndroidUiDispatcher
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
+import android.graphics.Color
+import android.os.SystemClock
+import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
+import java.io.File
+import java.security.KeyStore
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kirakira.dokidoki.MainActivity
+import kirakira.dokidoki.data.MainViewModel
+import kirakira.dokidoki.data.ThemeMode
+import kirakira.dokidoki.ui.screens.UploadCommitIdentitySection
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Isolated CI preview only. Sample credentials, no network operations or user scheme files. */
+@RunWith(AndroidJUnit4::class)
+class CloudAndroidTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context get() = instrumentation.targetContext
+    private val file get() = File(context.noBackupFilesDir, "cloud-profile-v1.json")
+    private val models = mutableListOf<CloudViewModel>()
+    private val owners = mutableListOf<ViewModelStore>()
+    private val token = "sample-android-test-credential"
+
+    @Before fun resetProfile() {
+        check(context.packageName == "kirakira.dokidoki.cloudpreview") { "Never run against production" }
+        listOf("cloud-profile-v1.json", "cloud-profile-v1.json.bak", "cloud-profile-v1.json.new").forEach {
+            val target = File(context.noBackupFilesDir, it)
+            check(!target.exists() || target.delete())
+        }
+        KeyStore.getInstance("AndroidKeyStore").apply {
+            load(null); deleteEntry("kirakira.cloud.token.v1"); deleteEntry("kirakira.cloud.download.token.v1")
+        }
+    }
+    @After fun finishWrites() {
+        File(context.noBackupFilesDir, "cloud-profile-v1.json.new").let { if (it.isDirectory) it.delete() }
+        main { owners.forEach { it.clear() } }
+        await("final saves") { models.none { it.state.value.saving } }
+    }
+    private fun main(action: () -> Unit) = instrumentation.runOnMainSync(action)
+    private fun saved() = CloudPreferences(context).load()
+    private fun model(): CloudViewModel {
+        lateinit var vm: CloudViewModel
+        main { vm = CloudViewModel(context); ViewModelStore().also { it.put("test", vm); owners += it }; models += vm }
+        await("configuration load") { vm.state.value.configurationLoaded && !vm.state.value.busy }
+        return vm
+    }
+    private fun await(label: String, condition: () -> Boolean) {
+        val end = SystemClock.elapsedRealtime() + 15_000
+        while (SystemClock.elapsedRealtime() < end) { if (condition()) return; SystemClock.sleep(25) }
+        assertTrue("Timed out waiting for $label", condition())
+    }
+
+    @Test fun realKeystoreAndAtomicFilePreserveTaskFieldsWithoutPlaintextToken() {
+        val profile = CloudProfile(repository = "owner/repo", uploadBlacklist = "(?i)\\.gram$\n^private/", downloadTasks = listOf(
+            DownloadTask("encrypted", "测试任务", "https://example.com/a?signature=sample", "mine.yaml")))
+        CloudPreferences(context).save(profile, token)
+        val json = JSONObject(file.readText())
+        assertFalse(file.readText().contains(token)); assertTrue(json.getString("iv").isNotBlank())
+        assertTrue(json.getString("token").isNotBlank()); assertEquals(profile, saved().profile)
+        assertEquals(token, saved().token); assertNull(saved().error)
+    }
+
+    @Test fun uploadBlacklistValidationAndPersistenceDoNotAffectEitherTokenOrDownloadTasks() {
+        val before = CloudProfile(repository = "owner/repo", uploadBlacklist = "\\.gram$", downloadTasks = listOf(
+            DownloadTask("kept-download", url = "https://example.com/kept.yaml")))
+        CloudPreferences(context).save(before, token, "sample-download-only")
+        val vm = model()
+        main { vm.saveProfile(vm.state.value.profile.copy(uploadBlacklist = "valid\n[")); vm.flushConfigurationNow() }
+        assertTrue(vm.state.value.error.orEmpty().contains("第 2 行"))
+        assertEquals(before, vm.state.value.profile)
+        assertEquals(before, saved().profile)
+        val rules = "(?i)\\.gram$\n^private/"
+        main { vm.dismissError(); vm.saveProfile(vm.state.value.profile.copy(uploadBlacklist = rules)); vm.flushConfigurationNow() }
+        await("blacklist saved with both encrypted tokens") {
+            !vm.state.value.saving && runCatching { saved().let {
+                it.profile.uploadBlacklist == rules && it.token == token && it.downloadToken == "sample-download-only"
+            } }.getOrDefault(false)
+        }
+        val reloaded = model()
+        assertEquals(rules, reloaded.state.value.profile.uploadBlacklist)
+        assertEquals(before.downloadTasks, reloaded.state.value.profile.downloadTasks)
+        main { reloaded.saveProfile(reloaded.state.value.profile.copy(uploadBlacklist = "")); reloaded.flushConfigurationNow() }
+        await("blacklist explicitly cleared") { !reloaded.state.value.saving && saved().profile.uploadBlacklist.isEmpty() }
+    }
+
+    @Test fun commitIdentityPersistencePreservesTokensDownloadsAndSyncBaseline() {
+        val before = CloudProfile(repository = "owner/repo", targetTree = "content://sample/tree/target",
+            lastTarget = "kept-target", lastCommit = "1".repeat(40), downloadTasks = listOf(
+                DownloadTask("identity-download", url = "https://example.com/kept.yaml")))
+        CloudPreferences(context).save(before, token, "sample-download-only")
+        val vm = model()
+        val stored = file.readText()
+        main { vm.saveProfile(vm.state.value.profile.copy(commitName = "")); vm.flushConfigurationNow() }
+        assertTrue(vm.state.value.error.orEmpty().contains("提交身份"))
+        assertEquals(before, vm.state.value.profile); assertEquals(stored, file.readText())
+        main {
+            vm.dismissError()
+            vm.saveProfile(vm.state.value.profile.copy(commitName = " Fixture Author ", commitEmail = " fixture@example.com "))
+            vm.flushConfigurationNow()
+        }
+        await("commit identity saved independently") {
+            !vm.state.value.saving && runCatching { saved().let {
+                it.profile.commitName == "Fixture Author" && it.profile.commitEmail == "fixture@example.com" &&
+                    it.token == token && it.downloadToken == "sample-download-only"
+            } }.getOrDefault(false)
+        }
+        val reloaded = model()
+        assertEquals(before.targetKey(), reloaded.state.value.profile.targetKey())
+        assertEquals(before.downloadTasks, reloaded.state.value.profile.downloadTasks)
+        assertEquals(before.targetTree, reloaded.state.value.profile.targetTree)
+        assertEquals(before.lastTarget, reloaded.state.value.profile.lastTarget)
+        assertEquals(before.lastCommit, reloaded.state.value.profile.lastCommit)
+        main {
+            reloaded.saveProfile(reloaded.state.value.profile.copy(commitName = " ", commitEmail = ""))
+            reloaded.flushConfigurationNow()
+        }
+        await("both blank identity fields restore bot defaults") {
+            !reloaded.state.value.saving && saved().profile.commitIdentity() == CommitIdentity()
+        }
+        assertEquals(CommitIdentity.DEFAULT_NAME, saved().profile.commitName)
+        assertEquals(CommitIdentity.DEFAULT_EMAIL, saved().profile.commitEmail)
+        assertEquals(token, saved().token); assertEquals("sample-download-only", saved().downloadToken)
+    }
+
+    @Test fun rapidUploadFieldEditsPersistRawValuesWithoutLosingTokensDownloadsOrBaseline() {
+        val before = CloudProfile(repository = "owner/repo", sourceTree = "content://sample/tree/source",
+            targetTree = "content://sample/tree/target", lastTarget = "kept-target", lastCommit = "1".repeat(40),
+            downloadTasks = listOf(DownloadTask("upload-kept-download", url = "https://example.com/kept.yaml")))
+        val downloadToken = "sample-upload-edit-download-token"
+        CloudPreferences(context).save(before, token, downloadToken)
+        val vm = model()
+        val expected = before.copy(repository = " owner/repo-5 ", branch = " feature/edit-5 ", directory = " scheme-5 ",
+            uploadBlacklist = "# edit 5\n^private/", commitName = " Fixture Author 5 ", commitEmail = " fixture5@example.com ")
+        main {
+            // One main-thread turn: each field must merge into the latest configuration, not a stale UI capture.
+            repeat(6) { index ->
+                vm.updateUploadProfile { it.copy(repository = " owner/repo-$index ") }
+                vm.updateUploadProfile { it.copy(branch = " feature/edit-$index ") }
+                vm.updateUploadProfile { it.copy(directory = " scheme-$index ") }
+                vm.updateUploadProfile { it.copy(uploadBlacklist = "# edit $index\n^private/") }
+                vm.updateUploadProfile { it.copy(commitName = " Fixture Author $index ") }
+                vm.updateUploadProfile { it.copy(commitEmail = " fixture$index@example.com ") }
+            }
+            assertEquals(expected, vm.state.value.profile)
+            owners.single().clear() // Final drain must not wait for the debounce timer or another UI frame.
+        }
+        await("latest raw upload edits survive immediate close") {
+            !vm.state.value.saving && runCatching { saved().let {
+                it.profile == expected && it.token == token && it.downloadToken == downloadToken
+            } }.getOrDefault(false)
+        }
+        assertEquals(expected, model().state.value.profile)
+        assertFalse(file.readText().contains(token)); assertFalse(file.readText().contains(downloadToken))
+    }
+
+    @Test fun incompleteUploadEditsAutosaveAndReloadButCannotReachSourceAccess() {
+        CloudPreferences(context).save(CloudProfile(sourceTree = "content://invalid-test-provider/tree/source"), token)
+        val vm = model()
+        main {
+            vm.updateUploadProfile { it.copy(uploadBlacklist = "[") }
+            vm.updateUploadProfile { it.copy(commitEmail = "") }
+        }
+        // No explicit flush: prove that editing itself schedules persistence, even for unfinished input.
+        await("incomplete upload text automatically saved") {
+            !vm.state.value.saving && runCatching { saved().profile.let {
+                it.uploadBlacklist == "[" && it.commitEmail.isEmpty()
+            } }.getOrDefault(false)
+        }
+        assertNull(vm.state.value.error)
+        val reloaded = model()
+        assertEquals("[", reloaded.state.value.profile.uploadBlacklist)
+        assertEquals("", reloaded.state.value.profile.commitEmail)
+        main { reloaded.prepareUpload() }
+        await("unfinished identity blocks before invalid source access") {
+            !reloaded.state.value.busy && reloaded.state.value.error != null
+        }
+        assertTrue(reloaded.state.value.error.orEmpty().contains("提交身份")); assertNull(reloaded.state.value.upload)
+        main {
+            reloaded.dismissError()
+            reloaded.updateUploadProfile { it.copy(commitName = "", commitEmail = "") }
+            reloaded.prepareUpload()
+        }
+        await("unfinished blacklist still blocks before invalid source access") {
+            !reloaded.state.value.busy && reloaded.state.value.error != null
+        }
+        assertTrue(reloaded.state.value.error.orEmpty().contains("第 1 行")); assertNull(reloaded.state.value.upload)
+        main { reloaded.dismissError(); reloaded.updateUploadProfile { it.copy(uploadBlacklist = "") } }
+        await("cleared fields remain empty instead of normalizing while typing") {
+            !reloaded.state.value.saving && runCatching { saved().profile.let {
+                it.uploadBlacklist.isEmpty() && it.commitName.isEmpty() && it.commitEmail.isEmpty() &&
+                    it.commitIdentity() == CommitIdentity()
+            } }.getOrDefault(false)
+        }
+    }
+
+    @Test fun restoredInvalidCommitIdentityStopsBeforeScanningOrNetworking() {
+        CloudPreferences(context).save(CloudProfile(sourceTree = "content://invalid-test-provider/tree/source", commitEmail = ""), token)
+        val vm = model()
+        main { vm.prepareUpload() }
+        await("invalid restored identity rejected before source access") { !vm.state.value.busy && vm.state.value.error != null }
+        assertTrue(vm.state.value.error.orEmpty().contains("提交身份"))
+        assertNull(vm.state.value.upload)
+        assertEquals("", saved().profile.commitEmail)
+    }
+
+    @Test fun commitIdentitySectionHasIntermediateHeightsInBothDirections() {
+        val visible = androidx.compose.runtime.mutableStateOf(false)
+        val heights = CopyOnWriteArrayList<Int>()
+        val latestHeight = AtomicInteger(-1)
+        val expandedHeight = AtomicInteger(-1)
+        val failure = AtomicReference<Throwable?>(null)
+        var recomposer: Recomposer? = null
+        var scope: CoroutineScope? = null
+        val device = UiDevice.getInstance(instrumentation)
+        device.wakeUp(); device.executeShellCommand("wm dismiss-keyguard"); device.pressHome(); device.waitForIdle()
+        fun settledAt(label: String, height: Int) {
+            await(label) { failure.get() != null || (latestHeight.get() == height &&
+                recomposer?.currentState?.value == Recomposer.State.Idle) }
+            failure.get()?.let { throw AssertionError("Animation fixture failed", it) }
+        }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    // This fixture must exercise real frames even when emulator CI disables system animations.
+                    val motion = object : MotionDurationScale { override val scaleFactor = 1f }
+                    val animationScope = CoroutineScope(AndroidUiDispatcher.Main + motion + SupervisorJob() +
+                        CoroutineExceptionHandler { _, error -> failure.set(error) })
+                    val parent = Recomposer(animationScope.coroutineContext)
+                    scope = animationScope; recomposer = parent
+                    animationScope.launch { parent.runRecomposeAndApplyChanges() }
+                    activity.setContent(parent = parent) {
+                        val density = LocalDensity.current
+                        SideEffect { expandedHeight.set(with(density) { 10.dp.roundToPx() + 200.dp.roundToPx() }) }
+                        Column {
+                            Box(Modifier.height(40.dp))
+                            // Keep the observer outside AnimatedVisibility: its layout leaves after exit.
+                            Box(Modifier.fillMaxWidth().onSizeChanged { size ->
+                                latestHeight.set(size.height); heights += size.height
+                            }) {
+                                UploadCommitIdentitySection(visible = visible.value) {
+                                    Box(Modifier.fillMaxWidth().height(200.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+                settledAt("identity initially collapsed", 0)
+                assertTrue(expandedHeight.get() > 0)
+                repeat(2) { cycle ->
+                    main { heights.clear(); visible.value = true }
+                    settledAt("identity expanded on cycle $cycle", expandedHeight.get())
+                    val entering = heights.toList()
+                    assertTrue("Expansion must contain intermediate heights: $entering",
+                        entering.any { it > 0 && it < expandedHeight.get() })
+                    android.util.Log.i("CloudUiTest", "Identity enter heights: $entering")
+                    main { heights.clear(); visible.value = false }
+                    settledAt("identity collapsed on cycle $cycle", 0)
+                    val leaving = heights.toList()
+                    assertTrue("Collapse must contain intermediate heights: $leaving",
+                        leaving.any { it > 0 && it < expandedHeight.get() })
+                    android.util.Log.i("CloudUiTest", "Identity exit heights: $leaving")
+                }
+            }
+        } finally {
+            main { recomposer?.cancel(); scope?.cancel() }
+        }
+    }
+
+    @Test fun uploadCommitIdentityExpandsEditsAndUsesThemeSpecificIconColors() {
+        val vm = model()
+        val dark = androidx.compose.runtime.mutableStateOf(false)
+        val device = UiDevice.getInstance(instrumentation)
+        device.wakeUp(); device.executeShellCommand("wm dismiss-keyguard"); device.pressHome(); device.waitForIdle()
+        fun top() {
+            repeat(3) {
+                device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 10,
+                    device.displayWidth / 2, device.displayHeight * 8 / 10, 20)
+                device.waitForIdle()
+            }
+        }
+        fun show(selector: androidx.test.uiautomator.BySelector): androidx.test.uiautomator.UiObject2 {
+            device.wait(Until.findObject(selector), 1_000)?.let { return it }
+            top()
+            repeat(8) {
+                device.findObject(selector)?.let { return it }
+                device.swipe(device.displayWidth / 2, device.displayHeight * 8 / 10,
+                    device.displayWidth / 2, device.displayHeight * 3 / 10, 20)
+                device.waitForIdle()
+            }
+            throw AssertionError("Commit identity UI target missing")
+        }
+        fun nodes(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> = sequence {
+            yield(node)
+            for (index in 0 until node.childCount) node.getChild(index)?.let { yieldAll(nodes(it)) }
+        }
+        fun editor(description: String): AccessibilityNodeInfo {
+            show(By.desc(description))
+            val root = requireNotNull(instrumentation.uiAutomation.rootInActiveWindow)
+            val label = requireNotNull(nodes(root).firstOrNull { it.contentDescription?.toString() == description })
+            return requireNotNull(generateSequence(label) { it.parent }.firstOrNull { it.isEditable }
+                ?: nodes(label).firstOrNull { it.isEditable })
+        }
+        fun edit(description: String, value: String) {
+            val arguments = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) }
+            assertTrue(editor(description).performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments))
+            device.waitForIdle()
+        }
+        fun iconColor(description: String, expected: Int) {
+            top(); show(By.desc(description))
+            await("commit identity icon color") {
+                val bounds = device.findObject(By.desc(description))?.visibleBounds
+                val bitmap = instrumentation.uiAutomation.takeScreenshot()
+                if (bounds == null || bitmap == null) { bitmap?.recycle(); false } else try {
+                    var matches = 0
+                    for (y in bounds.top.coerceAtLeast(0) until bounds.bottom.coerceAtMost(bitmap.height)) {
+                        for (x in bounds.left.coerceAtLeast(0) until bounds.right.coerceAtMost(bitmap.width)) {
+                            val pixel = bitmap.getPixel(x, y)
+                            if (kotlin.math.abs(Color.red(pixel) - Color.red(expected)) < 16 &&
+                                kotlin.math.abs(Color.green(pixel) - Color.green(expected)) < 16 &&
+                                kotlin.math.abs(Color.blue(pixel) - Color.blue(expected)) < 16) matches++
+                        }
+                    }
+                    matches > 6
+                } finally { bitmap.recycle() }
+            }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    kirakira.dokidoki.ui.theme.DictTheme(darkTheme = dark.value) {
+                        kirakira.dokidoki.ui.screens.CloudScreen(state = vm.state.collectAsState().value, viewModel = vm,
+                            onPickDirectory = {}, onExportPackage = {}, bottomPadding = 0.dp)
+                    }
+                }
+            }
+            show(By.text("上传")).click(); device.waitForIdle()
+            assertFalse(device.hasObject(By.desc("提交身份名称")))
+            iconColor("展开提交身份", Color.BLACK)
+            show(By.desc("展开提交身份")).click(); device.waitForIdle()
+            iconColor("收起提交身份", Color.rgb(52, 130, 255))
+            assertEquals(CommitIdentity.DEFAULT_NAME, editor("提交身份名称").text?.toString())
+            assertEquals(CommitIdentity.DEFAULT_EMAIL, editor("提交身份邮箱").text?.toString())
+            edit("提交身份名称", "Fixture Author"); edit("提交身份邮箱", "fixture@example.com")
+            assertFalse(device.hasObject(By.text("保存上传配置")))
+            assertFalse(device.hasObject(By.text("自动保存")))
+            await("identity automatically saved from expanded form") {
+                !vm.state.value.saving && runCatching {
+                    saved().profile.commitIdentity() == CommitIdentity("Fixture Author", "fixture@example.com")
+                }.getOrDefault(false)
+            }
+            top(); show(By.desc("收起提交身份")).click(); device.waitForIdle()
+            assertTrue(device.wait(Until.gone(By.desc("提交身份名称")), 5_000))
+            main { dark.value = true }; device.waitForIdle()
+            iconColor("展开提交身份", Color.WHITE)
+            show(By.desc("展开提交身份")).click(); device.waitForIdle()
+            iconColor("收起提交身份", Color.rgb(39, 122, 247))
+            assertEquals("Fixture Author", editor("提交身份名称").text?.toString())
+            assertEquals("fixture@example.com", editor("提交身份邮箱").text?.toString())
+        }
+    }
+
+    @Test fun restoredInvalidUploadBlacklistStopsBeforeScanningOrNetworking() {
+        CloudPreferences(context).save(CloudProfile(sourceTree = "content://invalid-test-provider/tree/source", uploadBlacklist = "["), token)
+        val vm = model()
+        main { vm.prepareUpload() }
+        await("invalid persisted blacklist rejected") { !vm.state.value.busy && vm.state.value.error != null }
+        assertTrue(vm.state.value.error.orEmpty().contains("第 1 行"))
+        assertNull(vm.state.value.upload)
+        assertEquals("[", saved().profile.uploadBlacklist)
+    }
+
+    @Test fun unreadableCredentialsArePreservedUntilExplicitReplacement() {
+        CloudPreferences(context).save(CloudProfile(), token)
+        val corrupted = JSONObject(file.readText()).put("token", "AA==").toString(); file.writeText(corrupted)
+        val vm = model()
+        assertFalse(vm.state.value.configurationReady); assertNotNull(vm.state.value.error)
+        main { vm.flushConfigurationNow() }; assertEquals(corrupted, file.readText())
+        main { vm.dismissError(); vm.updateToken("replacement-sample-token"); vm.flushConfigurationNow() }
+        await("explicit replacement") { runCatching { saved().token == "replacement-sample-token" }.getOrDefault(false) }
+        assertTrue(vm.state.value.configurationReady); assertNull(saved().error)
+    }
+
+    @Test fun invalidTokenInputBlocksOperationsAndCanRecover() {
+        CloudPreferences(context).save(CloudProfile(), token); val vm = model()
+        main { vm.updateToken("invalid token"); vm.prepareUpload() }
+        assertFalse(vm.state.value.configurationReady); assertFalse(vm.state.value.busy)
+        assertTrue(vm.state.value.error.orEmpty().contains("重新输入Token")); assertEquals(token, saved().token)
+        main { vm.dismissError(); vm.updateToken("valid-replacement-token"); vm.flushConfigurationNow() }
+        await("valid credential save") { runCatching { saved().token == "valid-replacement-token" }.getOrDefault(false) }
+        assertTrue(vm.state.value.configurationReady)
+    }
+
+    @Test fun failedStorageRetainsCiphertextAndBlocksOperationUntilRetry() {
+        CloudPreferences(context).save(CloudProfile(), token); val before = file.readText(); val vm = model()
+        val blocker = File(context.noBackupFilesDir, "cloud-profile-v1.json.new"); assertTrue(blocker.mkdir())
+        try {
+            main { vm.updateToken("new-token-after-storage-failure"); vm.prepareUpload() }
+            await("pre-operation save failure") { !vm.state.value.busy && vm.state.value.error != null }
+            assertTrue(vm.state.value.saving); assertEquals(before, file.readText()); assertEquals(token, saved().token)
+        } finally {
+            // AtomicFile.failWrite may already remove the failed .new path.
+            if (blocker.exists()) assertTrue(blocker.delete())
+        }
+        main { vm.dismissError(); vm.flushConfigurationNow() }
+        await("retry latest configuration") { runCatching { saved().token == "new-token-after-storage-failure" }.getOrDefault(false) }
+        assertFalse(vm.state.value.saving)
+    }
+
+    @Test fun clearingTokenAndEditingTasksCannotResurrectTheOldCredential() {
+        CloudPreferences(context).save(CloudProfile(), token)
+        val vm = model()
+        main {
+            vm.updateToken("")
+            vm.addDownloadTasks("https://example.com/after-clear")
+            owners.single().clear()
+        }
+        await("credential clear and task save") {
+            !vm.state.value.saving && runCatching { saved().token.isEmpty() && saved().profile.downloadTasks.size == 1 }.getOrDefault(false)
+        }
+        assertFalse(JSONObject(file.readText()).has("token"))
+        assertFalse(KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.containsAlias("kirakira.cloud.token.v1"))
+    }
+
+    @Test fun immediateClearPersistsTaskEditsAndEmptyListAcrossReload() {
+        val vm = model()
+        main {
+            assertTrue(vm.addDownloadTasks("https://example.com/a\nhttps://example.com/b\nhttps://example.com/a"))
+            vm.updateDownloadTask(vm.state.value.profile.downloadTasks.first().copy(name = "最后编辑", fileName = "mine.yaml"))
+            owners.single().clear()
+        }
+        await("last edit") { runCatching { saved().profile.downloadTasks.firstOrNull()?.name == "最后编辑" }.getOrDefault(false) }
+        val next = model(); assertEquals(2, next.state.value.profile.downloadTasks.size)
+        assertEquals("mine.yaml", next.state.value.profile.downloadTasks.first().fileName)
+        assertEquals("https://example.com/b", next.state.value.profile.downloadTasks[1].url)
+        main { next.state.value.profile.downloadTasks.toList().forEach { next.deleteDownloadTask(it.id) }; owners.last().clear() }
+        await("empty task array") { runCatching { JSONObject(file.readText()).getJSONArray("downloadTasks").length() == 0 }.getOrDefault(false) }
+        assertTrue(model().state.value.profile.downloadTasks.isEmpty())
+    }
+
+    @Test fun concurrentPreferenceReadersCannotDiscardInFlightSaves() {
+        val profile = CloudProfile(downloadTasks = List(24) { index ->
+            DownloadTask("concurrent-$index", "并发任务 $index", "https://example.com/$index?padding=" + "a".repeat(4096))
+        })
+        CloudPreferences(context).save(profile, token)
+        val pool = Executors.newFixedThreadPool(3)
+        val start = CountDownLatch(1)
+        try {
+            val writer = pool.submit {
+                start.await()
+                repeat(24) { index ->
+                    CloudPreferences(context).save(profile.copy(repository = "owner/repo-$index"), token)
+                    Thread.yield()
+                }
+            }
+            val readers = List(2) { pool.submit {
+                start.await()
+                repeat(60) {
+                    val value = saved()
+                    assertNull(value.error); assertEquals(token, value.token)
+                    assertEquals(24, value.profile.downloadTasks.size)
+                    Thread.yield()
+                }
+            } }
+            start.countDown()
+            (readers + writer).forEach { it.get(30, TimeUnit.SECONDS) }
+            assertEquals("owner/repo-23", saved().profile.repository)
+            assertEquals(profile.downloadTasks, saved().profile.downloadTasks)
+        } finally {
+            start.countDown(); pool.shutdownNow()
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun failedAtomicPublicationKeepsLatestConfigurationPendingUntilRetry() {
+        val vm = model()
+        assertTrue(file.mkdir())
+        val blocker = File(file, "blocker").apply { writeText("test-owned publication blocker") }
+        try {
+            main { vm.updateToken(token); vm.addDownloadTasks("https://example.com/after-rename-failure"); vm.prepareUpload() }
+            await("publication failure") { !vm.state.value.busy && vm.state.value.error != null }
+            assertTrue(vm.state.value.error.orEmpty().contains("自动保存"))
+            assertTrue(vm.state.value.saving); assertTrue(blocker.isFile)
+        } finally {
+            assertTrue(blocker.delete()); assertTrue(file.delete())
+        }
+        main { vm.dismissError(); vm.flushConfigurationNow() }
+        await("retry after publication failure") {
+            !vm.state.value.saving && runCatching {
+                saved().let { it.token == token && it.profile.downloadTasks.single().url == "https://example.com/after-rename-failure" }
+            }.getOrDefault(false)
+        }
+    }
+
+    @Test fun rapidTaskFieldEditsPreserveAllValuesWithoutRecomposition() {
+        val vm = model()
+        main {
+            val id = requireNotNull(vm.addDownloadTask())
+            // One main-thread turn: no Compose frame can refresh an old task capture.
+            repeat(6) { index ->
+                vm.updateDownloadTask(id) { it.copy(name = "连续编辑 $index") }
+                vm.updateDownloadTask(id) { it.copy(url = "https://example.com/rapid-$index") }
+                vm.updateDownloadTask(id) { it.copy(fileName = "rapid-$index.yaml") }
+            }
+            val task = vm.state.value.profile.downloadTasks.single()
+            assertEquals("连续编辑 5", task.name)
+            assertEquals("https://example.com/rapid-5", task.url)
+            assertEquals("rapid-5.yaml", task.fileName)
+            owners.single().clear()
+        }
+        await("all rapid edits persisted") {
+            !vm.state.value.saving && runCatching {
+                saved().profile.downloadTasks.single().let {
+                    it.name == "连续编辑 5" && it.url == "https://example.com/rapid-5" && it.fileName == "rapid-5.yaml"
+                }
+            }.getOrDefault(false)
+        }
+        assertEquals(vm.state.value.profile.downloadTasks, model().state.value.profile.downloadTasks)
+    }
+
+    @Test fun tokenSlotsUseSeparateKeysAndClearingOneCannotRemoveOrResurrectTheOther() {
+        val download = "sample-download-only-credential"
+        CloudPreferences(context).save(CloudProfile(), token, download)
+        assertEquals(token, saved().token); assertEquals(download, saved().downloadToken)
+        assertFalse(file.readText().contains(token)); assertFalse(file.readText().contains(download))
+        val vm = model()
+        main { vm.updateToken(""); vm.addDownloadTask(); vm.flushConfigurationNow() }
+        await("clear upload only") {
+            !vm.state.value.saving && runCatching { saved().let { it.token.isEmpty() && it.downloadToken == download } }.getOrDefault(false)
+        }
+        KeyStore.getInstance("AndroidKeyStore").apply {
+            load(null)
+            assertFalse(containsAlias("kirakira.cloud.token.v1"))
+            assertTrue(containsAlias("kirakira.cloud.download.token.v1"))
+        }
+        assertEquals(download, model().downloadTokenInputValue())
+        main { vm.updateToken("sample-new-upload"); vm.updateDownloadToken(""); vm.flushConfigurationNow() }
+        await("clear download only") {
+            !vm.state.value.saving && runCatching { saved().let { it.token == "sample-new-upload" && it.downloadToken.isEmpty() } }.getOrDefault(false)
+        }
+        KeyStore.getInstance("AndroidKeyStore").apply {
+            load(null)
+            assertTrue(containsAlias("kirakira.cloud.token.v1"))
+            assertFalse(containsAlias("kirakira.cloud.download.token.v1"))
+        }
+        assertEquals("sample-new-upload", model().tokenInputValue())
+        assertEquals("", model().downloadTokenInputValue())
+    }
+
+    @Test fun legacySingleEncryptedCredentialIsKeptForUploadAndNeverCopiedToDownload() {
+        CloudPreferences(context).save(CloudProfile(), token) // Provision the original upload alias.
+        val alias = "kirakira.cloud.token.v1"
+        val key = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.getKey(alias, null) as javax.crypto.SecretKey
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(javax.crypto.Cipher.ENCRYPT_MODE, key)
+            updateAAD(alias.toByteArray(Charsets.UTF_8))
+        }
+        // Exact original single-slot format, not a new-format round trip masquerading as migration.
+        val legacy = JSONObject().put("repository", "owner/legacy")
+            .put("iv", android.util.Base64.encodeToString(cipher.iv, android.util.Base64.NO_WRAP))
+            .put("token", android.util.Base64.encodeToString(cipher.doFinal(token.toByteArray(Charsets.UTF_8)), android.util.Base64.NO_WRAP))
+        file.writeText(legacy.toString())
+        val vm = model()
+        assertEquals(token, vm.tokenInputValue()); assertEquals("", vm.downloadTokenInputValue())
+        assertEquals("", vm.state.value.profile.uploadBlacklist)
+        assertEquals(CommitIdentity.DEFAULT_NAME, vm.state.value.profile.commitName)
+        assertEquals(CommitIdentity.DEFAULT_EMAIL, vm.state.value.profile.commitEmail)
+        assertTrue(vm.state.value.tokenSaved); assertFalse(vm.state.value.downloadTokenSaved)
+        main { vm.updateDownloadToken("sample-new-download"); vm.flushConfigurationNow() }
+        await("legacy upload plus explicit download") {
+            !vm.state.value.saving && runCatching { saved().let {
+                it.token == token && it.downloadToken == "sample-new-download" && it.profile.repository == "owner/legacy"
+            } }.getOrDefault(false)
+        }
+        assertFalse(file.readText().contains(token)); assertFalse(file.readText().contains("sample-new-download"))
+        assertEquals(CommitIdentity.DEFAULT_NAME, JSONObject(file.readText()).getString("commitName"))
+        assertEquals(CommitIdentity.DEFAULT_EMAIL, JSONObject(file.readText()).getString("commitEmail"))
+    }
+
+    @Test fun unreadableDownloadCredentialIsPreservedWhileUploadAndProfileCanStillSave() {
+        CloudPreferences(context).save(CloudProfile(), token, "sample-download-before-key-loss")
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry("kirakira.cloud.download.token.v1") }
+        val vm = model()
+        assertTrue(vm.state.value.configurationReady)
+        assertFalse(vm.state.value.downloadConfigurationReady)
+        assertNotNull(saved().downloadError); assertEquals(token, saved().token)
+        main {
+            vm.dismissError(); vm.updateToken("sample-upload-after-download-key-loss")
+            vm.addDownloadTask(); vm.flushConfigurationNow()
+        }
+        await("upload and profile save without discarding unreadable download") {
+            !vm.state.value.saving && runCatching { saved().let {
+                it.token == "sample-upload-after-download-key-loss" && it.downloadError != null && it.profile.downloadTasks.size == 1
+            } }.getOrDefault(false)
+        }
+        assertFalse(vm.state.value.downloadConfigurationReady)
+        main { vm.updateDownloadToken("sample-explicit-download-replacement"); vm.flushConfigurationNow() }
+        await("explicit download credential replacement") {
+            !vm.state.value.saving && runCatching { saved().let {
+                it.downloadToken == "sample-explicit-download-replacement" && it.downloadError == null && it.token == "sample-upload-after-download-key-loss"
+            } }.getOrDefault(false)
+        }
+        assertTrue(vm.state.value.downloadConfigurationReady)
+    }
+
+    @Test fun unreadableUploadCredentialDoesNotBlockOrGetReplacedByDownloadEdits() {
+        val download = "sample-independent-readable-download"
+        CloudPreferences(context).save(CloudProfile(), token, download)
+        val before = JSONObject(file.readText())
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry("kirakira.cloud.token.v1") }
+        val vm = model()
+        assertFalse(vm.state.value.configurationReady)
+        assertTrue(vm.state.value.downloadConfigurationReady)
+        assertEquals(download, vm.downloadTokenInputValue()); assertNotNull(saved().error)
+        main {
+            vm.dismissError(); vm.updateDownloadToken("sample-download-after-upload-key-loss")
+            vm.addDownloadTask(); vm.flushConfigurationNow()
+        }
+        await("download and profile save preserve unreadable upload") {
+            !vm.state.value.saving && runCatching { saved().let {
+                it.downloadToken == "sample-download-after-upload-key-loss" && it.error != null && it.profile.downloadTasks.size == 1
+            } }.getOrDefault(false)
+        }
+        val after = JSONObject(file.readText())
+        assertEquals(before.getString("token"), after.getString("token"))
+        assertEquals(before.getString("iv"), after.getString("iv"))
+        main { vm.updateToken(""); vm.flushConfigurationNow() }
+        await("explicit upload clear keeps download") {
+            !vm.state.value.saving && runCatching { saved().let {
+                it.token.isEmpty() && it.error == null && it.downloadToken == "sample-download-after-upload-key-loss"
+            } }.getOrDefault(false)
+        }
+        assertTrue(vm.state.value.configurationReady); assertTrue(vm.state.value.downloadConfigurationReady)
+    }
+
+    private fun captureScreen(device: UiDevice, name: String) {
+        require(name.matches(Regex("cloud-[a-z-]+\\.png")))
+        val path = "/data/local/tmp/$name"
+        device.executeShellCommand("screencap -p $path")
+        val size = device.executeShellCommand("stat -c %s $path").trim().toLongOrNull() ?: 0L
+        assertTrue("Missing screenshot $name", size > 0)
+    }
+
+    @Test fun taskUiSupportsInlineEditingSelectionDeletionAndIndependentMaskedTokens() {
+        val device = UiDevice.getInstance(instrumentation)
+        device.wakeUp(); device.executeShellCommand("wm dismiss-keyguard"); device.pressHome(); device.waitForIdle()
+        fun top() {
+            repeat(3) {
+                device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 10,
+                    device.displayWidth / 2, device.displayHeight * 8 / 10, 20)
+                device.waitForIdle()
+            }
+        }
+        fun show(selector: androidx.test.uiautomator.BySelector): androidx.test.uiautomator.UiObject2 {
+            device.wait(Until.findObject(selector), 1_000)?.let { return it }
+            top()
+            repeat(8) {
+                device.findObject(selector)?.let { return it }
+                device.swipe(device.displayWidth / 2, device.displayHeight * 8 / 10,
+                    device.displayWidth / 2, device.displayHeight * 3 / 10, 20)
+                device.waitForIdle()
+            }
+            captureScreen(device, "cloud-failure.png")
+            throw AssertionError("UI target missing: $selector")
+        }
+        fun click(text: String) { show(By.text(text)).click(); device.waitForIdle() }
+        fun nodes(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> = sequence {
+            yield(node)
+            for (index in 0 until node.childCount) node.getChild(index)?.let { yieldAll(nodes(it)) }
+        }
+        fun editor(description: String): AccessibilityNodeInfo {
+            show(By.desc(description))
+            val root = requireNotNull(instrumentation.uiAutomation.rootInActiveWindow)
+            val label = requireNotNull(nodes(root).firstOrNull { it.contentDescription?.toString() == description }) {
+                "Field label missing: $description"
+            }
+            // A description can be a child of Compose's editable action node, not the input itself.
+            return requireNotNull(generateSequence(label) { it.parent }.firstOrNull { it.isEditable }
+                ?: nodes(label).firstOrNull { it.isEditable }) { "Editable field missing: $description" }
+        }
+        fun fieldText(description: String): String = editor(description).text?.toString().orEmpty()
+        fun field(description: String, value: String) {
+            // Never log input values, including the sample credentials used by this fixture.
+            android.util.Log.i("CloudUiTest", "Locate editable action: $description")
+            val target = editor(description)
+            android.util.Log.i("CloudUiTest", "Set text: $description; editable=${target.isEditable}; enabled=${target.isEnabled}; password=${target.isPassword}; actions=${target.actionList.map { it.id }}")
+            val arguments = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) }
+            val accepted = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+            android.util.Log.i("CloudUiTest", "Text action returned: $description; accepted=$accepted")
+            assertTrue("Field must accept text: $description", accepted)
+            device.waitForIdle()
+            android.util.Log.i("CloudUiTest", "Input idle: $description")
+        }
+        fun toggleTask(id: String) { show(By.desc("选择任务:$id")).click(); device.waitForIdle() }
+        fun assertButtonDisabled(description: String) {
+            val button = show(By.desc(description))
+            assertFalse("Button must be disabled: $description", button.isEnabled)
+            assertFalse("Disabled icon must not receive clicks: $description", button.isClickable)
+        }
+        fun assertMaskedToken(description: String, expected: String) {
+            val actual = fieldText(description)
+            assertTrue("Saved token must populate a nonempty masked field", actual.isNotEmpty())
+            assertNotEquals(expected, actual)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            try {
+                scenario.onActivity {
+                    models += ViewModelProvider(it)[CloudViewModel::class.java]
+                    ViewModelProvider(it)[MainViewModel::class.java].setThemeMode(ThemeMode.LIGHT)
+                }
+                click("云端")
+                assertNotNull(device.wait(Until.findObject(By.text("下载任务")), 10_000))
+                assertFalse(device.hasObject(By.text("连接"))); assertFalse(device.hasObject(By.text("批量添加")))
+                assertFalse(device.hasObject(By.text("操作状态"))); assertFalse(device.hasObject(By.text("恢复与范围")))
+                assertFalse(device.hasObject(By.text("解压路径")))
+                assertNotNull(show(By.text("GitHub Token")))
+                assertFalse(device.hasObject(By.text("下载 GitHub Token")))
+                assertFalse(device.hasObject(By.text("Token")))
+                val folder = show(By.desc("选择解压路径")).visibleBounds
+                assertTrue(folder.centerX() > device.displayWidth * 3 / 4)
+                assertTrue(folder.top < device.displayHeight / 4)
+                show(By.desc("选择解压路径")).click(); device.waitForIdle()
+                assertNotNull(show(By.text("尚未选择文件夹")))
+                assertNotNull(show(By.text("选择文件夹")))
+                show(By.text("取消")).click(); device.waitForIdle()
+                val tokenTitleLeft = show(By.text("GitHub Token")).visibleBounds.left
+                assertEquals(tokenTitleLeft, show(By.text("下载任务")).visibleBounds.left)
+                assertButtonDisabled("批量下载（0）")
+                click("下载任务")
+                assertFalse(device.hasObject(By.text("编辑下载任务")))
+                field("任务名称", "界面持久化任务")
+                field("任务下载链接", "https://example.com/ui.yaml")
+                assertFalse(device.hasObject(By.desc("任务保存文件名")))
+                assertFalse(device.hasObject(By.text("保存文件名（可留空）")))
+                assertFalse(device.hasObject(By.text("自动保存")))
+                assertFalse(device.hasObject(By.text("收起")))
+                await("all inline fields saved") {
+                    runCatching { saved().profile.downloadTasks.single().let {
+                        it.name == "界面持久化任务" && it.url == "https://example.com/ui.yaml" && it.fileName.isEmpty()
+                    } }.getOrDefault(false)
+                }
+                val first = saved().profile.downloadTasks.single().id
+                captureScreen(device, "cloud-editor.png")
+                // A precomposed, hidden cloud page must not consume the active settings page Back.
+                scenario.onActivity {
+                    it.currentFocus?.clearFocus()
+                    it.window.insetsController?.hide(android.view.WindowInsets.Type.ime())
+                    ViewModelProvider(it)[MainViewModel::class.java].selectTab(4)
+                }
+                device.waitForIdle()
+                device.pressBack()
+                await("active page receives Back") {
+                    var tab = -1
+                    scenario.onActivity { tab = ViewModelProvider(it)[MainViewModel::class.java].state.value.selectedTab }
+                    tab == 0
+                }
+                scenario.onActivity { ViewModelProvider(it)[MainViewModel::class.java].selectTab(3) }
+                device.waitForIdle()
+                show(By.desc("收起任务:$first")).click()
+                assertTrue(device.wait(Until.gone(By.desc("任务名称")), 5_000))
+                show(By.desc("展开任务:$first")).click()
+                assertEquals("界面持久化任务", fieldText("任务名称"))
+                show(By.desc("收起任务:$first")).click()
+                val downloadIcon = show(By.desc("下载任务:$first")).visibleBounds
+                val deleteIcon = show(By.desc("删除任务:$first")).visibleBounds
+                assertTrue(downloadIcon.centerX() < deleteIcon.centerX())
+                assertEquals(downloadIcon.centerY(), deleteIcon.centerY())
+                assertFalse(show(By.desc("下载任务:$first")).isEnabled) // No shared destination selected.
+                show(By.desc("新增任务")).click()
+                field("任务名称", "第二任务")
+                field("任务下载链接", "https://example.com/second.yaml")
+                await("second task saved") {
+                    runCatching { saved().profile.downloadTasks.size == 2 && saved().profile.downloadTasks.last().url.endsWith("second.yaml") }.getOrDefault(false)
+                }
+                val second = saved().profile.downloadTasks.last().id
+                show(By.desc("收起任务:$second")).click()
+                assertNotNull(show(By.desc("批量下载（0）")))
+                assertFalse(device.hasObject(By.text("全选")))
+                assertFalse(device.hasObject(By.text("取消全选")))
+                toggleTask(first); toggleTask(second)
+                await("both selected using individual checkboxes") { models.single().state.value.selectedDownloadIds == setOf(first, second) }
+                assertButtonDisabled("批量下载（2）") // No directory: do not start a network request.
+                toggleTask(first); toggleTask(second)
+                await("all deselected using checkboxes") { models.single().state.value.selectedDownloadIds.isEmpty() }
+                toggleTask(first)
+                await("single checkbox selected") { models.single().state.value.selectedDownloadIds == setOf(first) }
+                show(By.desc("删除任务:$second")).click(); click("删除")
+                await("single deletion persisted") { runCatching { saved().profile.downloadTasks.size == 1 }.getOrDefault(false) }
+                assertTrue(device.wait(Until.gone(By.text("删除任务")), 5_000))
+                assertEquals(setOf(first), models.single().state.value.selectedDownloadIds)
+                top(); captureScreen(device, "cloud-downloads.png")
+                field("下载 Token输入", token)
+                await("independent encrypted download token save") {
+                    !models.single().state.value.saving && runCatching {
+                        saved().let { it.downloadToken == token && it.token.isEmpty() }
+                    }.getOrDefault(false)
+                }
+                assertMaskedToken("下载 Token输入", token)
+                assertFalse(file.readText().contains(token))
+                click("上传")
+                assertNotNull(show(By.text("Sync")))
+                assertNotNull(show(By.text("GitHub Token")))
+                assertFalse(device.hasObject(By.text("上传 GitHub Token")))
+                assertFalse(device.hasObject(By.text("Token")))
+                assertFalse(device.hasObject(By.text("请在上方填写有写权限的 Token")))
+                assertFalse(device.hasObject(By.text("选择本地文件夹")))
+                val folderIcon = show(By.desc("选择本地文件夹"))
+                assertTrue(folderIcon.visibleBounds.centerX() > device.displayWidth * 3 / 4)
+                assertTrue(folderIcon.visibleBounds.top < device.displayHeight / 4)
+                assertNotNull(show(By.desc("上传黑名单")))
+                assertNotNull(show(By.text("仓库（owner/repo）")))
+                assertEquals("Download token must never populate upload", "", fieldText("上传 Token输入"))
+                val replacement = "sample-independent-upload-token"
+                field("上传 Token输入", replacement)
+                await("independent encrypted upload token save") {
+                    !models.single().state.value.saving && runCatching {
+                        saved().let { it.token == replacement && it.downloadToken == token }
+                    }.getOrDefault(false)
+                }
+                assertMaskedToken("上传 Token输入", replacement)
+                click("下载")
+                assertEquals(token, models.single().downloadTokenInputValue())
+                assertEquals(replacement, models.single().tokenInputValue())
+                assertMaskedToken("下载 Token输入", token)
+                field("下载 Token输入", "")
+                await("clearing download does not clear upload") {
+                    !models.single().state.value.saving && runCatching {
+                        saved().let { it.downloadToken.isEmpty() && it.token == replacement }
+                    }.getOrDefault(false)
+                }
+                click("上传")
+                assertMaskedToken("上传 Token输入", replacement)
+                field("上传 Token输入", "")
+                await("upload clear") { !models.single().state.value.saving && saved().token.isEmpty() }
+                click("下载")
+                field("下载 Token输入", token)
+                await("download credential restored only in download") {
+                    !models.single().state.value.saving && runCatching {
+                        saved().let { it.downloadToken == token && it.token.isEmpty() }
+                    }.getOrDefault(false)
+                }
+                click("上传")
+                assertEquals("", fieldText("上传 Token输入"))
+                field("上传 Token输入", replacement)
+                await("two credentials persisted before recreation") {
+                    !models.single().state.value.saving && runCatching {
+                        saved().let { it.downloadToken == token && it.token == replacement }
+                    }.getOrDefault(false)
+                }
+                scenario.onActivity { ViewModelProvider(it)[MainViewModel::class.java].setThemeMode(ThemeMode.DARK) }
+                device.waitForIdle()
+                await("actual dark upload rendering") {
+                    instrumentation.uiAutomation.takeScreenshot()?.let { bitmap ->
+                        try { Color.luminance(bitmap.getPixel(bitmap.width / 2, bitmap.height / 2)) < 0.2f }
+                        finally { bitmap.recycle() }
+                    } ?: false
+                }
+                top(); captureScreen(device, "cloud-upload-dark.png")
+                scenario.recreate()
+                assertNotNull(device.wait(Until.findObject(By.text("仓库（owner/repo）")), 5_000))
+                assertFalse(device.hasObject(By.text("解压路径"))); assertFalse(device.hasObject(By.text("连接")))
+                assertMaskedToken("上传 Token输入", replacement)
+                click("下载")
+                assertMaskedToken("下载 Token输入", token)
+                assertEquals(token, saved().downloadToken)
+                assertEquals(1, saved().profile.downloadTasks.size)
+                assertEquals("界面持久化任务", saved().profile.downloadTasks.first().name)
+                assertEquals(replacement, saved().token)
+            } catch (error: Throwable) {
+                runCatching { captureScreen(device, "cloud-failure.png") }; throw error
+            }
+        }
+    }
+
+    /** Deterministic render fixture only; byte transfer itself is tested by protocol regressions. */
+    @Test fun progressCardKeepsCompletionStatusAndKnownByteTotals() {
+        val task = DownloadTask("progress-fixture", "下载进度示例", "https://example.com/progress.zip")
+        CloudPreferences(context).save(CloudProfile(downloadTasks = listOf(task)), "")
+        val vm = model()
+        val fixture = androidx.compose.runtime.mutableStateOf(vm.state.value.copy(busy = true, cancellable = false,
+            downloadProgress = mapOf(task.id to DownloadTaskProgress(phase = DownloadPhase.DOWNLOADING,
+                downloadedBytes = 1_572_864, totalBytes = 4_194_304))))
+        val device = UiDevice.getInstance(instrumentation)
+        device.wakeUp(); device.executeShellCommand("wm dismiss-keyguard"); device.pressHome(); device.waitForIdle()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    kirakira.dokidoki.ui.theme.DictTheme(darkTheme = false) {
+                        kirakira.dokidoki.ui.screens.CloudScreen(state = fixture.value, viewModel = vm,
+                            onPickDirectory = {}, onExportPackage = {}, bottomPadding = 0.dp)
+                    }
+                }
+            }
+            try {
+                assertNotNull(device.wait(Until.findObject(By.text("下载任务")), 10_000))
+                repeat(3) {
+                    if (!device.hasObject(By.text("1.50 MiB / 4.00 MiB"))) {
+                        device.swipe(device.displayWidth / 2, device.displayHeight * 8 / 10,
+                            device.displayWidth / 2, device.displayHeight * 3 / 10, 20)
+                        device.waitForIdle()
+                    }
+                }
+                assertNotNull(device.wait(Until.findObject(By.text("1.50 MiB / 4.00 MiB")), 5_000))
+                assertNotNull(device.findObject(By.desc("下载进度:${task.id}")))
+                captureScreen(device, "cloud-progress.png")
+                main { fixture.value = fixture.value.copy(downloadProgress = mapOf(task.id to DownloadTaskProgress(
+                    phase = DownloadPhase.DOWNLOADING, downloadedBytes = 2_097_152, totalBytes = null))) }
+                assertNotNull(device.wait(Until.findObject(By.text("2.00 MiB / 总大小未知")), 5_000))
+                val summary = "已验证写入 1 项 · 保护跳过 0 项；未保留备份"
+                main { fixture.value = fixture.value.copy(busy = false, packagePaths = listOf("result.yaml"),
+                    downloadProgress = mapOf(task.id to DownloadTaskProgress(phase = DownloadPhase.COMPLETE,
+                        downloadedBytes = 4_194_304, totalBytes = 4_194_304, message = "",
+                        completedPaths = listOf("result.yaml")))) }
+                assertNotNull(device.wait(Until.findObject(By.text("下载完成")), 5_000))
+                assertNotNull(device.wait(Until.findObject(By.text("4.00 MiB / 4.00 MiB")), 5_000))
+                assertTrue(device.wait(Until.gone(By.desc("下载进度:${task.id}")), 5_000))
+                assertFalse(device.hasObject(By.text("已完成")))
+                assertFalse(device.hasObject(By.text("2.00 MiB / 总大小未知")))
+                assertFalse(device.hasObject(By.text(summary)))
+                device.findObject(By.desc("展开任务:${task.id}")).click(); device.waitForIdle()
+                repeat(3) {
+                    device.swipe(device.displayWidth / 2, device.displayHeight * 8 / 10,
+                        device.displayWidth / 2, device.displayHeight * 3 / 10, 20)
+                    device.waitForIdle()
+                }
+                assertFalse(device.hasObject(By.text("已验证写入（1）")))
+                assertFalse(device.hasObject(By.text("本次下载文件（1）")))
+                assertFalse(device.hasObject(By.text("导出ZIP")))
+                for (phase in listOf(DownloadPhase.FAILED, DownloadPhase.CANCELLED)) {
+                    main { fixture.value = fixture.value.copy(downloadProgress = mapOf(task.id to DownloadTaskProgress(
+                        phase = phase, targetTree = "content://sample-test-documents/tree/fixture",
+                        message = "请核对结果；未自动重试或回滚", completedPaths = listOf("result.yaml"),
+                        possiblyIncompletePaths = listOf("partial.yaml")))) }
+                    repeat(5) {
+                        if (!device.hasObject(By.text("可能未完整写入（1）"))) {
+                            device.swipe(device.displayWidth / 2, device.displayHeight * 8 / 10,
+                                device.displayWidth / 2, device.displayHeight * 3 / 10, 20)
+                            device.waitForIdle()
+                        }
+                    }
+                    assertNotNull(device.wait(Until.findObject(By.text("可能未完整写入（1）")), 5_000))
+                    assertNotNull(device.findObject(By.text("已验证写入（1）")))
+                    assertNotNull(device.findObject(By.text("partial.yaml")))
+                    assertFalse(device.hasObject(By.textStartsWith("写入目录：")))
+                }
+            } catch (error: Throwable) {
+                runCatching { captureScreen(device, "cloud-failure.png") }; throw error
+            }
+        }
+    }
+
+    @Test fun sharedExtractionDirectorySurvivesTaskAndUploadConfigurationEdits() {
+        val target = "content://sample-test-documents/tree/unified-target"
+        CloudPreferences(context).save(CloudProfile(targetTree = target), token)
+        val vm = model()
+        main {
+            val id = requireNotNull(vm.addDownloadTask())
+            vm.updateDownloadTask(id) { it.copy(name = "统一路径任务", url = "https://example.com/a.yaml") }
+            vm.saveProfile(vm.state.value.profile.copy(repository = "owner/repo", branch = "main", directory = "scheme"))
+            vm.flushConfigurationNow()
+        }
+        await("shared extraction path preserved") {
+            !vm.state.value.saving && runCatching { saved().profile.let {
+                it.targetTree == target && it.downloadTasks.single().name == "统一路径任务" && it.repository == "owner/repo"
+            } }.getOrDefault(false)
+        }
+        assertEquals(target, model().state.value.profile.targetTree)
+    }
+}

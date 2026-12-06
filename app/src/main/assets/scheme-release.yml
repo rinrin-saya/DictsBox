@@ -1,0 +1,210 @@
+# kirakira 方案仓库发布模板。复制到私有仓库 .github/workflows/scheme-release.yml。
+# 默认main分支、scheme目录；更改分支须同时改push、分支守卫和两处HEAD/main。
+# 固定tag仅为Release容器锚点；当前版本只认body中的Package-commit及版本化附件。
+# 不加工词库、不执行方案脚本、不部署输入法；仅保留目录打包并更新固定 Release。
+name: Package private Rime scheme
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scheme/**'
+      - '.github/workflows/scheme-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scheme-release
+  cancel-in-progress: false
+
+env:
+  SOURCE_DIR: scheme
+  RELEASE_TAG: scheme-latest
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Validate private repository and selected branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = true || {
+            echo "::error::This template only publishes into a private repository."
+            exit 1
+          }
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Only refs/heads/main may publish the scheme release."
+            exit 1
+          fi
+
+      - name: Package the exact source commit without changing files
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, stat, zipfile
+          from pathlib import Path
+          workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          source = workspace / os.environ['SOURCE_DIR']
+          if source.is_symlink() or not source.is_dir() or not source.resolve().is_relative_to(workspace):
+              raise SystemExit('SOURCE_DIR must be a regular directory inside the repository')
+          commit = os.environ['GITHUB_SHA']
+          if len(commit) != 40 or any(c not in '0123456789abcdef' for c in commit):
+              raise SystemExit('Invalid source commit')
+          blocked = {'.git', '.github', 'build', 'sync', 'logs', 'cache', '.cache', '.dict-backups'}
+          files, total = [], 0
+          for root, dirs, names in os.walk(source, followlinks=False):
+              for name in list(dirs):
+                  p = Path(root) / name
+                  if p.is_symlink():
+                      raise SystemExit('Symbolic links are not allowed: ' + str(p.relative_to(source)))
+                  if name.lower() in blocked or '.userdb' in name.lower():
+                      dirs.remove(name)
+              for name in sorted(names):
+                  p = Path(root) / name
+                  relative = p.relative_to(source).as_posix()
+                  if p.is_symlink() or not stat.S_ISREG(p.stat().st_mode):
+                      raise SystemExit('Only regular files are allowed: ' + relative)
+                  parts = relative.split('/')
+                  if len(parts) > 32 or any(ord(c) < 32 or c == chr(92) for c in relative):
+                      raise SystemExit('Unsafe package path: ' + repr(relative))
+                  lower = name.lower()
+                  if lower == 'installation.yaml' or lower.endswith(('.log', '.bak', '.tmp', '.table.bin', '.prism.bin', '.reverse.bin', '.userdb')):
+                      continue
+                  size = p.stat().st_size
+                  total += size
+                  if size > 256 * 1024 * 1024 or total > 512 * 1024 * 1024 or len(files) >= 10000:
+                      raise SystemExit('Package size or entry budget exceeded')
+                  files.append((relative, p, size))
+          files.sort()
+          if not files:
+              raise SystemExit('No scheme files found')
+          output = workspace / 'dist'
+          output.mkdir(exist_ok=True)
+          archive = output / ('scheme-' + commit + '.zip')
+          manifest = {'format': 'kirakira-scheme', 'version': 1, 'commit': commit, 'files': []}
+          with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+              for relative, p, size in files:
+                  info = zipfile.ZipInfo(relative, date_time=(1980, 1, 1, 0, 0, 0))
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  info.create_system = 3
+                  info.external_attr = (stat.S_IFREG | 0o644) << 16
+                  h = hashlib.sha256()
+                  with p.open('rb') as source_file, z.open(info, 'w') as destination:
+                      while block := source_file.read(65536):
+                          h.update(block)
+                          destination.write(block)
+                  manifest['files'].append({'path': relative, 'size': size, 'sha256': h.hexdigest()})
+          h = hashlib.sha256()
+          with archive.open('rb') as f:
+              while block := f.read(65536):
+                  h.update(block)
+          manifest['sha256'] = h.hexdigest()
+          (output / ('scheme-' + commit + '.json')).write_text(
+              json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+          PY
+
+      - name: Upload new assets before switching the current package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A newer upload may already be queued. Never publish a known stale snapshot.
+          HEAD_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [ "$HEAD_SHA" != "$GITHUB_SHA" ]; then
+            echo "Source branch changed; leave the previous successful release untouched."
+            exit 0
+          fi
+          OLD_JSON="$RUNNER_TEMP/scheme-old-release.json"
+          # Listing includes drafts; re-use an interrupted first release, never create competing drafts.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -s --arg tag "$RELEASE_TAG" \
+              '[.[][] | select(.tag_name == $tag)] | if length > 1 then error("Duplicate fixed releases") else .[0] // null end' > "$OLD_JSON"
+          if [ "$(jq -r type "$OLD_JSON")" = null ]; then
+            # The fixed tag is created once as an anchor and is never moved to advertise a version.
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" > /dev/null; then
+              gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" > /dev/null
+            fi
+            gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$GITHUB_SHA" \
+              -F draft=true -f name="方案同步包" -f body="Preparing the first package" > "$OLD_JSON"
+          fi
+          test "$(jq -r '.immutable // false' "$OLD_JSON")" != true || {
+            echo "::error::An immutable release cannot be overwritten. Use versioned tags instead."
+            exit 1
+          }
+          RELEASE_ID=$(jq -er '.id | select(type == "number")' "$OLD_JSON")
+          for asset in "dist/scheme-$GITHUB_SHA.zip" "dist/scheme-$GITHUB_SHA.json"; do
+            NAME=$(basename "$asset")
+            EXPECTED="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
+            EXISTING=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" | jq -r --arg name "$NAME" '.assets[] | select(.name == $name) | .digest // ""')
+            if [ -n "$EXISTING" ]; then
+              test "$EXISTING" = "$EXPECTED" || { echo "::error::Same version asset has different content; refusing to replace it."; exit 1; }
+            else
+              gh release upload "$RELEASE_TAG" "$asset"
+            fi
+            STORED=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" | jq -r --arg name "$NAME" '.assets[] | select(.name == $name) | .digest // ""')
+            test "$STORED" = "$EXPECTED" || { echo "::error::Uploaded asset digest did not match."; exit 1; }
+          done
+          export OLD_JSON
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          old = json.loads(Path(os.environ['OLD_JSON']).read_text())
+          body = old.get('body') or ''
+          def marker(name):
+              m = re.search(r'^' + name + r': ([0-9a-f]{40})$', body, re.M)
+              return m.group(1) if m else ''
+          commit = os.environ['GITHUB_SHA']
+          previous = marker('Package-commit')
+          if previous == commit:
+              previous = marker('Previous-commit')
+          info = json.loads(Path('dist/scheme-' + commit + '.json').read_text())
+          lines = ['方案源文件原样打包；不包含部署缓存，不执行方案代码。', '',
+                   '当前附件：scheme-' + commit + '.zip', '', 'SHA-256: ' + info['sha256'], '',
+                   'Package-commit: ' + commit]
+          if previous:
+              lines.append('Previous-commit: ' + previous)
+          Path(os.environ['RUNNER_TEMP'], 'scheme-notes.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          Path(os.environ['RUNNER_TEMP'], 'scheme-keep.txt').write_text(commit + '\n' + previous + '\n')
+          PY
+          # The body is the sole current-package record; never move the fixed tag.
+          HEAD_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [ "$HEAD_SHA" != "$GITHUB_SHA" ]; then
+            echo "Source branch changed during upload; leave the previous package pointer untouched."
+            exit 0
+          fi
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            -F draft=false -f make_latest=true -f name="方案同步包" \
+            -F body=@"$RUNNER_TEMP/scheme-notes.md" > /dev/null
+          # Keep the current package and the previous successful one. Unrelated assets stay.
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > "$RUNNER_TEMP/scheme-new-release.json"
+          python3 - <<'PY' > "$RUNNER_TEMP/scheme-remove.txt"
+          import json, os, re
+          from pathlib import Path
+          keep = set(Path(os.environ['RUNNER_TEMP'], 'scheme-keep.txt').read_text().split())
+          release = json.loads(Path(os.environ['RUNNER_TEMP'], 'scheme-new-release.json').read_text())
+          expected = 'Package-commit: ' + os.environ['GITHUB_SHA']
+          if release.get('draft') or expected not in (release.get('body') or '').splitlines():
+              raise SystemExit('Current package pointer was not confirmed; refusing to prune')
+          for asset in release['assets']:
+              m = re.fullmatch(r'scheme-([0-9a-f]{40})[.](zip|json)', asset['name'])
+              if m and m.group(1) not in keep:
+                  print(asset['id'])
+          PY
+          while read -r ID; do
+            [ -z "$ID" ] || gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$ID" || echo "::warning::Could not prune an old scheme asset"
+          done < "$RUNNER_TEMP/scheme-remove.txt"
+          echo "Published source commit $GITHUB_SHA into $RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"

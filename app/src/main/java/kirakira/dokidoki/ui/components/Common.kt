@@ -70,6 +70,7 @@ import top.yukonga.miuix.kmp.icon.symbol.ChevronBackward
 import top.yukonga.miuix.kmp.icon.symbol.DigitalStatistics
 import top.yukonga.miuix.kmp.icon.symbol.Desktop
 import top.yukonga.miuix.kmp.icon.symbol.Ok
+import top.yukonga.miuix.kmp.icon.symbol.MoreConnections
 import top.yukonga.miuix.kmp.icon.symbol.Search
 import top.yukonga.miuix.kmp.icon.symbol.Settings
 import top.yukonga.miuix.kmp.symbol.SymbolWeights
@@ -533,6 +534,7 @@ fun DictBottomBar(selectedIndex: Int, onSelect: (Int) -> Unit, modifier: Modifie
             GlassNavigationItem(MiuixIcons.Symbol.Desktop.toImageVector(), "首页"),
             GlassNavigationItem(MiuixIcons.Symbol.Folder.toImageVector(weight = SymbolWeights.Regular), "词库"),
             GlassNavigationItem(MiuixIcons.Symbol.DigitalStatistics.toImageVector(), "详情"),
+            GlassNavigationItem(MiuixIcons.Symbol.MoreConnections.toImageVector(weight = SymbolWeights.Regular), "云端"),
             GlassNavigationItem(MiuixIcons.Symbol.Settings.toImageVector(), "设置"),
         )
     }

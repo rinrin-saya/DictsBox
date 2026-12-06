@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur" />
 
@@ -11,7 +12,7 @@
         android:largeHeap="true"
         android:icon="@mipmap/ic_launcher_105"
         android:roundIcon="@mipmap/ic_launcher_105"
-        android:label="kirakira"
+        android:label="${appLabel}"
         android:supportsRtl="true"
         android:theme="@style/Theme.Kirakira">
         <activity

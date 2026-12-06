@@ -267,6 +267,7 @@ fun SpecialFormatEditScreen(
             onClick = { onSave(draft) },
             enabled = valid,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
+            colors = ButtonDefaults.textButtonColorsPrimary(),
         )
         Spacer(Modifier.height(blankSpace))
     }

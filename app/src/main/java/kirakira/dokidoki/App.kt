@@ -137,8 +137,9 @@ private val MiuixPageMotionEasing = MiuixPageEasing()
 private val LocalAncestorDetailTransition = staticCompositionLocalOf<() -> Boolean> { { false } }
 
 @Composable
-fun DictApp(viewModel: MainViewModel) {
+fun DictApp(viewModel: MainViewModel, cloudViewModel: kirakira.dokidoki.data.cloud.CloudViewModel) {
     val state by viewModel.state.collectAsState()
+    val cloudState by cloudViewModel.state.collectAsState()
     val systemDark = isSystemInDarkTheme()
     val dark = when (state.themeMode) {
         ThemeMode.SYSTEM -> systemDark
@@ -186,6 +187,15 @@ fun DictApp(viewModel: MainViewModel) {
         }
         val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) viewModel.setExportDirectory(uri)
+        }
+        val cloudSourceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            uri?.let { cloudViewModel.setDirectory(it, true) }
+        }
+        val cloudTargetLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            uri?.let { cloudViewModel.setDirectory(it, false) }
+        }
+        val cloudPackageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+            uri?.let { cloudViewModel.exportTo(it) }
         }
         val startExport: (ExportPayload, Boolean) -> Unit = { payload, asZip ->
             val target = payload.copy(asZip = asZip)
@@ -236,7 +246,8 @@ fun DictApp(viewModel: MainViewModel) {
         }
         LaunchedEffect(state.selectedTab) {
             if (state.selectedTab != 2) detailFileId = null
-            if (state.selectedTab != 3) {
+            if (state.selectedTab != 3) cloudViewModel.flushConfigurationNow()
+            if (state.selectedTab != 4) {
                 aboutOpen = false
                 sourceLicensesOpen = false
                 themeSettingsOpen = false
@@ -261,7 +272,7 @@ fun DictApp(viewModel: MainViewModel) {
         BackHandler(enabled = themeSettingsOpen && !specialFormatsOpen) { themeSettingsOpen = false }
         BackHandler(enabled = sourceLicensesOpen) { sourceLicensesOpen = false }
         BackHandler(enabled = !sourceLicensesOpen && aboutOpen) { aboutOpen = false }
-        val aboutVisible = aboutOpen && state.selectedTab == 3
+        val aboutVisible = aboutOpen && state.selectedTab == 4
         // 页面级玻璃采样层：顶栏、轨道共用；底栏另用挂在 pager 静止根节点上的视口级层。
         // Pager 预组合的相邻页靠 LocalPageActive 控制，只有前台页往页面级层里录。
         val barBackdrop = rememberBarBackdrop(state.blurBars)
@@ -282,7 +293,7 @@ fun DictApp(viewModel: MainViewModel) {
         Box(Modifier.fillMaxSize().background(p.bg)) {
             MiuixDetailHost(
                 visible = aboutVisible,
-                dismissImmediately = state.selectedTab != 3,
+                dismissImmediately = state.selectedTab != 4,
                 base = {
                     Box(Modifier.fillMaxSize()) {
                         Box(
@@ -296,7 +307,7 @@ fun DictApp(viewModel: MainViewModel) {
                                     Box(Modifier.fillMaxSize()) {
                                       MiuixDetailHost(
                                         visible = themeSettingsOpen || specialFormatsOpen,
-                                        dismissImmediately = state.selectedTab != 3,
+                                        dismissImmediately = state.selectedTab != 4,
                                         base = {
                                         Box(Modifier.fillMaxSize()) {
                                         Scaffold(
@@ -395,6 +406,15 @@ fun DictApp(viewModel: MainViewModel) {
                                                         onOpenFile = { group -> detailFileId = group.fileId },
                                                         onSortDescending = viewModel::setReportSortDescending,
                                                         onSortMode = viewModel::setReportSortMode,
+                                                        bottomPadding = bottomPadding,
+                                                    )
+
+                                                    3 -> kirakira.dokidoki.ui.screens.CloudScreen(
+                                                        state = cloudState, viewModel = cloudViewModel, isActive = isActive,
+                                                        onPickDirectory = { source ->
+                                                            if (source) cloudSourceLauncher.launch(null) else cloudTargetLauncher.launch(null)
+                                                        },
+                                                        onExportPackage = { cloudPackageLauncher.launch("cloud-download.zip") },
                                                         bottomPadding = bottomPadding,
                                                     )
 
@@ -703,7 +723,7 @@ private fun MiuixTabHost(
     modifier: Modifier = Modifier,
     content: @Composable (Int, Boolean) -> Unit,
 ) {
-    val pageCount = 4
+    val pageCount = 5
     val initialPage = selectedTab.coerceIn(0, pageCount - 1)
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { pageCount })
     val saveableStateHolder = rememberSaveableStateHolder()

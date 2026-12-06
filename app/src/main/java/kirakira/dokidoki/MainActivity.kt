@@ -24,6 +24,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val cloudViewModel: kirakira.dokidoki.data.cloud.CloudViewModel by viewModels {
+        object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                kirakira.dokidoki.data.cloud.CloudViewModel(applicationContext) as T
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -34,7 +42,7 @@ class MainActivity : ComponentActivity() {
             window.isNavigationBarContrastEnforced = false
         }
         setContent {
-            DictApp(appViewModel)
+            DictApp(appViewModel, cloudViewModel)
         }
     }
 }
