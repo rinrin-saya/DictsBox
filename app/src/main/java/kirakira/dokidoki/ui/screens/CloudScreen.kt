@@ -157,7 +157,7 @@ fun CloudScreen(
         },
     ) {
         key(selectedPage) {
-            CloudPanel("GitHub Token", topPadding = 14.dp, bottomPadding = if (selectedPage == 0) 0.dp else 6.dp) {
+            CloudPanel("GitHub Token", topPadding = 12.dp, bottomPadding = if (selectedPage == 0) 0.dp else 6.dp) {
                 CloudField("", if (selectedPage == 0) downloadToken else uploadToken,
                     state.configurationLoaded && !state.busy, secret = true,
                     description = if (selectedPage == 0) "下载 Token输入" else "上传 Token输入") { value ->
@@ -218,7 +218,7 @@ fun CloudScreen(
             CloudPanel("Sync", trailingAction = {
                 val interaction = remember { MutableInteractionSource() }
                 val pressed by interaction.collectIsPressedAsState()
-                val scale by animateFloatAsState(if (pressed) 0.85f else 1f, label = "commitIdentityPress")
+                val scale by animateFloatAsState(if (pressed) 0.65f else 1f, label = "commitIdentityPress")
                 Box(Modifier.size(32.dp).clickable(
                     interactionSource = interaction, indication = null, role = Role.Button,
                     onClick = { commitIdentityExpanded = !commitIdentityExpanded },
