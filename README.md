@@ -1,17 +1,17 @@
 <div align="center">
 
-<img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher_105.png" alt="kirakira" width="88">
+<img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher_105.png" alt="DictsBox" width="88">
 
-# kirakira
+# DictsBox
 
 基于 Kotlin、Compose Multiplatform 与 Miuix 的离线词库处理工具。
 
-[![Release](https://img.shields.io/github/v/release/LikeLucia/dict?style=flat-square)](https://github.com/LikeLucia/dict/releases/latest)
-[![Build](https://github.com/LikeLucia/dict/actions/workflows/Android-APK.yml/badge.svg)](https://github.com/LikeLucia/dict/actions/workflows/Android-APK.yml)
+[![Release](https://img.shields.io/github/v/release/LikeLucia/dict?style=flat-square)](https://github.com/rinrin-saya/DictsBox/releases/latest)
+[![Build](https://github.com/rinrin-saya/DictsBox/actions/workflows/Android-APK.yml/badge.svg)](https://github.com/rinrin-saya/DictsBox/actions/workflows/Android-APK.yml)
 [![Android](https://img.shields.io/badge/Android-13.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](#下载)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-607D8B?style=flat-square)](LICENSE)
 
-[下载](https://github.com/LikeLucia/dict/releases/latest) · [构建说明](#构建) · [开放源代码许可](app/src/main/assets/THIRD_PARTY_NOTICES.md)
+[下载](https://github.com/rinrin-saya/DictsBox/releases/latest) · [构建说明](#构建) · [开放源代码许可](app/src/main/assets/THIRD_PARTY_NOTICES.md)
 
 </div>
 
@@ -19,9 +19,9 @@
 
 ## 下载
 
-从 [Releases](https://github.com/LikeLucia/dict/releases/latest) 下载最新 APK。支持 **Android 13.0（API 33）及以上的 ARM64 设备**。
+从 [Releases](https://github.com/rinrin-saya/DictsBox/releases/latest) 下载最新 APK。支持 **Android 13.0（API 33）及以上的 ARM64 设备**。
 
-- 包名：`kirakira.dokidoki`。版本号记录在 `version.properties`，正式版本使用三段式 `MAJOR.MINOR.PATCH`。
+- 包名：`box.dicts.app`。版本号记录在 `version.properties`，正式版本使用三段式 `MAJOR.MINOR.PATCH`。
 - 每个正式版本由 GitHub Actions 自动构建；Release 签名由仓库 Secrets 提供。
 - 从旧版 1.1.0（WebView 版本）升级时，因签名不同，需要先备份数据并卸载旧版。
 
@@ -89,7 +89,7 @@ Gradle 通过 `RELEASE_KEYSTORE_PATH`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_
 ## 工程结构
 
 ```
-app/src/main/java/kirakira/dokidoki/
+app/src/main/java/box/dicts/app/
 ├── MainActivity.kt          # 应用入口、ViewModel 创建
 ├── App.kt                   # Tab 导航、文件选择、导出、弹层宿主
 ├── data/
@@ -117,7 +117,7 @@ app/src/main/java/kirakira/dokidoki/
 
 ## 版本说明
 
-- namespace 与 applicationId：`kirakira.dokidoki`
+- namespace 与 applicationId：`box.dicts.app`
 - versionName 与 versionCode 记录在 `version.properties`；versionName 为三段式 `MAJOR.MINOR.PATCH`，Release 发布时递增末段（2.1.1 → 2.1.2，末段到 9 后进位为 2.4.0），versionCode 同时递增（否则同 code 的新包无法覆盖安装）；CI 构建只递增 versionCode。
 - Release 签名由 GitHub Actions 使用仓库 Secrets 完成。
 

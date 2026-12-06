@@ -53,7 +53,7 @@ import top.yukonga.miuix.kmp.icon.symbol.OpenWithOtherApp
 import top.yukonga.miuix.kmp.symbol.SymbolWeights
 import top.yukonga.miuix.kmp.symbol.toImageVector
 
-private const val URL_SOURCE = "https://github.com/LikeLucia/dict"
+private const val URL_SOURCE = "https://github.com/rinrin-saya/DictsBox"
 
 /** 关于页：渐变背景与居中图标布局参考 c001apk，项目列表使用 Miuix 组件。 */
 @Composable
@@ -155,7 +155,7 @@ fun AboutScreen(
                         LinkRow(
                             icon = MiuixIcons.Symbol.Link.toImageVector(),
                             title = "项目主页",
-                            summary = "LikeLucia/dict",
+                            summary = "rinrin-saya/DictsBox",
                         ) { openExternalLink(context, URL_SOURCE) }
                         LinkRow(
                             icon = MiuixIcons.Symbol.HtmlViewer.toImageVector(),
