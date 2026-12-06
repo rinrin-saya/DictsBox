@@ -3,7 +3,10 @@ package kirakira.dokidoki.ui.screens
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -212,7 +215,7 @@ fun CloudScreen(
             }
         } else {
             CloudBusyLine(state, viewModel)
-            CloudPanel("Sync", animateContent = true, trailingAction = {
+            CloudPanel("Sync", trailingAction = {
                 val interaction = remember { MutableInteractionSource() }
                 val pressed by interaction.collectIsPressedAsState()
                 val scale by animateFloatAsState(if (pressed) 0.85f else 1f, label = "commitIdentityPress")
@@ -237,13 +240,14 @@ fun CloudScreen(
                 CloudField("仓库目录", profile.directory, enabled) { value ->
                     viewModel.updateUploadProfile { it.copy(directory = value) }
                 }
-                CloudField("上传黑名单（正则表达式）", profile.uploadBlacklist, enabled,
-                    description = "上传黑名单", singleLine = false) { value ->
-                    viewModel.updateUploadProfile { it.copy(uploadBlacklist = value) }
-                }
-                blacklistError?.let { CloudHint(it) }
-                if (commitIdentityExpanded) {
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                // Keep the preceding field and animated gap in one stable, unspaced layout.
+                Column(Modifier.fillMaxWidth()) {
+                    CloudField("上传黑名单（正则表达式）", profile.uploadBlacklist, enabled,
+                        description = "上传黑名单", singleLine = false) { value ->
+                        viewModel.updateUploadProfile { it.copy(uploadBlacklist = value) }
+                    }
+                    blacklistError?.let { CloudHint(it, Modifier.padding(top = 10.dp)) }
+                    UploadCommitIdentitySection(visible = commitIdentityExpanded) {
                         CloudHint("提交身份")
                         CloudField("名称", profile.commitName, enabled, description = "提交身份名称") { value ->
                             viewModel.updateUploadProfile { it.copy(commitName = value) }
@@ -309,6 +313,17 @@ fun CloudScreen(
             TextButton("知道了", onClick = viewModel::dismissError, modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.textButtonColorsPrimary())
         }
+    }
+}
+
+/** Retain the visibility transition across toggles; only its content leaves after exit. */
+@Composable
+internal fun UploadCommitIdentitySection(visible: Boolean, content: @Composable ColumnScope.() -> Unit) {
+    AnimatedVisibility(visible = visible,
+        enter = expandVertically(expandFrom = Alignment.Top),
+        exit = shrinkVertically(shrinkTowards = Alignment.Top)) {
+        Column(Modifier.fillMaxWidth().padding(top = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
     }
 }
 
@@ -452,11 +467,10 @@ private fun CloudBusyLine(state: CloudUiState, viewModel: CloudViewModel) {
 }
 
 @Composable
-private fun CloudPanel(title: String, topPadding: Dp = 6.dp, bottomPadding: Dp = 6.dp, animateContent: Boolean = false,
+private fun CloudPanel(title: String, topPadding: Dp = 6.dp, bottomPadding: Dp = 6.dp,
     trailingAction: (@Composable () -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
     DictCard(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = topPadding, bottom = bottomPadding)) {
-        Column(Modifier.fillMaxWidth().then(if (animateContent) Modifier.animateContentSize() else Modifier)
-            .padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (trailingAction == null) {
                 Text(title, color = DictTheme.palette.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
             } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

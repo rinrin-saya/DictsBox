@@ -2,6 +2,17 @@ package kirakira.dokidoki.data.cloud
 
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.SideEffect
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.AndroidUiDispatcher
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import android.graphics.Color
 import android.os.SystemClock
@@ -17,12 +28,21 @@ import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import java.io.File
 import java.security.KeyStore
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kirakira.dokidoki.MainActivity
 import kirakira.dokidoki.data.MainViewModel
 import kirakira.dokidoki.data.ThemeMode
+import kirakira.dokidoki.ui.screens.UploadCommitIdentitySection
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -220,6 +240,69 @@ class CloudAndroidTest {
         assertTrue(vm.state.value.error.orEmpty().contains("提交身份"))
         assertNull(vm.state.value.upload)
         assertEquals("", saved().profile.commitEmail)
+    }
+
+    @Test fun commitIdentitySectionHasIntermediateHeightsInBothDirections() {
+        val visible = androidx.compose.runtime.mutableStateOf(false)
+        val heights = CopyOnWriteArrayList<Int>()
+        val latestHeight = AtomicInteger(-1)
+        val expandedHeight = AtomicInteger(-1)
+        val failure = AtomicReference<Throwable?>(null)
+        var recomposer: Recomposer? = null
+        var scope: CoroutineScope? = null
+        val device = UiDevice.getInstance(instrumentation)
+        device.wakeUp(); device.executeShellCommand("wm dismiss-keyguard"); device.pressHome(); device.waitForIdle()
+        fun settledAt(label: String, height: Int) {
+            await(label) { failure.get() != null || (latestHeight.get() == height &&
+                recomposer?.currentState?.value == Recomposer.State.Idle) }
+            failure.get()?.let { throw AssertionError("Animation fixture failed", it) }
+        }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    // This fixture must exercise real frames even when emulator CI disables system animations.
+                    val motion = object : MotionDurationScale { override val scaleFactor = 1f }
+                    val animationScope = CoroutineScope(AndroidUiDispatcher.Main + motion + SupervisorJob() +
+                        CoroutineExceptionHandler { _, error -> failure.set(error) })
+                    val parent = Recomposer(animationScope.coroutineContext)
+                    scope = animationScope; recomposer = parent
+                    animationScope.launch { parent.runRecomposeAndApplyChanges() }
+                    activity.setContent(parent = parent) {
+                        val density = LocalDensity.current
+                        SideEffect { expandedHeight.set(with(density) { 10.dp.roundToPx() + 200.dp.roundToPx() }) }
+                        Column {
+                            Box(Modifier.height(40.dp))
+                            // Keep the observer outside AnimatedVisibility: its layout leaves after exit.
+                            Box(Modifier.fillMaxWidth().onSizeChanged { size ->
+                                latestHeight.set(size.height); heights += size.height
+                            }) {
+                                UploadCommitIdentitySection(visible = visible.value) {
+                                    Box(Modifier.fillMaxWidth().height(200.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+                settledAt("identity initially collapsed", 0)
+                assertTrue(expandedHeight.get() > 0)
+                repeat(2) { cycle ->
+                    main { heights.clear(); visible.value = true }
+                    settledAt("identity expanded on cycle $cycle", expandedHeight.get())
+                    val entering = heights.toList()
+                    assertTrue("Expansion must contain intermediate heights: $entering",
+                        entering.any { it > 0 && it < expandedHeight.get() })
+                    android.util.Log.i("CloudUiTest", "Identity enter heights: $entering")
+                    main { heights.clear(); visible.value = false }
+                    settledAt("identity collapsed on cycle $cycle", 0)
+                    val leaving = heights.toList()
+                    assertTrue("Collapse must contain intermediate heights: $leaving",
+                        leaving.any { it > 0 && it < expandedHeight.get() })
+                    android.util.Log.i("CloudUiTest", "Identity exit heights: $leaving")
+                }
+            }
+        } finally {
+            main { recomposer?.cancel(); scope?.cancel() }
+        }
     }
 
     @Test fun uploadCommitIdentityExpandsEditsAndUsesThemeSpecificIconColors() {
