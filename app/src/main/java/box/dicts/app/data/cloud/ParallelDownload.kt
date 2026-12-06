@@ -45,6 +45,7 @@ internal object ParallelDownload {
         onSupported: (Int) -> Unit, onBytes: (Long) -> Unit,
         requestedWorkers: Int = DEFAULT_WORKERS, checkpoint: DownloadCheckpoint? = null, onRetry: (Int) -> Unit = {},
         retryWait: (Long, () -> Unit) -> Unit = DownloadRetry::pause,
+        onRetryCountdown: ((Int, Int?) -> Unit)? = null,
     ): Boolean {
         val etag = strongEtag(initialEtag)
         if (!canTransfer(size, etag, hasDigest)) return false
@@ -115,7 +116,7 @@ internal object ParallelDownload {
             }
         }
 
-        val supported = DownloadRetry.run(::checkActive, onRetry, wait = retryWait) {
+        val supported = DownloadRetry.run(::checkActive, onRetry, wait = retryWait, onRetryCountdown = onRetryCountdown) {
             val probe = open(0, 0)
             try {
                 if (DownloadRetry.network { probe.responseCode } == 200) false else {
@@ -162,7 +163,7 @@ internal object ParallelDownload {
                         val index = claimBlock() ?: break
                         val start = index * CHUNK_BYTES
                         val end = minOf(start + CHUNK_BYTES, size) - 1
-                        DownloadRetry.run(::checkActive, onRetry, wait = retryWait) {
+                        DownloadRetry.run(::checkActive, onRetry, wait = retryWait, onRetryCountdown = onRetryCountdown) {
                             val connection = open(start, end)
                             try {
                                 validate(connection, start, end)

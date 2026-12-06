@@ -77,8 +77,40 @@ internal object DownloadRetry {
         active(check)
     }
 
+    /** Observe the existing cancellable wait. Null clears the display when waiting ends, including on cancellation. */
+    fun waitForRetry(
+        check: () -> Unit, wait: (Long, () -> Unit) -> Unit,
+        nanoTime: () -> Long = System::nanoTime, onCountdown: ((Int?) -> Unit)? = null,
+    ) {
+        active(check)
+        if (onCountdown == null) {
+            wait(RETRY_DELAY_MILLIS, check)
+        } else {
+            var displayed = 0
+            fun update(remainingMillis: Long) {
+                val seconds = ((remainingMillis.coerceAtLeast(1L) + 999L) / 1_000L).toInt()
+                if (seconds != displayed) {
+                    displayed = seconds
+                    onCountdown(seconds)
+                }
+            }
+            try {
+                update(RETRY_DELAY_MILLIS)
+                val start = nanoTime()
+                wait(RETRY_DELAY_MILLIS) {
+                    active(check)
+                    update(RETRY_DELAY_MILLIS - (nanoTime() - start) / 1_000_000L)
+                }
+            } finally {
+                onCountdown(null)
+            }
+        }
+        active(check) // Waiting or cancellation must never dispatch an extra request.
+    }
+
     fun <T> run(check: () -> Unit, onRetry: (Int) -> Unit = {}, maxRetries: Int = MAX_RETRIES,
-        wait: (Long, () -> Unit) -> Unit = ::pause, block: () -> T): T {
+        wait: (Long, () -> Unit) -> Unit = ::pause, onRetryCountdown: ((Int, Int?) -> Unit)? = null,
+        block: () -> T): T {
         require(maxRetries >= 0)
         for (attempt in 0..maxRetries) {
             active(check)
@@ -86,10 +118,11 @@ internal object DownloadRetry {
             catch (error: NetworkFailure) {
                 active(check) // A disconnect caused by cancellation must not open another connection.
                 if (attempt == maxRetries) throw Exhausted(error.message ?: "下载连接中断", maxRetries)
-                onRetry(attempt + 1)
-                active(check)
-                wait(RETRY_DELAY_MILLIS, check)
-                active(check) // Waiting or cancellation must never dispatch an extra request.
+                val retry = attempt + 1
+                onRetry(retry)
+                waitForRetry(check, wait, onCountdown = onRetryCountdown?.let { publish ->
+                    { seconds: Int? -> publish(retry, seconds) }
+                })
             }
         }
         error("unreachable")

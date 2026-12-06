@@ -590,17 +590,34 @@ class ParallelDownloadTest {
         assertEquals(listOf(5_000L, 5_000L), waits)
     }
 
+    @Test fun retryCountdownReportsEachSecondAndClearsWhenTheWaitEnds() {
+        val countdown = mutableListOf<Int?>()
+        var nanos = 0L
+        DownloadRetry.waitForRetry({}, { milliseconds, active ->
+            assertEquals(5_000L, milliseconds)
+            for (elapsed in 0L..milliseconds step 100L) {
+                nanos = elapsed * 1_000_000L
+                active()
+            }
+        }, nanoTime = { nanos }) { countdown += it }
+        assertEquals(listOf(5, 4, 3, 2, 1, null), countdown)
+    }
+
     @Test fun cancellationInsideRetryWaitNeverStartsTheNextAttempt() {
         var attempts = 0
         var cancelled = false
+        val countdown = mutableListOf<Pair<Int, Int?>>()
         assertThrows(CancellationException::class.java) {
             DownloadRetry.run({ if (cancelled) throw CancellationException() }, wait = { milliseconds, active ->
                 assertEquals(5_000L, milliseconds)
                 cancelled = true
                 active()
+            }, onRetryCountdown = { attempt, seconds ->
+                countdown += attempt to seconds
             }) { attempts++; throw DownloadRetry.NetworkFailure("下载中断") }
         }
         assertEquals(1, attempts)
+        assertEquals(listOf(1 to 5, 1 to null), countdown)
     }
 
     @Test fun cancellationDuringFallbackWaitDoesNotOpenASingleStream() {
