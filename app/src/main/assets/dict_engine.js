@@ -783,6 +783,7 @@ function autoConvert(raw,st,delimiter=''){
  if(st.autoPhase==='header'){st.autoLines.push({raw,delimiter});if(st.autoLines.length>100000)throw Error('header 过长');if(/^\.\.\.(?:\s+#.*)?$/.test(t)){const h=autoHeader(st);st.autoPhase='body';return h.map((raw,index)=>raw+(index<st.autoLines.length-1?st.autoLines[index].delimiter:'')).join('')}return null}
  if(!t||t.startsWith('#'))return raw;
  let l=st.layout;const wcol=l?(l.standard?st.opt.w:l.w):st.opt.w,codeColumns=l?(l.standard?[1,st.opt.p]:(l.has?[l.p]:[])):[st.opt.p,st.opt.w+1];
+ const canReuseInitialRow=!!(l&&!l.standard&&l.has);
  let row=parseRow(raw,st.opt,wcol,codeColumns);if(row.ambiguous)return note(st,'拼音列有歧义，请改用 Tab 分列',raw);let fields=row.fields;
  // 四种处理方式共用头部与逻辑列，补权重不依赖是否修改拼音或辅助码。
  if(l?.standard)l=defaultRimeLayout(fields,st.no,st.opt);
@@ -790,14 +791,15 @@ function autoConvert(raw,st,delimiter=''){
  if(l?.output){padDeclaredFields(fields,l,st.no);}
  const w=l?l.w:st.opt.w,word=(fields[w]||'').replace(/^\uFEFF/,'');
  if(!word)return note(st,'缺少词语列',raw);
- let wordOK=isValidWord(word);
+ const wordValidForWeight=isValidWord(word);
+ let wordOK=wordValidForWeight;
  if(!wordOK&&l&&l.has){const hint=(fields[l.p]||'').trim();if(hint&&isDigitWord(word,hint,st.opt))wordOK=true}
  if(!wordOK)return note(st,'混合非汉字',raw);
  const target=l||{w,p:st.opt.w+1,has:false};
  // sort: original 的词库（如 otae.dict.yaml）在“刷拼音和辅助码”时自动只刷拼音，不写辅助码。
  const effMode=(st.opt.mode==='autoAux'&&st.sortOriginal)?'autoOnly':st.opt.mode;
  const replacedBefore=st.pyReplaced||0;
-  const weighted=(text,added=false)=>{const knownRow=text===raw&&l&&!l.standard&&l.has?row:null;const out=fillRowWeight(text,st,{...target,rimeDefault:!!l?.standard},added,word,knownRow);notePolyphonic(st,word,out,target,added||(st.pyReplaced||0)>replacedBefore);return out};
+  const weighted=(text,added=false)=>{const knownRow=text===raw&&canReuseInitialRow&&row.fields.length===row.spans.length?row:null;const out=fillRowWeight(text,st,{...target,rimeDefault:!!l?.standard},added,wordValidForWeight?word:null,knownRow);notePolyphonic(st,word,out,target,added||(st.pyReplaced||0)>replacedBefore);return out};
  if(l?.has&&!l.insertAt&&(fields[l.p]||'').trim()){
    if(effMode==='autoOnly'){
     if(st.opt.replacePinyin)return weighted(replacePinyinInRow(raw,st,row,l.w,l.p,false,false));

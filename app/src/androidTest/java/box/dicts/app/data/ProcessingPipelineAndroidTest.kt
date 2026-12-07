@@ -73,4 +73,47 @@ class ProcessingPipelineAndroidTest {
             engine.close()
         }
     }
+    @Test
+    fun declaredWeightColumnIsNotShiftedByPaddedFields() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val input = "---\nname: regression\ncolumns: [text, code, weight, stem]\n...\n你好\tni hao"
+        val source = File.createTempFile("dict-weight-columns-", ".yaml", context.cacheDir)
+        source.writeText(input, Charsets.UTF_8)
+        val engine = JsProcessingEngine(context)
+        val outputs = mutableListOf<File>()
+        try {
+            val outcome = engine.process(
+                InputFile("weight-columns-test", source.name, source),
+                ProcessOptions(mode = ProcessMode.PINYIN_ONLY, replacePinyin = false),
+            ) {}
+            outputs += outcome.outputs.map { it.file }
+            assertEquals(input + "\t120", outcome.outputs.single().file.readText(Charsets.UTF_8))
+        } finally {
+            outputs.forEach { it.delete() }
+            source.delete()
+            engine.close()
+        }
+    }
+
+    @Test
+    fun digitWordAcceptedForParsingDoesNotGainWeight() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val input = "---\nname: digit-regression\ncolumns: [text, code, weight]\n...\n1\tyi\t"
+        val source = File.createTempFile("dict-digit-weight-", ".yaml", context.cacheDir)
+        source.writeText(input, Charsets.UTF_8)
+        val engine = JsProcessingEngine(context)
+        val outputs = mutableListOf<File>()
+        try {
+            val outcome = engine.process(
+                InputFile("digit-weight-test", source.name, source),
+                ProcessOptions(mode = ProcessMode.PINYIN_ONLY, replacePinyin = false),
+            ) {}
+            outputs += outcome.outputs.map { it.file }
+            assertEquals(input, outcome.outputs.single().file.readText(Charsets.UTF_8))
+        } finally {
+            outputs.forEach { it.delete() }
+            source.delete()
+            engine.close()
+        }
+    }
 }
