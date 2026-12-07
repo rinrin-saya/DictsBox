@@ -87,6 +87,7 @@ import top.yukonga.miuix.kmp.icon.symbol.Download
 import top.yukonga.miuix.kmp.icon.symbol.Delete
 import top.yukonga.miuix.kmp.icon.symbol.MoveFile
 import top.yukonga.miuix.kmp.icon.symbol.ExpandMore1
+import top.yukonga.miuix.kmp.interfaces.HoldDownInteraction
 import box.dicts.app.ui.components.DictOverlayDialog as OverlayDialog
 import top.yukonga.miuix.kmp.symbol.SymbolWeights
 import top.yukonga.miuix.kmp.symbol.toImageVector
@@ -95,6 +96,23 @@ import top.yukonga.miuix.kmp.utils.pressable
 
 private data class DownloadDrag(val id: String, val originTop: Float, val height: Float,
     val pointerY: Float, val distance: Float = 0f)
+
+private class DownloadCardDragFeedback {
+    val source = MutableInteractionSource()
+    private var hold: HoldDownInteraction.HoldDown? = null
+
+    fun start() {
+        if (hold != null) return
+        val interaction = HoldDownInteraction.HoldDown()
+        if (source.tryEmit(interaction)) hold = interaction
+    }
+
+    fun stop() {
+        val interaction = hold ?: return
+        hold = null
+        source.tryEmit(HoldDownInteraction.Release(interaction))
+    }
+}
 
 @Composable
 fun CloudScreen(
@@ -272,6 +290,10 @@ fun CloudScreen(
             state.profile.downloadTasks.forEach { task ->
                 key(task.id) {
                     val dragging = draggedTask?.id == task.id
+                    val dragFeedback = remember { DownloadCardDragFeedback() }
+                    DisposableEffect(dragFeedback, dragging) {
+                        onDispose { if (dragging) dragFeedback.stop() }
+                    }
                     Box(Modifier.fillMaxWidth().zIndex(if (dragging) 1f else 0f)
                         .onGloballyPositioned {
                             val position = it.positionInRoot()
@@ -288,12 +310,19 @@ fun CloudScreen(
                                 },
                             ) else emptyList()
                         }.then(if (enabled) Modifier.pointerInput(task.id) {
+                            val finishDrag: () -> Unit = {
+                                dragFeedback.stop()
+                                draggedTask = null
+                                viewModel.flushConfigurationNow()
+                            }
                             detectDragGesturesAfterLongPress(
                                 onDragStart = { position -> taskBounds[task.id]?.let {
+                                    // Hold the same sink before consumed moves cancel the regular press.
+                                    dragFeedback.start()
                                     draggedTask = DownloadDrag(task.id, it.top, it.height, it.top + position.y)
                                 } },
-                                onDragEnd = { draggedTask = null; viewModel.flushConfigurationNow() },
-                                onDragCancel = { draggedTask = null; viewModel.flushConfigurationNow() },
+                                onDragEnd = finishDrag,
+                                onDragCancel = finishDrag,
                                 onDrag = { change, amount ->
                                     draggedTask?.takeIf { it.id == task.id }?.let {
                                         change.consume()
@@ -306,6 +335,7 @@ fun CloudScreen(
                             task = task, state = state, viewModel = viewModel,
                             expanded = expandedTaskId == task.id, enabled = enabled && !dragging,
                             isHolding = { draggedTask != null },
+                            cardInteractionSource = dragFeedback.source,
                             modifier = Modifier.graphicsLayer {
                                 translationY = draggedTask?.takeIf { it.id == task.id }?.let {
                                     it.originTop + it.distance - (taskBounds[task.id]?.top ?: it.originTop)
@@ -520,6 +550,7 @@ private fun DownloadTaskCard(
     onDownload: () -> Unit,
     onDelete: () -> Unit,
     isHolding: () -> Boolean,
+    cardInteractionSource: MutableInteractionSource,
     modifier: Modifier = Modifier,
 ) {
     val p = DictTheme.palette
@@ -530,7 +561,7 @@ private fun DownloadTaskCard(
         if (expanded) { withFrameNanos { }; requester.bringIntoView() }
     }
     DictCard(Modifier.fillMaxWidth().padding(horizontal = 24.dp).then(modifier)
-        .pressable(interactionSource = null, indication = remember { SinkFeedback(sinkAmount = 0.85f) },
+        .pressable(interactionSource = cardInteractionSource, indication = remember { SinkFeedback(sinkAmount = 0.85f) },
             enabled = enabled || isHolding(), delay = null)) {
         Column(Modifier.fillMaxWidth().animateContentSize().bringIntoViewRequester(requester).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
