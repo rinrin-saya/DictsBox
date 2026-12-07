@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -76,7 +77,12 @@ class ForegroundTaskService : Service() {
         shuttingDown = false
         try {
             // Even already-finished short tasks must satisfy the foreground-start deadline.
-            startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            val foregroundNotification = notification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION, foregroundNotification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIFICATION, foregroundNotification)
+            }
             started = true
             if (tasks.labels().isEmpty()) shutdown() else {
                 if (wakeLock?.isHeld != true) {
@@ -100,15 +106,17 @@ class ForegroundTaskService : Service() {
         val returnToApp = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Builder(this, CHANNEL)
+        val builder = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("词库后台任务")
             .setContentText(tasks.labels().distinct().joinToString(" · ").ifEmpty { "任务已结束" })
             .setContentIntent(returnToApp)
             .setOngoing(true).setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        return builder.build()
     }
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Do not wait on QuickJS/provider/network shutdown on Main, or restart the queue.

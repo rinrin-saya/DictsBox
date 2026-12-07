@@ -47,7 +47,8 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 taskApplication.backgroundTasks.running.collect { active ->
-                    if (active && !taskApplication.backgroundTasks.notificationPermissionRequested &&
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        active && !taskApplication.backgroundTasks.notificationPermissionRequested &&
                         checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                         taskApplication.backgroundTasks.notificationPermissionRequested = true
                         notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)

@@ -37,7 +37,7 @@ android {
         applicationId = if (cloudPreviewBuild) "box.dicts.app.cloudpreview" else "box.dicts.app"
         manifestPlaceholders["appLabel"] = if (cloudPreviewBuild) "DictsBox 云端预览" else "DictsBox"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        minSdk = 33
+        minSdk = 28
         targetSdk = 37
         versionCode = buildVersionCode
         versionName = buildVersionName

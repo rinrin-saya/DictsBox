@@ -2,7 +2,7 @@
 #
 # 版本号规则：
 #   推送 master：只构建，versionName 不变，versionCode +1，产物上传 workflow artifact
-#   手动 Release（Actions → Android APK → Run workflow，publish_release=true）：
+#   手动 Release（Actions → DictsBox APK → Run workflow，publish_release=true）：
 #     versionName 末段 +1（到 9 进位中段，2.3.9 -> 2.4.0），versionCode +1，并发布 GitHub Release
 #
 # 触发方式：
@@ -15,7 +15,7 @@
 #   DICT_STORE_PASS: keystore 密码
 #   DICT_KEY_PASS: key 密码，未设置时与 DICT_STORE_PASS 相同
 
-name: Android APK
+name: DictsBox APK
 
 on:
   workflow_dispatch:
@@ -212,12 +212,12 @@ jobs:
           test -f "$APK"
 
           mkdir -p dist
-          cp "$APK" "dist/kirakira-${VERSION_NAME}.apk"
-          apksigner verify --verbose --print-certs "dist/kirakira-${VERSION_NAME}.apk" | tee "$RUNNER_TEMP/apksigner.txt"
-          (cd dist && sha256sum "kirakira-${VERSION_NAME}.apk" > SHA256SUMS.txt)
+          cp "$APK" "dist/DictsBox-${VERSION_NAME}.apk"
+          apksigner verify --verbose --print-certs "dist/DictsBox-${VERSION_NAME}.apk" | tee "$RUNNER_TEMP/apksigner.txt"
+          (cd dist && sha256sum "DictsBox-${VERSION_NAME}.apk" > SHA256SUMS.txt)
 
           {
-            echo "### Signed kirakira APK"
+            echo "### Signed DictsBox APK"
             echo
             echo "- Version: ${VERSION_NAME} (${VERSION_CODE})"
             echo "- Publish release: ${PUBLISH_RELEASE}"
@@ -231,9 +231,9 @@ jobs:
         if: ${{ steps.mode.outputs.publish != 'true' }}
         uses: actions/upload-artifact@v6
         with:
-          name: kirakira-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}
+          name: DictsBox-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}
           path: |
-            dist/kirakira-*.apk
+            dist/DictsBox-*.apk
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -274,10 +274,10 @@ jobs:
         run: |
           set -euo pipefail
           TAG="v${VERSION_NAME}"
-          ARGS=(--title "kirakira-${VERSION_NAME}" --notes "Version: ${VERSION_NAME} (${VERSION_CODE})" --target "${{ steps.bump.outputs.commit }}")
+          ARGS=(--title "DictsBox-${VERSION_NAME}" --notes "Version: ${VERSION_NAME} (${VERSION_CODE})" --target "${{ steps.bump.outputs.commit }}")
           if [ "$DRAFT" = "true" ]; then
             ARGS+=(--draft)
           else
             ARGS+=(--latest)
           fi
-          gh release create "$TAG" "dist/kirakira-${VERSION_NAME}.apk" "dist/SHA256SUMS.txt" "${ARGS[@]}"
+          gh release create "$TAG" "dist/DictsBox-${VERSION_NAME}.apk" "dist/SHA256SUMS.txt" "${ARGS[@]}"

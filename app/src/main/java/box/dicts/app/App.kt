@@ -182,8 +182,11 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
             val requestedMode = pendingExportPathMode
             pendingExportPathMode = null
             if (requestedMode != null) {
-                if (Environment.isExternalStorageManager()) viewModel.setExportPathMode(requestedMode)
-                else Toast.makeText(context, "未开启所有文件访问权限，导出方式未更改", Toast.LENGTH_SHORT).show()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
+                    viewModel.setExportPathMode(requestedMode)
+                } else {
+                    Toast.makeText(context, "未开启所有文件访问权限，导出方式未更改", Toast.LENGTH_SHORT).show()
+                }
             }
         }
         val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -438,7 +441,11 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                                 .onFailure { folderLauncher.launch(null) }
                                                         },
                                                         onSetExportPathMode = { mode ->
-                                                            if (mode != ExportPathMode.SOURCE || Environment.isExternalStorageManager()) {
+                                                            if (mode != ExportPathMode.SOURCE) {
+                                                                viewModel.setExportPathMode(mode)
+                                                            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                                                                Toast.makeText(context, "当前系统不支持直接导出到原路径，请使用指定目录", Toast.LENGTH_LONG).show()
+                                                            } else if (Environment.isExternalStorageManager()) {
                                                                 viewModel.setExportPathMode(mode)
                                                             } else {
                                                                 pendingExportPathMode = mode
