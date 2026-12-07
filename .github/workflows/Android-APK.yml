@@ -1,14 +1,15 @@
-# 构建已签名的 Release APK；master 推送只构建，只有手动 Release 才发版。
+# 构建已签名的 Release APK；master 与任务分支推送只构建，只有 master 手动 Release 才发版。
 #
 # 版本号规则：
 #   推送 master：只构建，versionName 不变，versionCode +1，产物上传 workflow artifact
+#   任务分支：同样构建并上传 artifact，但不回写版本号、不发布 Release
 #   手动 Release（Actions → DictsBox APK → Run workflow，publish_release=true）：
 #     versionName 末段 +1（到 9 进位中段，2.3.9 -> 2.4.0），versionCode +1，并发布 GitHub Release
 #
 # 触发方式：
-#   - push 到 master：自动构建，只上传 artifact
+#   - push 到 master 或 ui-heading-spacing-queue-cancel：自动构建，只上传 artifact
 #   - workflow_dispatch：publish_release=true 时按发布处理（仅 master 有效），false 时等同一次普通构建
-# 版本号回写提交会推回触发本次运行的分支。
+# 版本号仅在 master 回写；任务分支只构建 artifact。
 #
 # 需要的仓库 Secrets：
 #   KEYSTORE_BASE64: release keystore 的 base64 内容
@@ -38,6 +39,7 @@ on:
   push:
     branches:
       - master
+      - ui-heading-spacing-queue-cancel
     # 版本号回写只改 version.properties，不触发新的构建，避免自我循环。
     paths-ignore:
       - version.properties
@@ -53,7 +55,8 @@ jobs:
   build-signed:
     if: >-
       github.actor != 'github-actions[bot]' &&
-      github.ref == 'refs/heads/master'
+      (github.ref == 'refs/heads/master' ||
+       github.ref == 'refs/heads/ui-heading-spacing-queue-cancel')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -65,12 +68,17 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
           INPUT_PUBLISH: ${{ github.event.inputs.publish_release }}
           INPUT_DRAFT: ${{ github.event.inputs.draft }}
           INPUT_KEY_ALIAS: ${{ github.event.inputs.key_alias }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "push" ]; then
+          if [ "$GIT_REF" != "refs/heads/master" ]; then
+            PUBLISH=false
+            DRAFT=false
+            echo "task branch: build only, no version commit or GitHub Release"
+          elif [ "$EVENT_NAME" = "push" ]; then
             # master 的普通推送也只构建，发版必须手动触发。
             PUBLISH=false
             DRAFT=false
@@ -239,6 +247,7 @@ jobs:
 
       - name: Commit version update
         id: bump
+        if: ${{ github.ref == 'refs/heads/master' }}
         shell: bash
         env:
           VERSION_NAME: ${{ steps.version.outputs.name }}
@@ -264,7 +273,7 @@ jobs:
           exit 1
 
       - name: Publish GitHub Release
-        if: ${{ steps.mode.outputs.publish == 'true' }}
+        if: ${{ steps.mode.outputs.publish == 'true' && github.ref == 'refs/heads/master' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

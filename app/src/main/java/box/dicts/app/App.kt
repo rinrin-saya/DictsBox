@@ -16,14 +16,11 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.AbsoluteRoundedCornerShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -38,7 +35,6 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -48,7 +44,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -81,7 +76,6 @@ import box.dicts.app.ui.components.rememberBarBackdrop
 import box.dicts.app.ui.screens.ThemeSettingsScreen
 import box.dicts.app.ui.screens.SpecialFormatsScreen
 import box.dicts.app.ui.screens.SpecialFormatEditScreen
-import box.dicts.app.ui.components.rememberMiuixIndication
 import box.dicts.app.ui.screens.AboutScreen
 import box.dicts.app.ui.screens.AmbiguityDetailScreen
 import box.dicts.app.ui.screens.HomeScreen
@@ -326,8 +320,6 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                             BottomArea(
                                                                 state = state,
                                                                 onSelectTab = viewModel::selectTab,
-                                                                onStart = viewModel::startProcessing,
-                                                                onCancel = viewModel::cancelProcessing,
                                                             )
                                                         }
                                                     }
@@ -384,6 +376,7 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                         state = state,
                                                         onSelectMode = viewModel::setProcessMode,
                                                         onStart = { viewModel.startProcessing() },
+                                                        onCancel = viewModel::cancelProcessing,
                                                         onImport = { openLauncher.launch(arrayOf("*/*")) },
                                                         onOpenFile = viewModel::openLibraryFile,
                                                         bottomPadding = bottomPadding,
@@ -804,60 +797,11 @@ private fun bottomCornerRadiusFromResources(context: android.content.Context): I
 private fun BottomArea(
     state: DictUiState,
     onSelectTab: (Int) -> Unit,
-    onStart: () -> Unit,
-    onCancel: () -> Unit,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
     ) {
-        if (state.selectedTab == 0) {
-            // 仅排队处理时显示取消按钮，高度与悬浮底栏一致（54dp）。
-            if (state.processing) {
-                CompactActionButton(
-                    label = "取消处理",
-                    enabled = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp),
-                    onClick = onCancel,
-                )
-                Spacer(Modifier.height(16.dp))
-            }
-        }
         DictBottomBar(selectedIndex = state.selectedTab, onSelect = onSelectTab)
-    }
-}
-
-@Composable
-private fun CompactActionButton(
-    label: String,
-    enabled: Boolean,
-    modifier: Modifier = Modifier,
-    backgroundColor: Color? = null,
-    textColor: Color? = null,
-    onClick: () -> Unit,
-) {
-    val p = DictTheme.palette
-    val indication = rememberMiuixIndication()
-    val interaction = remember { MutableInteractionSource() }
-    Box(
-        modifier = modifier
-            .height(45.dp)
-            .clip(RoundedCornerShape(22.5.dp))
-            .background(backgroundColor ?: if (enabled) p.accent else p.card2)
-            .clickable(
-                interactionSource = interaction,
-                indication = indication,
-                enabled = enabled,
-            ) { onClick() },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            label,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold,
-            color = textColor ?: if (enabled) p.onAccent else p.text3,
-        )
     }
 }
 

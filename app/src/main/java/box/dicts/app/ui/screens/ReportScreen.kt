@@ -101,9 +101,15 @@ fun ReportScreen(
     val backdrop = LocalBarBackdrop.current?.rawBackdrop
     Box(modifier = modifier.fillMaxSize()) {
             FixedTopScrollPage(modifier = Modifier.fillMaxSize(), bottomPadding = bottomPadding, topBar = { DictTopBar("处理详情") }) {
-            SmallTitle("统计", modifier = Modifier.padding(start = 4.dp))
+            SmallTitle(
+                "统计",
+                insideMargin = PaddingValues(start = 34.dp, top = 8.dp, end = 28.dp, bottom = 8.dp),
+            )
             StatsGrid(result)
-            SmallTitle("报告详情", modifier = Modifier.padding(start = 4.dp))
+            SmallTitle(
+                "报告详情",
+                insideMargin = PaddingValues(start = 34.dp, top = 8.dp, end = 28.dp, bottom = 8.dp),
+            )
             PolyphonicCard(
                 reportGroups = reportGroups,
                 files = files,

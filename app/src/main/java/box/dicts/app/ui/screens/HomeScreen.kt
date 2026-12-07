@@ -64,6 +64,7 @@ fun HomeScreen(
     state: DictUiState,
     onSelectMode: (ProcessMode) -> Unit,
     onStart: () -> Unit,
+    onCancel: () -> Unit,
     onImport: () -> Unit,
     onOpenFile: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -97,8 +98,11 @@ fun HomeScreen(
                 }
                 SectionHeader(
                     "排队中",
-                    action = queueAction,
-                    onAction = if (queueAction == null) null else ({ showAllQueue = !showAllQueue }),
+                    action = "取消处理",
+                    onAction = onCancel,
+                    secondaryAction = queueAction,
+                    onSecondaryAction = if (queueAction == null) null else ({ showAllQueue = !showAllQueue }),
+                    endPadding = 34.dp,
                 )
                 QueueCard(
                     queue = state.queueFiles,
