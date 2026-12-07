@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.unit.sp
 import box.dicts.app.data.DictFile
+import box.dicts.app.data.displayTimeMillis
 import box.dicts.app.data.FileStatus
 import box.dicts.app.data.DictUiState
 import box.dicts.app.data.FileSortMode
@@ -539,9 +540,8 @@ private fun LibRow(
             Column(Modifier.weight(1f)) {
                 Text(file.name, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = p.text, maxLines = 1)
                 Spacer(Modifier.height(4.dp))
-                // 只显示处理时间：未处理过的文件不再回退到源文件修改时间，
-                // 否则列表里出现的是文件本身的时间，而不是处理词库的时间。
-                val processedTime = file.processedAt.takeIf { it > 0L }
+                // 取消显示取消时刻，其他状态显示处理完成时刻；未知时不回退。
+                val processedTime = file.displayTimeMillis
                 val processed = remember(processedTime) { processedTime?.let { formatModified(it) } }
                 Text(
                     if (processed != null) processed + " · " + file.meta else file.meta,
@@ -587,7 +587,7 @@ private fun PolyphonicBadge() {
     }
 }
 
-/** 列表时间文案：yy-MM-dd HH:mm:ss（入参为处理时间毫秒时间戳，0 表示还没处理过）。 */
+/** 列表事件时间：yy-MM-dd HH:mm:ss（取消或处理时刻，0 表示未知）。 */
 private fun formatModified(millis: Long): String? {
     if (millis <= 0L) return null
     return SimpleDateFormat("yy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(millis))

@@ -170,6 +170,8 @@ data class AmbiguousReading(
     val replacementValues: Map<String, String> = emptyMap(),
     /** Alternatives the configured encoding cannot distinguish or emit. */
     val unavailableOthers: List<String> = emptyList(),
+    /** 与原始明细相比的有效替换读音；由成功写回的 override 派生，不写入明细文件。 */
+    val replacedWith: String? = null,
 )
 
 internal data class ZipDetailTarget(val ownerFileId: String, val entryNumber: Int)
@@ -222,6 +224,31 @@ data class AmbiguousEntry(
     val word: String = "",
     val zipTarget: ZipEntryPatchTarget? = null,
 )
+
+/** 从原始明细投影已确认的最新替换；保留当前采用值以支持再次替换及安全校验。 */
+internal fun List<AmbiguousEntry>.withReadingOverrides(
+    overrides: Map<String, String>,
+    alignFlypy: Boolean = false,
+): List<AmbiguousEntry> {
+    if (overrides.isEmpty()) return this
+    return map { entry ->
+        val pinyinParts = entry.pinyin.split(' ').toMutableList()
+        var pinyinChanged = false
+        val readings = entry.readings.map readingLoop@{ reading ->
+            val selected = overrides["${entry.line}:${reading.index}"] ?: return@readingLoop reading
+            if (selected == reading.used) return@readingLoop reading
+            if (reading.index in pinyinParts.indices) {
+                pinyinParts[reading.index] = if (alignFlypy) selected else reading.replacementValues[selected] ?: selected
+                pinyinChanged = true
+            }
+            val alternatives = (reading.others + reading.used)
+                .filter { it.isNotBlank() && it != selected }
+                .distinct()
+            reading.copy(used = selected, others = alternatives, replacedWith = selected)
+        }
+        entry.copy(readings = readings, pinyin = if (pinyinChanged) pinyinParts.joinToString(" ") else entry.pinyin)
+    }
+}
 
 data class AmbiguousFileSummary(
     val fileId: String,
@@ -404,7 +431,13 @@ data class DictFile(
     val importedAt: Long = 0L,
     /** SAF 目录授权与原文件父目录，供处理后回写到来源文件夹。 */
     val sourceDirectory: SourceDirectoryLocation? = null,
+    /** 用户主动取消时刻；0 表示旧记录或未知，不用其他文件时间冒充。 */
+    val cancelledAt: Long = 0L,
 )
+
+/** 列表展示取消时刻或处理完成时刻；不改变原有文件排序依据。 */
+internal val DictFile.displayTimeMillis: Long?
+    get() = (if (status == FileStatus.CANCELLED) cancelledAt else processedAt).takeIf { it > 0L }
 
 enum class FileStatus(val label: String, val highlighted: Boolean) {
     PINYIN_AUX_DONE("拼辅", true),

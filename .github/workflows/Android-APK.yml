@@ -121,6 +121,10 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Test detail UI state
+        shell: bash
+        run: ./gradlew -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false :app:testReleaseUnitTest --tests box.dicts.app.data.DetailUiStateTest --no-daemon
+
       - name: Read and compute version
         id: version
         shell: bash

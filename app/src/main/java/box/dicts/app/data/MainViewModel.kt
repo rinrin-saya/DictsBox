@@ -277,6 +277,7 @@ class MainViewModel(
                 },
                 polyphonicHandled = item.optBoolean("polyphonicHandled"),
                 processedAt = item.optLong("processedAt"),
+                cancelledAt = item.optLong("cancelledAt", 0L),
                 specialFormat = item.optJSONObject("specialFormat")?.let { SpecialDictionaryFormat.fromJsonObject(it) },
             )
         }
@@ -424,6 +425,7 @@ class MainViewModel(
         } } ?: JSONObject.NULL)
         put("polyphonicHandled", file.polyphonicHandled)
         put("processedAt", file.processedAt)
+        put("cancelledAt", file.cancelledAt)
         put("specialFormat", file.specialFormat?.toJsonObject() ?: JSONObject.NULL)
     }
 
@@ -1092,6 +1094,7 @@ class MainViewModel(
 
     fun cancelProcessing() {
         if (!_state.value.processing && processingQueue.isEmpty()) return
+        val cancelledAt = System.currentTimeMillis()
         cancelRequested = true
         val cancelledIds = linkedSetOf<String>().apply {
             activeFileId?.let(::add)
@@ -1115,6 +1118,7 @@ class MainViewModel(
                 file.copy(
                     status = FileStatus.CANCELLED,
                     hasOutput = false,
+                    cancelledAt = cancelledAt,
                     meta = formatSize(file.sizeBytes) + " · 取消",
                 )
             }
@@ -1899,23 +1903,7 @@ class MainViewModel(
             val overrides = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[fileId]?.toMap().orEmpty() }
             if (overrides.isEmpty()) return@withContext page
             val format = _state.value.files.firstOrNull { it.id == fileId }?.specialFormat
-            page.copy(entries = page.entries.map { entry ->
-                val pinyinParts = entry.pinyin.split(' ').toMutableList()
-                var pinyinChanged = false
-                val readings = entry.readings.map readingLoop@{ reading ->
-                    val selected = overrides["${entry.line}:${reading.index}"] ?: return@readingLoop reading
-                    if (selected == reading.used) return@readingLoop reading
-                    if (reading.index in pinyinParts.indices) {
-                        pinyinParts[reading.index] = if (format?.alignFlypy == true) selected else reading.replacementValues[selected] ?: selected
-                        pinyinChanged = true
-                    }
-                    val alternatives = (reading.others + reading.used)
-                        .filter { it.isNotBlank() && it != selected }
-                        .distinct()
-                    reading.copy(used = selected, others = alternatives)
-                }
-                entry.copy(readings = readings, pinyin = if (pinyinChanged) pinyinParts.joinToString(" ") else entry.pinyin)
-            })
+            page.copy(entries = page.entries.withReadingOverrides(overrides, alignFlypy = format?.alignFlypy == true))
         }
     }
 

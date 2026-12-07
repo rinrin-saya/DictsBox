@@ -161,6 +161,7 @@ fun SectionHeader(
     secondaryAction: String? = null,
     onSecondaryAction: (() -> Unit)? = null,
     endPadding: Dp = 24.dp,
+    showActionIndication: Boolean = true,
 ) {
     val p = DictTheme.palette
     val indication = rememberMiuixIndication()
@@ -201,7 +202,7 @@ fun SectionHeader(
                     if (onAction != null) {
                         Modifier.clickable(
                             interactionSource = actionInteraction,
-                            indication = indication,
+                            indication = if (showActionIndication) indication else null,
                         ) { onAction() }
                     } else {
                         Modifier
