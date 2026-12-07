@@ -1112,8 +1112,8 @@ class CloudAndroidTest {
     /** Render fixture plus a local Job: verifies cancellation wiring without any network or provider. */
     @Test fun syncHeaderShowsTransferCountsAndPreflightProgressAndKeepsIndependentActions() {
         val vm = model()
-        val fixture = androidx.compose.runtime.mutableStateOf(vm.state.value.copy(busy = true, uploading = true,
-            uploadedFiles = 1, uploadTotalFiles = 3, progress = "fixture-upload-stage"))
+        val fixture = androidx.compose.runtime.mutableStateOf(vm.state.value.copy(busy = false, uploading = false,
+            uploadedFiles = 0, uploadTotalFiles = 0, progress = ""))
         val device = UiDevice.getInstance(instrumentation)
         device.wakeUp(); device.executeShellCommand("wm dismiss-keyguard"); device.pressHome(); device.waitForIdle()
         fun cancellationJob(): kotlinx.coroutines.Job {
@@ -1132,6 +1132,15 @@ class CloudAndroidTest {
             }
             requireNotNull(device.wait(Until.findObject(By.text("上传")), 10_000)).click()
             device.waitForIdle()
+            val idleTitle = requireNotNull(device.wait(Until.findObject(By.desc("收起Sync")), 5_000))
+            val idleProfile = requireNotNull(device.wait(Until.findObject(By.desc("仓库（owner/repo）")), 5_000))
+            val idleTitleTop = idleTitle.visibleBounds.top
+            val idleTitleBottom = idleTitle.visibleBounds.bottom
+            val idleProfileTop = idleProfile.visibleBounds.top
+            assertFalse(device.hasObject(By.desc("上传进度")))
+            main { fixture.value = fixture.value.copy(busy = true, uploading = true,
+                uploadedFiles = 1, uploadTotalFiles = 3, progress = "fixture-upload-stage") }
+            device.waitForIdle()
             fun assertNoStatusRow() {
                 assertFalse(device.hasObject(By.text("取消")))
                 assertFalse(device.hasObject(By.text("fixture-upload-stage")))
@@ -1139,14 +1148,21 @@ class CloudAndroidTest {
             }
             val title = requireNotNull(device.wait(Until.findObject(By.desc("取消上传")), 5_000))
             val progress = requireNotNull(device.findObject(By.desc("上传进度")))
+            val uploadingProfile = requireNotNull(device.findObject(By.desc("仓库（owner/repo）")))
             val identity = requireNotNull(device.findObject(By.desc("展开提交身份")))
             assertTrue(progress.visibleBounds.right <= identity.visibleBounds.left)
             val count = requireNotNull(device.findObject(By.desc("已上传文件数量")))
             assertEquals("1/3", count.text)
             assertEquals(progress.visibleBounds.right, count.visibleBounds.right)
             assertTrue(count.visibleBounds.bottom <= progress.visibleBounds.top)
-            val expectedGap = kotlin.math.round(6f * context.resources.displayMetrics.density).toInt()
+            val density = context.resources.displayMetrics.density
+            val expectedShift = kotlin.math.round(9f * density).toInt()
+            assertTrue(kotlin.math.abs(idleTitleTop - title.visibleBounds.top - expectedShift) <= 1)
+            val expectedGap = kotlin.math.round(3f * density).toInt()
             assertTrue(kotlin.math.abs(progress.visibleBounds.top - title.visibleBounds.bottom - expectedGap) <= 1)
+            val expectedProgressLift = kotlin.math.round(6f * density).toInt()
+            assertTrue(kotlin.math.abs(idleTitleBottom - progress.visibleBounds.top - expectedProgressLift) <= 1)
+            assertTrue(kotlin.math.abs(idleProfileTop - uploadingProfile.visibleBounds.top) <= 1)
             assertNoStatusRow()
             val uploadingJob = cancellationJob()
             identity.click(); device.waitForIdle()

@@ -12,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.indication
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -435,14 +436,16 @@ fun CloudScreen(
     }
 }
 
-/** The identity icon is a sibling overlay, outside the card's press-feedback hit path. */
+/** Share the card's scale with the icon while keeping their press targets separate. */
 @Composable
 private fun SyncPanel(state: CloudUiState, expanded: Boolean, onHeaderClick: () -> Unit, onCancel: () -> Unit,
     trailingAction: @Composable () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val p = DictTheme.palette
-    Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp)) {
+    val cardPress = remember { MutableInteractionSource() }
+    Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp)
+        .indication(cardPress, remember { SinkFeedback(sinkAmount = 0.85f) })) {
         DictCard(Modifier.fillMaxWidth()
-            .pressable(interactionSource = null, indication = remember { SinkFeedback(sinkAmount = 0.85f) }, delay = null)) {
+            .pressable(interactionSource = cardPress, indication = null, delay = null)) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                 val operationActive = state.busy && !state.loading
                 val headerAction = when {
@@ -451,11 +454,14 @@ private fun SyncPanel(state: CloudUiState, expanded: Boolean, onHeaderClick: () 
                     expanded -> "收起Sync"
                     else -> "展开Sync"
                 }
-                Row(Modifier.fillMaxWidth().padding(vertical = if (state.uploading) 8.dp else 12.dp),
+                Row(Modifier.fillMaxWidth().padding(
+                    top = if (state.uploading) 3.dp else 12.dp,
+                    bottom = if (state.uploading) 12.dp else 12.dp),
                     verticalAlignment = if (state.uploading) Alignment.Top else Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(Modifier.weight(1f).padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (state.uploading) 3.dp else 6.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.weight(1f).heightIn(min = if (state.uploading) 24.dp else 32.dp)
+                            Box(Modifier.weight(1f).heightIn(min = 32.dp)
                                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null,
                                     enabled = !operationActive || state.cancellable,
                                     role = Role.Button, onClickLabel = headerAction,
@@ -481,7 +487,6 @@ private fun SyncPanel(state: CloudUiState, expanded: Boolean, onHeaderClick: () 
                     }
                     Spacer(Modifier.size(32.dp))
                 }
-                if (state.uploading) Spacer(Modifier.height(if (expanded) 10.dp else 12.dp))
                 UploadCommitIdentitySection(visible = expanded,
                     contentPadding = PaddingValues(bottom = 16.dp), content = content)
             }
