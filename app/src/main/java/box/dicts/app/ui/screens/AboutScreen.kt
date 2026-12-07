@@ -1,8 +1,5 @@
 package box.dicts.app.ui.screens
 
-import android.content.Context
-import android.content.Intent
-import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,7 +16,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -27,7 +23,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.net.toUri
 import box.dicts.app.R
 import box.dicts.app.ui.components.FlowLightBackground
 import box.dicts.app.ui.components.rememberMiuixIndication
@@ -48,12 +43,8 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.ChevronBackward
 import top.yukonga.miuix.kmp.icon.symbol.ChevronForward
 import top.yukonga.miuix.kmp.icon.symbol.HtmlViewer
-import top.yukonga.miuix.kmp.icon.symbol.Link
-import top.yukonga.miuix.kmp.icon.symbol.OpenWithOtherApp
 import top.yukonga.miuix.kmp.symbol.SymbolWeights
 import top.yukonga.miuix.kmp.symbol.toImageVector
-
-private const val URL_SOURCE = "https://github.com/rinrin-saya/DictsBox"
 
 /** 关于页：渐变背景与居中图标布局参考 c001apk，项目列表使用 Miuix 组件。 */
 @Composable
@@ -64,7 +55,6 @@ fun AboutScreen(
     versionCode: Long,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     val p = DictTheme.palette
     val backdrop = if (isRuntimeShaderSupported()) rememberLayerBackdrop() else null
     val cardModifier = if (backdrop != null) {
@@ -134,9 +124,6 @@ fun AboutScreen(
                     )
                     Spacer(Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HeroAction(MiuixIcons.Symbol.OpenWithOtherApp.toImageVector(), "项目主页") {
-                            openExternalLink(context, URL_SOURCE)
-                        }
                         HeroAction(MiuixIcons.Symbol.HtmlViewer.toImageVector(), "开放源代码许可", onOpenSourceLicenses)
                     }
                     Spacer(Modifier.height(170.dp))
@@ -152,11 +139,6 @@ fun AboutScreen(
                     ),
                 ) {
                     Column(Modifier.fillMaxWidth()) {
-                        LinkRow(
-                            icon = MiuixIcons.Symbol.Link.toImageVector(),
-                            title = "项目主页",
-                            summary = "rinrin-saya/DictsBox",
-                        ) { openExternalLink(context, URL_SOURCE) }
                         LinkRow(
                             icon = MiuixIcons.Symbol.HtmlViewer.toImageVector(),
                             title = "开放源代码许可",
@@ -282,10 +264,4 @@ private fun LinkRow(
             )
         }
     }
-}
-
-private fun openExternalLink(context: Context, url: String) {
-    val intent = Intent(Intent.ACTION_VIEW, url.toUri())
-    runCatching { context.startActivity(intent) }
-        .onFailure { Toast.makeText(context, "无法打开链接", Toast.LENGTH_SHORT).show() }
 }
