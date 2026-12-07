@@ -8,30 +8,53 @@ import java.util.zip.Inflater
 import java.util.zip.InflaterInputStream
 
 class AuxTables(context: Context) {
-    private val tables: Map<AuxType, Map<String, String>> = load(context.applicationContext)
-    private val jsonCache = HashMap<AuxType, String>()
-
-    fun map(type: AuxType): Map<String, String> = tables[type] ?: emptyMap()
+    private val appContext = context.applicationContext
+    private var cachedType: AuxType? = null
+    private var cachedTable: Map<String, String> = emptyMap()
+    private var cachedJson: String? = null
 
     @Synchronized
-    fun json(type: AuxType): String = jsonCache.getOrPut(type) {
-        val map = map(type)
-        val sb = StringBuilder(map.size * 18)
+    fun map(type: AuxType): Map<String, String> {
+        loadIfNeeded(type)
+        return cachedTable
+    }
+
+    @Synchronized
+    fun json(type: AuxType): String {
+        loadIfNeeded(type)
+        cachedJson?.let { return it }
+        val sb = StringBuilder(cachedTable.size * 18)
         sb.append('{')
         var first = true
-        for ((char, code) in map) {
+        for ((char, code) in cachedTable) {
             if (!first) sb.append(',')
             first = false
             sb.append(JSONObject.quote(char)).append(':').append(JSONObject.quote(code))
         }
-        sb.append('}')
-        sb.toString()
+        return sb.append('}').toString().also { cachedJson = it }
     }
 
-    private fun load(context: Context): Map<AuxType, Map<String, String>> {
-        val result = LinkedHashMap<AuxType, MutableMap<String, String>>()
-        for (type in AuxType.entries) result[type] = HashMap(100_000)
-        context.assets.open("aux_tables.tsv.deflate").use { raw ->
+    private fun loadIfNeeded(type: AuxType) {
+        if (cachedType == type) return
+        // Drop the previous table before inflating another one; only the selected table remains cached.
+        cachedType = null
+        cachedTable = emptyMap()
+        cachedJson = null
+        val table = load(type)
+        cachedTable = table
+        cachedType = type
+    }
+
+    private fun load(type: AuxType): Map<String, String> {
+        val column = when (type) {
+            AuxType.MOQI -> 1
+            AuxType.ZIRAN -> 2
+            AuxType.XIAOHE -> 3
+            AuxType.YUANMO -> 4
+            AuxType.KIRAKIRA -> 5
+        }
+        val result = HashMap<String, String>(100_000)
+        appContext.assets.open("aux_tables.tsv.deflate").use { raw ->
             val inflater = Inflater(true)
             try {
                 InflaterInputStream(raw, inflater).use { input ->
@@ -39,13 +62,9 @@ class AuxTables(context: Context) {
                         lines.forEach { line ->
                             if (line.isEmpty()) return@forEach
                             val parts = line.split('\t', limit = 6)
-                            if (parts.size < 5) return@forEach
-                            val char = parts[0]
-                            if (parts[1].isNotEmpty() && parts[1] != "-") result[AuxType.MOQI]!![char] = parts[1]
-                            if (parts[2].isNotEmpty() && parts[2] != "-") result[AuxType.ZIRAN]!![char] = parts[2]
-                            if (parts[3].isNotEmpty() && parts[3] != "-") result[AuxType.XIAOHE]!![char] = parts[3]
-                            if (parts[4].isNotEmpty() && parts[4] != "-") result[AuxType.YUANMO]!![char] = parts[4]
-                            if (parts.size > 5 && parts[5].isNotEmpty() && parts[5] != "-") result[AuxType.KIRAKIRA]!![char] = parts[5]
+                            if (parts.size < 5 || parts.size <= column) return@forEach
+                            val code = parts[column]
+                            if (code.isNotEmpty() && code != "-") result[parts[0]] = code
                         }
                     }
                 }

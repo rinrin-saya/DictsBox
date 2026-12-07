@@ -19,6 +19,7 @@ import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.io.OutputStreamWriter
 import java.io.Reader
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -109,69 +110,83 @@ private class ZipDecompressionBudget {
     }
 }
 
-private class BufferedLineReader(
+internal class BufferedLineReader(
     private val reader: Reader,
     private val checkActive: () -> Unit,
     bufferSize: Int = READ_BUFFER_CHARS,
+    private val maxLineChars: Int = MAX_LINE_BYTES,
 ) {
     private val buffer = CharArray(bufferSize)
     private var position = 0
     private var limit = 0
-    private var lookahead = NO_LOOKAHEAD
 
     fun forEachLine(onLine: (String, String) -> Unit) {
         val line = StringBuilder(128)
         var charsSinceCheck = 0
+        var pendingCarriageReturn = false
+
+        fun emit(delimiter: String) {
+            onLine(line.toString(), delimiter)
+            line.setLength(0)
+        }
+
         while (true) {
-            val code = readChar()
-            if (++charsSinceCheck >= 4096) { checkActive(); charsSinceCheck = 0 }
-            if (code == -1) {
-                if (line.isNotEmpty()) onLine(line.toString(), "")
-                return
+            if (position >= limit) {
+                checkActive()
+                limit = reader.read(buffer)
+                position = 0
+                if (limit <= 0) {
+                    if (pendingCarriageReturn) emit("\r")
+                    else if (line.isNotEmpty()) emit("")
+                    return
+                }
             }
-            when (code.toChar()) {
-                '\r' -> {
-                    val next = readChar()
-                    if (next == '\n'.code) {
-                        onLine(line.toString(), "\r\n")
-                    } else {
-                        lookahead = next
-                        onLine(line.toString(), "\r")
-                    }
-                    line.setLength(0)
+
+            if (pendingCarriageReturn) {
+                pendingCarriageReturn = false
+                if (buffer[position] == '\n') {
+                    position++
+                    if (++charsSinceCheck >= 4096) { checkActive(); charsSinceCheck = 0 }
+                    emit("\r\n")
+                } else {
+                    emit("\r")
                 }
-                '\n' -> {
-                    onLine(line.toString(), "\n")
-                    line.setLength(0)
+                continue
+            }
+
+            val start = position
+            while (position < limit && buffer[position] != '\r' && buffer[position] != '\n') {
+                position++
+                if (++charsSinceCheck >= 4096) { checkActive(); charsSinceCheck = 0 }
+            }
+            val segmentLength = position - start
+            if (segmentLength > 0) {
+                if (line.length + segmentLength > maxLineChars) {
+                    throw ProcessingException("单行超过 " + (MAX_LINE_BYTES / 1024) + " KiB 字符预算，未截断输入")
                 }
-                else -> {
-                    if (line.length >= MAX_LINE_BYTES) throw ProcessingException("单行超过 " + (MAX_LINE_BYTES / 1024) + " KiB 字符预算，未截断输入")
-                    line.append(code.toChar())
+                line.append(buffer, start, segmentLength)
+            }
+            if (position >= limit) continue
+
+            val delimiter = buffer[position++]
+            if (++charsSinceCheck >= 4096) { checkActive(); charsSinceCheck = 0 }
+            if (delimiter == '\n') {
+                emit("\n")
+            } else if (position < limit) {
+                if (buffer[position] == '\n') {
+                    position++
+                    if (++charsSinceCheck >= 4096) { checkActive(); charsSinceCheck = 0 }
+                    emit("\r\n")
+                } else {
+                    emit("\r")
                 }
+            } else {
+                pendingCarriageReturn = true
             }
         }
     }
 
     fun close() = reader.close()
-
-    private fun readChar(): Int {
-        if (lookahead != NO_LOOKAHEAD) {
-            val value = lookahead
-            lookahead = NO_LOOKAHEAD
-            return value
-        }
-        if (position >= limit) {
-            checkActive()
-            limit = reader.read(buffer)
-            position = 0
-            if (limit <= 0) return -1
-        }
-        return buffer[position++].code
-    }
-
-    private companion object {
-        const val NO_LOOKAHEAD = -2
-    }
 }
 
 class JsProcessingEngine(context: Context) : ProcessingEngine {
@@ -562,6 +577,7 @@ class JsProcessingEngine(context: Context) : ProcessingEngine {
             val chunkDelimiters = ArrayList<String>(LINE_CHUNK)
             var chunkBytes = 0
             val encoding = Charset.forName(options.inputEncoding.engineValue)
+            val outputWriter = OutputStreamWriter(output, Charsets.UTF_8)
 
             fun flushChunk() {
                 if (chunkLines.isEmpty()) return
@@ -570,27 +586,34 @@ class JsProcessingEngine(context: Context) : ProcessingEngine {
                 activeProvider.text = json.toString()
                 val resultJson = js.evaluate("__lines(JSON.parse(__linesString.value()))") as? String
                     ?: throw ProcessingException("拼音引擎返回为空")
-                val result = JSONArray(resultJson)
+                val resultEnvelope = JSONObject(resultJson)
+                val result = resultEnvelope.optJSONArray("lines")
+                    ?: throw ProcessingException("拼音引擎行数据缺失")
+                var pendingDetails = resultEnvelope.optInt("pendingPolyphonicDetails", -1)
+                if (pendingDetails < 0) throw ProcessingException("拼音引擎详情数量缺失")
                 if (result.length() != chunkLines.size) throw ProcessingException("拼音引擎行数不匹配")
                 for (i in chunkLines.indices) {
                     checkActive()
                     if (result.isNull(i)) continue
-                    output.write(result.getString(i).toByteArray(Charsets.UTF_8))
-                    output.write(chunkDelimiters[i].toByteArray(Charsets.UTF_8))
+                    outputWriter.write(result.getString(i))
+                    outputWriter.write(chunkDelimiters[i])
                 }
                 chunkLines.clear()
                 chunkDelimiters.clear()
                 chunkBytes = 0
-                do {
+                while (pendingDetails > 0) {
                     checkActive()
+                    val expectedCount = minOf(POLYPHONIC_BATCH, pendingDetails)
                     val detailJson = js.evaluate("__takePolyphonicDetails($POLYPHONIC_BATCH)") as? String
                         ?: throw ProcessingException("多音字详情返回为空")
                     val details = JSONArray(detailJson)
+                    if (details.length() != expectedCount) throw ProcessingException("拼音引擎详情数量不匹配")
                     if (zipEntryName != null) repeat(details.length()) { index ->
                         details.optJSONObject(index)?.optJSONObject("zipTarget")?.put("entryName", zipEntryName)
                     }
                     detailWriter.append(details, fileName, fileId, fileModifiedAt)
-                } while (details.length() == POLYPHONIC_BATCH)
+                    pendingDetails -= details.length()
+                }
                 activeProvider.text = "[]"
                 onProgress()
             }
@@ -620,6 +643,7 @@ class JsProcessingEngine(context: Context) : ProcessingEngine {
             reader = BufferedLineReader(InputStreamReader(boundedInput, decoder), checkActive)
             reader.forEachLine { text, delimiter -> addLine(text, delimiter) }
             flushChunk()
+            outputWriter.flush()
             val report = JSONObject(js.evaluate("__report()") as? String ?: "{}")
             if (report.optString("phase") == "header" || report.optString("autoPhase") == "header") {
                 throw ProcessingException("Rime 头部缺少结束标记 ...，已停止处理")

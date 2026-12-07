@@ -1,0 +1,76 @@
+package box.dicts.app.data
+
+import android.content.Context
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.core.app.ApplicationProvider
+import java.io.File
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class ProcessingPipelineAndroidTest {
+    @Test
+    fun auxiliaryRewritePreservesWeightsAndMixedLineEndings() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val table = AuxTables(context).map(AuxType.KIRAKIRA)
+        val niCode = table["你"]
+        val haoCode = table["好"]
+        assertNotNull(niCode)
+        assertNotNull(haoCode)
+        val row = "你好\tni;old hao;old\t5"
+        val delimiters = listOf("\r\n", "\r", "\n", "")
+        val inputText = buildString { delimiters.forEach { append(row).append(it) } }
+        val expectedRow = "你好\tni;" + niCode + " hao;" + haoCode + "\t5"
+        val expected = buildString { delimiters.forEach { append(expectedRow).append(it) } }
+        val source = File.createTempFile("dict-pipeline-", ".txt", context.cacheDir)
+        source.writeText(inputText, Charsets.UTF_8)
+        val engine = JsProcessingEngine(context)
+        val outputs = mutableListOf<File>()
+        try {
+            val outcome = engine.process(InputFile("pipeline-test", source.name, source), ProcessOptions(
+                mode = ProcessMode.AUX_ONLY, auxType = AuxType.KIRAKIRA, auxSeparator = ";",
+                replaceAux = true, replacePinyin = false,
+            )) {}
+            outputs += outcome.outputs.map { it.file }
+            assertEquals(4, outcome.result.totalLines)
+            assertEquals(4, outcome.result.auxReplaced)
+            assertEquals(expected, outcome.outputs.single().file.readText(Charsets.UTF_8))
+        } finally {
+            outputs.forEach { it.delete() }
+            source.delete()
+            engine.close()
+        }
+    }
+
+    @Test
+    fun generatedPolyphonicRowsAreStillReportedAndPersisted() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val table = AuxTables(context).map(AuxType.KIRAKIRA)
+        assertNotNull(table["银"])
+        assertNotNull(table["行"])
+        val source = File.createTempFile("dict-pipeline-", ".txt", context.cacheDir)
+        source.writeText("银行\t\t5\n", Charsets.UTF_8)
+        val engine = JsProcessingEngine(context)
+        val outputs = mutableListOf<File>()
+        val detailFiles = mutableListOf<File>()
+        try {
+            val outcome = engine.process(InputFile("polyphonic-test", source.name, source), ProcessOptions(
+                mode = ProcessMode.PINYIN_AND_AUX, auxType = AuxType.KIRAKIRA, auxSeparator = ";",
+                replaceAux = true, replacePinyin = false,
+            )) {}
+            outputs += outcome.outputs.map { it.file }
+            outcome.result.ambiguousFiles.forEach { detailFiles += File(it.dataPath); detailFiles += File(it.indexPath) }
+            assertTrue(outcome.result.ambiguousCount > 0)
+            assertTrue(outcome.result.ambiguousFiles.sumOf { it.count } > 0)
+        } finally {
+            outputs.forEach { it.delete() }
+            detailFiles.forEach { it.delete() }
+            source.delete()
+            engine.close()
+        }
+    }
+}

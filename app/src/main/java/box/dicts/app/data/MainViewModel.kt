@@ -34,6 +34,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.BufferedOutputStream
@@ -44,6 +45,10 @@ import kotlin.math.ceil
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+private const val MAX_RIME_HEADER_SCAN_CHARS = 2 * 1024 * 1024
+private const val MAX_RIME_HEADER_LINE_CHARS = 256 * 1024
+private val RIME_HEADER_NAME_REGEX = Regex("^name\\s*:\\s*(.*?)\\s*$")
 
 class MainViewModel(
     context: Context,
@@ -1929,7 +1934,7 @@ class MainViewModel(
         formats: List<SpecialDictionaryFormat>,
         encoding: InputEncoding,
     ): SpecialDictionaryFormat? {
-        if (fileName.endsWith(".zip", ignoreCase = true)) return null
+        if (fileName.endsWith(".zip", ignoreCase = true) || formats.isEmpty()) return null
         val headerName = readRimeHeaderName(file, encoding) ?: return null
         val matches = formats.filter { format ->
             fileName.contains(format.fileNameMatch.trim(), ignoreCase = true) &&
@@ -1943,17 +1948,36 @@ class MainViewModel(
         var consumed = 0
         var inHeader = false
         file.bufferedReader(Charset.forName(encoding.engineValue)).use { reader ->
-            while (consumed < 2 * 1024 * 1024) {
-                val line = reader.readLine() ?: break
+            while (consumed < MAX_RIME_HEADER_SCAN_CHARS) {
+                val remaining = MAX_RIME_HEADER_SCAN_CHARS - consumed
+                if (remaining <= 1) break
+                val line = readBoundedLine(reader, minOf(MAX_RIME_HEADER_LINE_CHARS, remaining - 1)) ?: break
                 consumed += line.length + 1
                 val normalized = line.removePrefix("\uFEFF").trim()
                 if (!inHeader) { if (normalized == "---") inHeader = true; continue }
                 if (normalized == "..." || normalized.startsWith("... #")) break
-                val match = Regex("^name\\s*:\\s*(.*?)\\s*$").find(line) ?: continue
+                val match = RIME_HEADER_NAME_REGEX.find(line) ?: continue
                 return match.groupValues[1].trim().removeSurrounding("\"").removeSurrounding("'")
             }
         }
         return null
+    }
+
+    /** Read no more than maxChars from one line; an overlong header is not used for format detection. */
+    private fun readBoundedLine(reader: BufferedReader, maxChars: Int): String? {
+        val line = StringBuilder(minOf(128, maxChars))
+        while (true) {
+            val next = reader.read()
+            if (next < 0) return if (line.isEmpty()) null else line.toString()
+            if (next == '\n'.code) return line.toString()
+            if (next == '\r'.code) {
+                reader.mark(1)
+                if (reader.read() != '\n'.code) reader.reset()
+                return line.toString()
+            }
+            if (line.length >= maxChars) return null
+            line.append(next.toChar())
+        }
     }
 
     private fun queryModified(resolver: ContentResolver, uri: Uri): Long {
