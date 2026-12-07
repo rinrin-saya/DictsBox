@@ -172,6 +172,8 @@ data class AmbiguousReading(
     val unavailableOthers: List<String> = emptyList(),
     /** 与原始明细相比的有效替换读音；由成功写回的 override 派生，不写入明细文件。 */
     val replacedWith: String? = null,
+    /** 原始刷写读音，用于显示“原音→最新替换音”；仅由成功替换记录投影。 */
+    val replacedFrom: String? = null,
 )
 
 internal data class ZipDetailTarget(val ownerFileId: String, val entryNumber: Int)
@@ -244,11 +246,14 @@ internal fun List<AmbiguousEntry>.withReadingOverrides(
             val alternatives = (reading.others + reading.used)
                 .filter { it.isNotBlank() && it != selected }
                 .distinct()
-            reading.copy(used = selected, others = alternatives, replacedWith = selected)
+            reading.copy(used = selected, others = alternatives, replacedWith = selected, replacedFrom = reading.used)
         }
         entry.copy(readings = readings, pinyin = if (pinyinChanged) pinyinParts.joinToString(" ") else entry.pinyin)
     }
 }
+
+internal val AmbiguousReading.replacementLabel: String?
+    get() = replacedFrom?.let { before -> replacedWith?.let { after -> "$before→$after" } }
 
 data class AmbiguousFileSummary(
     val fileId: String,
@@ -398,6 +403,8 @@ data class DictUiState(
     val currentFileId: String? = null,
     val processing: Boolean = false,
     val estimatedSeconds: Int = 0,
+    /** 剩余时间估算的单调时钟锚点；0 表示尚无估算。 */
+    val estimateUpdatedAt: Long = 0L,
     val processingFile: String? = null,
     val progress: Float = 0f,
     val hasResult: Boolean = false,

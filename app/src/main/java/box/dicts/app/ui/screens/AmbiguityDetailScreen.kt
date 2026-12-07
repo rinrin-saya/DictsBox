@@ -64,6 +64,7 @@ import box.dicts.app.data.AmbiguousEntry
 import box.dicts.app.data.AmbiguousFileGroup
 import box.dicts.app.data.AmbiguousDetailPage
 import box.dicts.app.data.withReadingOverrides
+import box.dicts.app.data.replacementLabel
 import kotlinx.coroutines.CancellationException
 import box.dicts.app.ui.components.DictTopBar
 import box.dicts.app.ui.components.LocalDictTopBarScrollBehavior
@@ -674,11 +675,11 @@ private fun DetailEntryRow(
         }
         if (!alignFlypy) {
             if (entry.pinyin.isNotBlank()) {
-                val replaced = entry.readings.filter { it.replacedWith != null }
-                val replacementSuffix = if (replaced.isEmpty()) "" else " · 已替换为" +
+                val replaced = entry.readings.filter { it.replacementLabel != null }
+                val replacementSuffix = if (replaced.isEmpty()) "" else " · " +
                     replaced.joinToString("、") { reading ->
-                        if (replaced.size == 1) reading.replacedWith.orEmpty()
-                        else reading.character + "[" + (reading.index + 1) + "]→" + reading.replacedWith.orEmpty()
+                        if (replaced.size == 1) reading.replacementLabel.orEmpty()
+                        else reading.character + "[" + (reading.index + 1) + "] " + reading.replacementLabel.orEmpty()
                     }
                 CopyableReading(
                     value = entry.pinyin,

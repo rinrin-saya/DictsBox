@@ -41,7 +41,6 @@ import java.io.BufferedOutputStream
 import java.util.UUID
 import java.nio.charset.Charset
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.ceil
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -162,9 +161,8 @@ class MainViewModel(
             if (id == null || !isSafeSessionId(id)) return@map file
 
             val input = File(sessionInputDirectory, "$id.bin")
-            val needsInput = file.status == FileStatus.PENDING || file.status == FileStatus.FAILED
+            val needsInput = file.status == FileStatus.PENDING
             if (needsInput && input.isFile) restoredInputs[id] = InputFile(id, file.name, input, input.length())
-            else if (!needsInput) runCatching { input.delete() }
 
             val result = snapshot.resultsByFile[id]
             if (result != null) restoredResults[id] = result
@@ -195,7 +193,8 @@ class MainViewModel(
                 (restoredFile.status == FileStatus.PENDING || restoredFile.status == FileStatus.FAILED) &&
                     id !in restoredInputs -> restoredFile.copy(
                     status = FileStatus.FAILED,
-                    meta = restoredFile.meta + " · 输入文件缺失，请重新导入",
+                    meta = if (restoredFile.meta.contains("重新导入")) restoredFile.meta
+                        else restoredFile.meta + " · 输入文件缺失，请重新导入",
                 )
                 else -> restoredFile
             }
@@ -232,12 +231,17 @@ class MainViewModel(
                     progress = 0f,
                     processingFile = null,
                     estimatedSeconds = 0,
+                    estimateUpdatedAt = 0L,
                     queueFiles = emptyList(),
                     showQueue = false,
                     autoExportPending = false,
                 )
             }
             if (restoredLegacySession && persistSession()) restoredLegacySession = false
+        }
+        // Malformed/unknown sessions returned above without sweeping persistent input data.
+        if (!AppTemporaryFiles.pruneInputs(sessionInputDirectory, restoredInputs.keys)) {
+            _state.update { it.copy(message = "部分词库输入缓存未能清理，将在下次启动重试") }
         }
     }
 
@@ -1025,7 +1029,7 @@ class MainViewModel(
         }
         val ready = current.files.filter {
             it.id != null &&
-                (it.status == FileStatus.PENDING || it.status == FileStatus.FAILED) &&
+                it.status == FileStatus.PENDING &&
                 inputFiles.containsKey(it.id)
         }
         if (ready.isEmpty()) {
@@ -1107,7 +1111,8 @@ class MainViewModel(
         }
         processingQueue.clear()
         queueDisplayEnabled = false
-        processingJob?.cancel()
+        val cancelledJob = processingJob
+        cancelledJob?.cancel()
         processingJob = null
         autoExportPayload = null
         val cancelledArtifacts = mutableListOf<File>()
@@ -1149,8 +1154,17 @@ class MainViewModel(
             )
         }
         syncQueueState()
-        viewModelScope.launch {
-            if (persistSession()) withContext(Dispatchers.IO) { cancelledArtifacts.forEach { it.delete() } }
+        viewModelScope.launch(NonCancellable) {
+            // Wait before the final snapshot: the cancelled worker can no longer publish a later state.
+            cancelledJob?.join()
+            if (persistSession()) {
+                val cleaned = withContext(Dispatchers.IO) {
+                    cancelledArtifacts.distinct().map { artifact ->
+                        runCatching { !artifact.exists() || artifact.delete() }.getOrDefault(false)
+                    }.all { it }
+                }
+                if (!cleaned) _state.update { it.copy(message = "已取消处理；部分临时缓存未能清理，将在下次启动重试") }
+            }
         }
     }
 
@@ -1166,6 +1180,7 @@ class MainViewModel(
             it.copy(
                 processing = true,
                 estimatedSeconds = 0,
+                estimateUpdatedAt = 0L,
                 processingFile = null,
                 progress = 0f,
                 hasResult = false,
@@ -1198,12 +1213,14 @@ class MainViewModel(
                         processingFile = file.name,
                         progress = 0f,
                         estimatedSeconds = 0,
+                        estimateUpdatedAt = 0L,
                     )
                 }
                 syncQueueState()
                 val stagedDurableFiles = mutableListOf<File>()
                 var processOutcome: ProcessOutcome? = null
                 var committedOutput = false
+                var disposableInput: File? = null
                 val itemJob = Job(coroutineContext.job)
                 activeItemJob = itemJob
                 try {
@@ -1211,11 +1228,13 @@ class MainViewModel(
                         val outcome = engine.process(input, itemOptions) { fraction ->
                             if (itemJob.isActive) {
                                 val itemFraction = fraction.coerceIn(0f, 1f)
+                                val now = SystemClock.elapsedRealtime()
                                 _state.update {
                                     it.copy(
                                         progress = itemFraction,
-                                        // 只按当前文件已用时间与完成比例估算。
-                                        estimatedSeconds = estimateItemSeconds(itemStartedAt, itemFraction),
+                                        // 当前文件剩余时间；UI 在进度回调之间按单调时钟倒计时。
+                                        estimatedSeconds = estimateRemainingSeconds(now - itemStartedAt, itemFraction),
+                                        estimateUpdatedAt = if (itemFraction > 0f) now else 0L,
                                     )
                                 }
                             }
@@ -1286,7 +1305,7 @@ class MainViewModel(
                         automaticExportId = item.fileId
                     }
                     if (persistSession()) {
-                        inputFiles.remove(item.fileId)?.file?.let { runCatching { it.delete() } }
+                        disposableInput = inputFiles.remove(item.fileId)?.file
                     }
                 } catch (e: CancellationException) {
                     // Deleting the active item does not restart the queue with new options.
@@ -1304,10 +1323,10 @@ class MainViewModel(
                                 specialFormat = it.specialFormat?.takeIf { format ->
                                     _state.value.specialProfiles.any { profile -> profile.id == format.id }
                                 },
-                                meta = formatSize(it.sizeBytes) + " · " + (e.message ?: "处理失败"),
+                                meta = formatSize(it.sizeBytes) + " · " + (e.message ?: "处理失败") + " · 请重新导入后重试",
                             )
                         }
-                        persistSession()
+                        if (persistSession()) disposableInput = inputFiles.remove(item.fileId)?.file
                     }
                 } finally {
                     itemJob.complete()
@@ -1322,6 +1341,13 @@ class MainViewModel(
                         resultsByFile.remove(item.fileId)
                         lastRunFileIds.remove(item.fileId)
                         stagedDurableFiles.forEach { artifact -> runCatching { artifact.delete() } }
+                    }
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        disposableInput?.let { input ->
+                            if (!AppTemporaryFiles.removeInput(sessionInputDirectory, input)) {
+                                _state.update { it.copy(message = "部分词库输入缓存未能清理，将在下次启动重试") }
+                            }
+                        }
                     }
                     activeItemJob = null
                     activeFileId = null
@@ -1389,13 +1415,6 @@ class MainViewModel(
                 launchQueue()
             }
         }
-    }
-
-    /** 单个文件的剩余时间：按该文件已用时间与自身完成比例推算。 */
-    private fun estimateItemSeconds(startedAt: Long, fraction: Float): Int {
-        if (fraction <= 0f) return 0
-        val elapsedSeconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0
-        return ceil(elapsedSeconds / fraction).toInt().coerceAtLeast(1)
     }
 
     private fun updateFile(id: String, transform: (DictFile) -> DictFile) {

@@ -55,6 +55,8 @@ class DetailUiStateTest {
         assertEquals("á", changed.pinyin)
         assertEquals("á", reading.used)
         assertEquals("á", reading.replacedWith)
+        assertEquals("ā", reading.replacedFrom)
+        assertEquals("ā→á", reading.replacementLabel)
         assertTrue("ā" in reading.others)
         assertTrue("á" !in reading.others)
         assertEquals("ā", source.pinyin)
@@ -69,6 +71,7 @@ class DetailUiStateTest {
         val changed = source.withReadingOverrides(overrides).single()
         assertEquals("ǎ", changed.pinyin)
         assertEquals("ǎ", changed.readings.single().replacedWith)
+        assertEquals("ā→ǎ", changed.readings.single().replacementLabel)
     }
 
     @Test fun returningToOriginalReadingClearsCurrentReplacementMarker() {
@@ -77,6 +80,7 @@ class DetailUiStateTest {
         assertEquals("ā", restored.pinyin)
         assertEquals("ā", restored.readings.single().used)
         assertNull(restored.readings.single().replacedWith)
+        assertNull(restored.readings.single().replacementLabel)
     }
 
     @Test fun overridesAreScopedToLineAndSyllable() {

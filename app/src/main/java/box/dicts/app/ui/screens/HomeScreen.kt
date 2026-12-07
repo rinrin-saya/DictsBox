@@ -14,7 +14,11 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.os.SystemClock
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import box.dicts.app.data.DictFile
 import box.dicts.app.data.displayTimeMillis
 import box.dicts.app.data.DictUiState
+import box.dicts.app.data.countdownSeconds
 import box.dicts.app.data.FileStatus
 import box.dicts.app.data.ProcessMode
 import box.dicts.app.data.ProcessResult
@@ -218,6 +223,16 @@ private fun HomeStatusCard(state: DictUiState) {
     val active = state.processing
     val progress = if (active) state.progress.coerceIn(0f, 1f) else 0f
     val percent = (progress * 100).toInt()
+    var remainingSeconds by remember { mutableIntStateOf(0) }
+    LaunchedEffect(active, state.estimatedSeconds, state.estimateUpdatedAt) {
+        while (true) {
+            remainingSeconds = if (active) countdownSeconds(
+                state.estimatedSeconds, state.estimateUpdatedAt, SystemClock.elapsedRealtime(),
+            ) else 0
+            if (!active || state.estimateUpdatedAt == 0L || remainingSeconds == 0) break
+            delay(1_000L)
+        }
+    }
     val animatedProgress by animateFloatAsState(
         targetValue = progress,
         animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
@@ -284,7 +299,7 @@ private fun HomeStatusCard(state: DictUiState) {
             ) {
                 Text(
                     if (active) {
-                        if (state.estimatedSeconds > 0) "当前文件预计用时 ${formatEstimatedDuration(state.estimatedSeconds)}" else "当前文件预计用时计算中…"
+                        if (state.estimateUpdatedAt > 0L) "当前文件预计用时 ${formatEstimatedDuration(remainingSeconds)}" else "当前文件预计用时计算中…"
                     } else "导入词库后自动排队处理",
                     fontSize = 10.5.sp,
                     color = p.text2,

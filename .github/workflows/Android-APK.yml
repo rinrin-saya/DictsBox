@@ -121,9 +121,17 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Test detail UI state
+      - name: Test UI estimates and owned cache cleanup
         shell: bash
-        run: ./gradlew -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false :app:testReleaseUnitTest --tests box.dicts.app.data.DetailUiStateTest --no-daemon
+        run: >-
+          ./gradlew -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false :app:testReleaseUnitTest
+          --tests box.dicts.app.data.DetailUiStateTest
+          --tests box.dicts.app.data.ProcessingEstimateTest
+          --tests box.dicts.app.data.AppTemporaryFilesTest
+          --tests box.dicts.app.data.SessionZipTargetTest
+          --tests box.dicts.app.data.cloud.DownloadCacheMaintenanceTest
+          --tests box.dicts.app.data.cloud.ParallelDownloadTest
+          --tests box.dicts.app.data.cloud.BackgroundWorkTest --no-daemon
 
       - name: Read and compute version
         id: version
