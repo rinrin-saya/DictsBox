@@ -282,6 +282,16 @@ data class AmbiguousEntry(
     val zipTarget: ZipEntryPatchTarget? = null,
 )
 
+/** Remove only valid auxiliary-code suffixes from whitespace-separated detail pinyin tokens. */
+internal fun stripAuxiliaryCodesFromPinyin(pinyin: String, auxiliarySeparator: String): String {
+    if (pinyin.isEmpty() || auxiliarySeparator.isEmpty()) return pinyin
+    val suffix = Regex(
+        Regex.escape(auxiliarySeparator) + "[a-z]{2}(?:,[a-z]{2})*(?=\\s|\\z)",
+        RegexOption.IGNORE_CASE,
+    )
+    return suffix.replace(pinyin, "")
+}
+
 /** 从原始明细投影已确认的最新替换；保留当前采用值以支持再次替换及安全校验。 */
 internal fun List<AmbiguousEntry>.withReadingOverrides(
     overrides: Map<String, String>,

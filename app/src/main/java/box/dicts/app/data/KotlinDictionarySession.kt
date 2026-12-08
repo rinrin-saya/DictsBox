@@ -655,7 +655,7 @@ internal class KotlinDictionarySession(
                 val used = mixed.tokens.getOrNull(ti)?.base.orEmpty()
                 readings.put(ordinaryReading(unit.text, ti, used, generated))
             }
-            display = code
+            display = mixed.tokens.joinToString(" ") { it.base }
         } else {
             val tokens = SPACE_RUN.split(jsTrim(code)).filter { it.isNotEmpty() }.map { auxBase(it, options.auxSeparator) }
             val valid = tokens.size == chars.size && tokens.all(::validSyllable)
