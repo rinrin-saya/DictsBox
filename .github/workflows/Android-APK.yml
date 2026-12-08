@@ -129,6 +129,7 @@ jobs:
           --tests box.dicts.app.data.ProcessingEstimateTest
           --tests box.dicts.app.data.AppTemporaryFilesTest
           --tests box.dicts.app.data.SessionZipTargetTest
+          --tests box.dicts.app.data.OutputReceiptTest
           --tests box.dicts.app.data.cloud.DownloadCacheMaintenanceTest
           --tests box.dicts.app.data.cloud.ParallelDownloadTest
           --tests box.dicts.app.data.cloud.BackgroundWorkTest --no-daemon

@@ -15,6 +15,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.io.IOException
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -23,6 +24,7 @@ data class ExportWriteResult(
     val locationLabel: String,
     val cleanupWarning: String? = null,
     val failedFiles: List<String> = emptyList(),
+    val receipts: List<ExternalOutputReceipt> = emptyList(),
 )
 
 class ExportStore(private val context: Context) {
@@ -111,7 +113,7 @@ class ExportStore(private val context: Context) {
             val warning = backup?.let {
                 if (it.delete()) null else "新文件已保存；旧同名文件清理失败，旧副本仍保留：" + it.name
             }
-            return ExportWriteResult(finalName, directory.path, warning)
+return attachReceipts(ExportWriteResult(finalName,directory.path,warning),payload,localPath=target.canonicalPath,displayName=finalName)
         } catch (error: Throwable) {
             runCatching { java.nio.file.Files.deleteIfExists(temporary.toPath()) }
             val old = backup
@@ -169,6 +171,9 @@ class ExportStore(private val context: Context) {
         }
     }
 
+    fun writeToUri(payload:ExportPayload,uri:Uri,protectedReceipts:List<ExternalOutputReceipt> = emptyList()):ExportWriteResult{require(payload.asZip);if(protectedReceipts.any{it.uri==uri.toString()})throw IOException("该文件仍被处理结果引用，请另选保存文件名");resolver.openOutputStream(uri,"wt")?.use{writePayload(payload,it);it.flush()}?:error("无法打开保存位置");return attachReceipts(ExportWriteResult(ExportNaming.safeName(payload.name),"已选文件"),payload,uri=uri.toString(),grantUri=OutputReceiptAccess.persistReadGrant(context,uri),displayName=ExportNaming.safeName(payload.name))}
+    private fun attachReceipts(base:ExportWriteResult,payload:ExportPayload,uri:String?=null,localPath:String?=null,grantUri:String?=null,displayName:String):ExportWriteResult{val rs=mutableListOf<ExternalOutputReceipt>();val bad=mutableListOf<String>();for(e in payload.entries){val id=e.outputId?:continue;try{val src=e.receipt?.also{require(it.matches(id,e.revision))}?.let{OutputReceiptAccess.copyVerified(context,it,null)}?:OutputReceiptAccess.digestFile(e.file);val rec=ExternalOutputReceipt(id,e.revision,uri,localPath,(payload.asZip&&payload.entries.size>1).takeIf{it}?.let{e.name},grantUri,displayName,src.sizeBytes,src.sha256);if(!OutputReceiptAccess.hasStableReadAccess(context,rec)||OutputReceiptAccess.copyVerified(context,rec,null)!=src)throw IOException("外部文件不可验证");rs+=rec}catch(_:Exception){bad+=e.name}};val w=if(bad.isEmpty())null else "部分外部文件不可长期读取，内部副本保留："+bad.distinct().joinToString("、");return base.copy(cleanupWarning=listOfNotNull(base.cleanupWarning,w).joinToString("；").ifBlank{null},receipts=rs)}
+
     /**
      * Streams the payload into [output]. Multiple outputs are packed as a ZIP on the fly so the
      * caller never has to build a potentially huge archive on the UI thread.
@@ -176,9 +181,7 @@ class ExportStore(private val context: Context) {
     fun writePayload(payload: ExportPayload, output: OutputStream) {
         if (!payload.asZip) error("普通文件导出需要选择保存目录")
         if (payload.entries.size == 1) {
-            FileInputStream(payload.entries[0].file).use { input ->
-                input.copyTo(output, 64 * 1024)
-            }
+            writeEntry(payload.entries[0],output)
             return
         }
         // ZipOutputStream 默认会关闭底层流；导出调用方还需要继续 flush/close，包装成不关闭底层流。
@@ -197,9 +200,7 @@ class ExportStore(private val context: Context) {
         try {
             for (entry in payload.entries) {
                 zip.putNextEntry(ZipEntry(entry.name))
-                FileInputStream(entry.file).use { input ->
-                    input.copyTo(zip, 64 * 1024)
-                }
+                writeEntry(entry,zip)
                 zip.closeEntry()
             }
             zip.finish()
@@ -208,6 +209,7 @@ class ExportStore(private val context: Context) {
         }
     }
 
+    private fun writeEntry(e:ExportEntry,out:OutputStream){val r=e.receipt;if(r!=null){if(e.outputId==null||!r.matches(e.outputId,e.revision))throw IOException("输出版本已变化");OutputReceiptAccess.copyVerified(context,r,out)}else FileInputStream(e.file).use{it.copyTo(out,65536)}}
     private fun saveAsFiles(
         payload: ExportPayload,
         directoryUri: String?,
@@ -215,27 +217,11 @@ class ExportStore(private val context: Context) {
         conflictMode: ExportConflictMode,
         destinationDocumentId: String?,
     ): ExportWriteResult {
-        val results = payload.entries.map { entry ->
-            save(
-                payload.copy(
-                    name = entry.name,
-                    entries = listOf(entry),
-                    fileId = null,
-                    asZip = true,
-                ),
-                directoryUri,
-                directoryName,
-                conflictMode,
-                destinationDocumentId,
-            )
-        }
-        if (results.size == 1) return results.first()
-        val warnings = results.mapNotNull { it.cleanupWarning }
-        return ExportWriteResult(
-            fileName = "${results.size} 个文件",
-            locationLabel = results.firstOrNull()?.locationLabel ?: directoryName.ifBlank { "Download" },
-            cleanupWarning = warnings.takeIf { it.isNotEmpty() }?.joinToString("；"),
-        )
+        val results=mutableListOf<ExportWriteResult>();val failed=mutableListOf<String>()
+        for(e in payload.entries)try{results+=save(payload.copy(name=e.name,entries=listOf(e),fileId=null,asZip=true),directoryUri,directoryName,conflictMode,destinationDocumentId)}catch(x:Exception){if(x is kotlinx.coroutines.CancellationException)throw x;failed+=e.name}
+        if(results.isEmpty())throw IOException("没有词库成功导出："+failed.joinToString("、"))
+        val warnings=results.mapNotNull{it.cleanupWarning}.toMutableList();if(failed.isNotEmpty())warnings+="部分文件未导出："+failed.joinToString("、")
+        return ExportWriteResult(if(failed.isEmpty())"${results.size} 个文件" else "${results.size} 个文件已导出",results.first().locationLabel,warnings.takeIf{it.isNotEmpty()}?.joinToString("；"),failed,results.flatMap{it.receipts})
     }
 
     private fun saveToTree(
@@ -309,8 +295,7 @@ class ExportStore(private val context: Context) {
                     ?: error("当前文件提供方不支持安全覆盖，请改用“不覆盖，自动加序号”")
             }
 
-            DocumentsContract.renameDocument(resolver, tempUri, finalName)
-                ?: error("无法在所选目录创建文件")
+            val publishedUri=DocumentsContract.renameDocument(resolver,tempUri,finalName)?:error("无法在所选目录创建文件")
             finalCreated = true
             tempExists = false
             val cleanupWarning = backupUri?.let { backup ->
@@ -319,7 +304,7 @@ class ExportStore(private val context: Context) {
             }
             backupUri = null
 
-            return ExportWriteResult(finalName, directoryName.ifBlank { "已选目录" }, cleanupWarning)
+return attachReceipts(ExportWriteResult(finalName,directoryName.ifBlank{"已选目录"},cleanupWarning),payload,uri=publishedUri.toString(),grantUri=treeUri.toString(),displayName=finalName)
         } catch (t: Throwable) {
             if (tempExists) runCatching { DocumentsContract.deleteDocument(resolver, tempUri) }
             val backup = backupUri
@@ -402,7 +387,7 @@ class ExportStore(private val context: Context) {
                 prefix = "新文件已保存；旧副本清理失败，备份仍保留：", separator = "、",
             ) { backup -> runCatching { queryDownloadEntry(backup.uri)?.displayName }.getOrNull()
                 ?.takeIf { it.isNotBlank() } ?: backup.backupName }
-            return ExportWriteResult(finalName, Environment.DIRECTORY_DOWNLOADS, warning)
+return attachReceipts(ExportWriteResult(finalName,Environment.DIRECTORY_DOWNLOADS,warning),payload,uri=uri.toString(),displayName=finalName)
         } catch (t: Throwable) {
             if (!newFileSaved) {
                 val rollbackProblems = mutableListOf<String>()

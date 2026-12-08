@@ -107,6 +107,9 @@ enum class ExportConflictMode(val label: String) {
     RENAME("不覆盖，自动加序号"),
 }
 
+internal fun exportConflictMode(requested: ExportConflictMode, hasReferencedOutputs: Boolean): ExportConflictMode =
+    if (hasReferencedOutputs && requested == ExportConflictMode.OVERWRITE) ExportConflictMode.RENAME else requested
+
 enum class MultiFileExportMode(val label: String) {
     ASK("每次询问"),
     FILE("文件"),
@@ -143,10 +146,62 @@ data class SourceDirectoryLocation(
     val localDirectoryPath: String? = null,
 )
 
+internal data class OutputIdentity(val ownerFileId: String, val outputIndex: Int)
+
+internal fun parseOutputIdentity(value: String): OutputIdentity? {
+    val match = Regex("^([A-Za-z0-9-]+):([0-9]{1,4})(?:-[A-Za-z0-9-]+)?$").matchEntire(value) ?: return null
+    return OutputIdentity(match.groupValues[1], match.groupValues[2].toInt())
+}
+
+data class ExternalOutputReceipt(
+    val outputId: String,
+    val revision: Long,
+    val uri: String? = null,
+    val localPath: String? = null,
+    val archiveEntry: String? = null,
+    val grantUri: String? = null,
+    val displayName: String,
+    val sizeBytes: Long,
+    val sha256: String,
+) {
+    fun isValid(): Boolean = parseOutputIdentity(outputId) != null && revision >= 0L &&
+        ((uri != null) xor (localPath != null)) && (uri == null || uri.startsWith("content://")) &&
+        (grantUri == null || grantUri.startsWith("content://")) && (localPath == null || File(localPath).isAbsolute) &&
+        (archiveEntry == null || (archiveEntry.isNotBlank() && !archiveEntry.startsWith('/') && archiveEntry.indexOf(92.toChar()) < 0 &&
+            archiveEntry.split('/').none { it == ".." || it.isBlank() })) &&
+        displayName.isNotBlank() && sizeBytes >= 0L && sha256.matches(Regex("[0-9a-f]{64}"))
+
+    fun toJsonObject(): JSONObject = JSONObject()
+        .put("outputId", outputId).put("revision", revision)
+        .put("uri", uri ?: JSONObject.NULL).put("localPath", localPath ?: JSONObject.NULL)
+        .put("archiveEntry", archiveEntry ?: JSONObject.NULL).put("grantUri", grantUri ?: JSONObject.NULL)
+        .put("displayName", displayName).put("sizeBytes", sizeBytes).put("sha256", sha256)
+
+    companion object {
+        fun fromJsonObject(json: JSONObject?): ExternalOutputReceipt? {
+            if (json == null) return null
+            fun optional(key: String): String? = if (json.isNull(key)) null else
+                json.optString(key).takeUnless { it.isBlank() || it == "null" }
+            return ExternalOutputReceipt(
+                outputId = json.optString("outputId"), revision = json.optLong("revision", -1L),
+                uri = optional("uri"), localPath = optional("localPath"), archiveEntry = optional("archiveEntry"),
+                grantUri = optional("grantUri"), displayName = json.optString("displayName"),
+                sizeBytes = json.optLong("sizeBytes", -1L), sha256 = json.optString("sha256"),
+            ).takeIf { it.isValid() }
+        }
+    }
+}
+
+internal fun ExternalOutputReceipt.matches(id: String, revision: Long): Boolean =
+    isValid() && outputId == id && this.revision == revision
+
 data class ExportEntry(
     val name: String,
     val file: File,
     val sourceDirectory: SourceDirectoryLocation? = null,
+    val outputId: String? = null,
+    val revision: Long = 0L,
+    val receipt: ExternalOutputReceipt? = null,
 )
 
 data class ExportPayload(
@@ -310,6 +365,9 @@ data class ProcessOutput(
     val file: File,
     val sizeBytes: Long = file.length(),
     val result: ProcessResult,
+    val outputId: String = "",
+    val revision: Long = 0L,
+    val receipt: ExternalOutputReceipt? = null,
 )
 
 data class ProcessOutcome(

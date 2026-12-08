@@ -7,7 +7,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.Reader
 
-internal const val SESSION_FORMAT_VERSION = 3
+internal const val SESSION_FORMAT_VERSION = 4
 
 internal fun isSupportedSessionVersion(version: Int): Boolean = version in 1..SESSION_FORMAT_VERSION
 
