@@ -37,6 +37,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.BufferedOutputStream
 import java.util.UUID
 import java.nio.charset.Charset
@@ -64,6 +65,9 @@ class MainViewModel(
     private var lastRunFileIds = mutableListOf<String>()
     private var pendingExport: ExportPayload? = null
     private var autoExportPayload: ExportPayload? = null
+    private val _outputRelinkRequest = MutableStateFlow<ExternalOutputReceipt?>(null)
+    val outputRelinkRequest = _outputRelinkRequest.asStateFlow()
+    private var pendingOutputRelink: ExternalOutputReceipt? = null
 
     private data class QueueItem(
         val fileId: String,
@@ -166,10 +170,19 @@ class MainViewModel(
 
             val result = snapshot.resultsByFile[id]
             if (result != null) restoredResults[id] = result
-            val outputs = snapshot.outputsByFile[id].orEmpty().mapIndexedNotNull { index, output ->
-                if(output.outputId!="$id:$index"&&!output.outputId.startsWith("$id:$index-"))return@mapIndexedNotNull null
-                val durable=output.file;val receipt=output.receipt?.takeIf{it.matches(output.outputId,output.revision)}
-                when{durable.isFile&&receipt!=null&&OutputReceiptAccess.fileMatches(durable,receipt)->if(runCatching{OutputReceiptAccess.copyVerified(appContext,receipt,null);true}.getOrDefault(false)){runCatching{durable.delete()};output.copy(sizeBytes=receipt.sizeBytes,result=result?:output.result)}else output.copy(sizeBytes=durable.length(),receipt=null,result=result?:output.result);durable.isFile->output.copy(sizeBytes=durable.length(),receipt=null,result=result?:output.result);receipt!=null->output.copy(sizeBytes=receipt.sizeBytes,result=result?:output.result);else->null}
+            val outputs = snapshot.outputsByFile[id].orEmpty().mapNotNull { output ->
+                if (parseOutputIdentity(output.outputId)?.ownerFileId != id) return@mapNotNull null
+                val receipt = output.receipt?.takeIf { it.matches(output.outputId, output.revision) }
+                val restored = output.copy(result = result ?: output.result, receipt = receipt)
+                when {
+                    OutputReceiptAccess.isManagedOutput(sessionOutputDirectory, restored) -> {
+                        val durable = restored.copy(sizeBytes = restored.file.length())
+                        if (receipt != null) releaseDuplicate(durable)
+                        durable
+                    }
+                    receipt != null -> restored.copy(sizeBytes = receipt.sizeBytes)
+                    else -> null
+                }
             }
             if (outputs.isNotEmpty()) restoredOutputs[id] = outputs
 
@@ -360,12 +373,15 @@ class MainViewModel(
                     val atomicFile = AtomicFile(sessionFile)
                     var stream: FileOutputStream? = null
                     try {
+                        val bytes = encodeSessionSnapshot(snapshot).toString().toByteArray(Charsets.UTF_8)
                         val writeStream = atomicFile.startWrite()
                         stream = writeStream
-                        SpaceCheckingOutputStream(writeStream, sessionDirectory)
-                            .write(encodeSessionSnapshot(snapshot).toString().toByteArray(Charsets.UTF_8))
+                        SpaceCheckingOutputStream(writeStream, sessionDirectory).write(bytes)
                         writeStream.fd.sync()
                         atomicFile.finishWrite(writeStream)
+                        stream = null
+                        // AtomicFile can log a failed rename without throwing.
+                        if (!sessionFile.readBytes().contentEquals(bytes)) throw IOException("无法确认本地记录已保存")
                         lastWrittenSessionRevision = revision
                         true
                     } catch (error: Throwable) {
@@ -1573,228 +1589,306 @@ class MainViewModel(
         return payload
     }
 
+    private fun currentExportPayload(target: ExportPayload): ExportPayload? {
+        val current = outputsByFile.values.flatten().associateBy { it.outputId }
+        val entries = target.entries.map { entry ->
+            val output = current[entry.outputId]?.takeIf { it.revision == entry.revision } ?: run {
+                _state.update { it.copy(message = "处理结果已变化，请重新选择导出") }
+                return null
+            }
+            entry.copy(file = output.file, receipt = output.receipt)
+        }
+        return target.copy(entries = entries)
+    }
+
     fun exportPayloadToConfiguredPath(payload: ExportPayload? = null): Boolean {
         val target = payload ?: pendingExport ?: return false
         val snapshot = _state.value
         val sourceWriteback = snapshot.exportPathMode == ExportPathMode.SOURCE || snapshot.exportToSourceDirectory
-        val hasReferencedOutputs = outputsByFile.values.flatten().any { it.receipt != null }
-        val conflictMode = exportConflictMode(snapshot.exportConflictMode, hasReferencedOutputs)
-        val protectedOverwriteWarning = hasReferencedOutputs && snapshot.exportConflictMode == ExportConflictMode.OVERWRITE
-        if (!sourceWriteback && snapshot.exportDirectoryUri == null && !exportStore.canWriteDefaultDownload()) {
-            return false
-        }
-        // Capture Main-owned collections before IO; output paths identify owners, not display names.
-        val sourceCandidates = if (sourceWriteback) snapshot.files.flatMap { sourceFile ->
-            sourceFile.id?.let { id -> outputsByFile[id] }.orEmpty().map { it.file.absolutePath to sourceFile }
-        }.toMap() else emptyMap()
         pendingExport = target
+        if (!sourceWriteback && snapshot.exportDirectoryUri == null && !exportStore.canWriteDefaultDownload()) return false
         viewModelScope.launch(Dispatchers.IO) {
-            val recoveredSources = linkedMapOf<String, Pair<String, SourceDirectoryLocation>>()
-            val recoveredTarget = if (sourceWriteback) target.copy(entries = target.entries.map { entry ->
-                if (entry.sourceDirectory != null) return@map entry
-                val sourceFile = sourceCandidates[entry.file.absolutePath] ?: return@map entry
-                val id = sourceFile.id ?: return@map entry
-                val uri = sourceFile.uri ?: return@map entry
-                coroutineContext.ensureActive()
-                val source = recoveredSources[id]?.second
-                    ?: cancellableLocalSourceDirectoryFor(appContext.contentResolver, Uri.parse(uri)) ?: return@map entry
-                recoveredSources[id] = uri to source
-                entry.copy(sourceDirectory = source)
-            }) else target
-            coroutineContext.ensureActive()
-            if (recoveredSources.isNotEmpty()) withContext(Dispatchers.Main.immediate) {
-                _state.update { current -> current.copy(files = current.files.map { file ->
-                    val recovered = recoveredSources[file.id]
-                    if (file.sourceDirectory == null && recovered != null && file.uri == recovered.first)
-                        file.copy(sourceDirectory = recovered.second) else file
-                }) }
-                persistSession()
-            }
-            if (sourceWriteback && recoveredTarget.entries.any { entry ->
-                    val source = entry.sourceDirectory
-                    source == null || (source.localDirectoryPath.isNullOrBlank() &&
-                        (source.treeUri.isBlank() || source.parentDocumentId.isBlank()))
-                }) {
-                _state.update {
-                    it.copy(message = "无法识别所选文件的原路径；请重新导入本地文件，或改用“指定目录”导出")
-                }
-                return@launch
-            }
-            if (sourceWriteback && recoveredTarget.entries.any { !it.sourceDirectory?.localDirectoryPath.isNullOrBlank() } &&
-                !exportStore.canWriteSourcePaths()) {
-                _state.update { it.copy(message = "请在系统设置中允许 DictsBox 管理共享存储文件后再导出原路径") }
-                return@launch
-            }
-            val exportTarget = if (sourceWriteback && recoveredTarget.entries.size > 1)
-                recoveredTarget.copy(asZip = false) else recoveredTarget
-            // A slow older recovery must not replace a newer pending export request.
-            withContext(Dispatchers.Main.immediate) { if (pendingExport === target) pendingExport = exportTarget }
-            coroutineContext.ensureActive()
-            runCatching {
-                if (!sourceWriteback) {
-                    exportStore.save(
-                        payload = exportTarget,
-                        directoryUri = snapshot.exportDirectoryUri,
-                        directoryName = snapshot.exportDirectoryName,
-                        conflictMode = conflictMode,
-                    )
-                } else {
-                    val savedResults = mutableListOf<ExportWriteResult>()
-                    val destinationLabels = mutableListOf<String>()
-                    val failedNames = mutableListOf<String>()
-                    val receipts = mutableListOf<ExternalOutputReceipt>()
-                    val failureMessages = mutableListOf<String>()
-                    for (entry in exportTarget.entries) {
-                        val source = requireNotNull(entry.sourceDirectory)
-                        val rootName = runCatching { exportStore.directoryName(Uri.parse(source.treeUri)) }
-                            .getOrNull()?.takeIf { it.isNotBlank() } ?: snapshot.sourceDirectoryName
-                        val directoryName = listOf(rootName, source.relativePath)
-                            .filter { it.isNotBlank() }.joinToString("/")
-                        val single = exportTarget.copy(
-                            name = entry.name,
-                            entries = listOf(entry),
-                            fileId = if (exportTarget.entries.size == 1) exportTarget.fileId else null,
-                            asZip = true,
-                            selectionSnapshot = null,
-                        )
-                        try {
-                            val localDirectoryPath = source.localDirectoryPath
-                            val savedFile = if (!localDirectoryPath.isNullOrBlank()) {
-                                exportStore.saveToSourceDirectory(
-                                    payload = single,
-                                    directoryPath = localDirectoryPath,
-                                    conflictMode = conflictMode,
-                                )
-                            } else {
-                                exportStore.save(
-                                    payload = single,
-                                    directoryUri = source.treeUri,
-                                    directoryName = directoryName,
-                                    conflictMode = conflictMode,
-                                    destinationDocumentId = source.parentDocumentId,
-                                )
-                            }
-                            savedResults += savedFile
-                            receipts += savedFile.receipts
-                            val destinationDirectory = if (!localDirectoryPath.isNullOrBlank())
-                                source.relativePath else directoryName
-                            destinationLabels += listOf(destinationDirectory, savedFile.fileName)
-                                .filter { it.isNotBlank() }
-                                .joinToString("/")
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (error: Exception) {
-                            failedNames += entry.name
-                            failureMessages += entry.name + ": " + (error.message ?: "导出失败")
-                        }
-                    }
-                    if (savedResults.isEmpty()) {
-                        throw IllegalStateException(failureMessages.joinToString("；").ifBlank { "导出失败" })
-                    }
-                    val warnings = savedResults.mapNotNull { it.cleanupWarning }.toMutableList()
-                    if (failureMessages.isNotEmpty()) warnings += "部分导出失败：" + failureMessages.joinToString("；")
-                    ExportWriteResult(
-                        fileName = if (exportTarget.entries.size == 1) savedResults.first().fileName
-                            else savedResults.size.toString() + "/" + exportTarget.entries.size + " 个文件",
-                        locationLabel = destinationLabels.joinToString("、"),
-                        cleanupWarning = warnings.takeIf { it.isNotEmpty() }?.joinToString("；"),
-                        failedFiles = failedNames,
-                        receipts = receipts,
-                    )
-                }
-            }.map { saved ->
-                if (!protectedOverwriteWarning) saved else saved.copy(
-                    cleanupWarning = listOfNotNull(saved.cleanupWarning, "为保护仍被引用的处理结果，重名文件将自动加序号")
-                        .joinToString("；"),
-                )
-            }.onSuccess { saved ->
-                if (pendingExport === exportTarget) pendingExport = null
-                val receiptCommitted = commitExportResult(exportTarget, saved)
-                _state.update { state ->
-                    state.copy(message = saved.cleanupWarning ?: if (sourceWriteback && exportTarget.entries.size > 1) {
-                        "已导出"
-                    } else if (sourceWriteback) {
-                        "已导出：" + saved.locationLabel
-                    } else {
-                        "已导出：" + saved.locationLabel + "/" + saved.fileName
-                    })
-                }
-                if (!receiptCommitted) _state.update { it.copy(message = "导出已完成，但收据未能持久保存；内部副本已保留") }
-            }.onFailure { error ->
-                _state.update { state ->
-                    state.copy(
-                        message = when {
-                            error !is SecurityException -> error.message ?: "导出失败"
-                            sourceWriteback && exportTarget.entries.any { !it.sourceDirectory?.localDirectoryPath.isNullOrBlank() } ->
-                                "无法访问原文件夹，请检查所有文件访问权限及系统目录限制"
-                            sourceWriteback -> "原文件夹授权已失效，请重新选择来源文件夹"
-                            snapshot.exportDirectoryUri != null -> "导出目录权限已失效，请重新选择导出路径"
-                            else -> "无法写入 Download，请在设置中选择导出路径"
-                        },
-                    )
-                }
-            }
+            // Destination protection, writing and receipt publication use the same lock as editing.
+            outputPatchMutex.withLock { saveConfiguredExport(target, snapshot, sourceWriteback) }
         }
         return true
     }
-    fun exportTo(resolver:ContentResolver,uri:Uri){val payload=pendingExport?:return;val receipts=outputsByFile.values.flatten().mapNotNull{it.receipt}.distinct();viewModelScope.launch(Dispatchers.IO){val r=runCatching{exportStore.writeToUri(payload,uri,receipts)};r.onFailure{e->_state.update{it.copy(message=e.message?:"导出失败")}};r.onSuccess{saved->if(pendingExport===payload)pendingExport=null;val ok=commitExportResult(payload,saved);_state.update{it.copy(message=saved.cleanupWarning?:"已导出：${payload.name}"+(if(ok)"" else "；内部副本保留"))}}}}
 
-    private fun managedOutput(output: ProcessOutput): Boolean {
-        if (!output.file.isFile) return false
-        val identity = parseOutputIdentity(output.outputId) ?: return false
-        val file = runCatching { output.file.canonicalFile }.getOrNull() ?: return false
-        val root = runCatching { sessionOutputDirectory.canonicalFile }.getOrNull() ?: return false
-        if (file.parentFile != root) return false
-        val baseName = "${identity.ownerFileId}-${identity.outputIndex}.bin"
-        val versionPrefix = "${identity.ownerFileId}-${identity.outputIndex}-v${output.revision}-"
-        return file.name == baseName || (output.revision > 0L && file.name.startsWith(versionPrefix) && file.name.endsWith(".bin"))
+    private suspend fun saveConfiguredExport(original: ExportPayload, snapshot: DictUiState, sourceWriteback: Boolean) {
+        val (target, hasReferencedOutputs, sourceCandidates) = withContext(Dispatchers.Main.immediate) {
+            val refreshed = currentExportPayload(original) ?: return@withContext null
+            val protected = outputsByFile.values.any { outputs -> outputs.any { it.receipt != null } }
+            val sources = if (sourceWriteback) _state.value.files.flatMap { file ->
+                file.id?.let { outputsByFile[it] }.orEmpty().map { it.file.absolutePath to file }
+            }.toMap() else emptyMap()
+            Triple(refreshed, protected, sources)
+        } ?: return
+        val conflictMode = exportConflictMode(snapshot.exportConflictMode, hasReferencedOutputs)
+        val protectedOverwriteWarning = hasReferencedOutputs && snapshot.exportConflictMode == ExportConflictMode.OVERWRITE
+        val recoveredSources = linkedMapOf<String, Pair<String, SourceDirectoryLocation>>()
+        val recoveredTarget = if (sourceWriteback) target.copy(entries = target.entries.map { entry ->
+            if (entry.sourceDirectory != null) return@map entry
+            val sourceFile = sourceCandidates[entry.file.absolutePath] ?: return@map entry
+            val id = sourceFile.id ?: return@map entry
+            val uri = sourceFile.uri ?: return@map entry
+            coroutineContext.ensureActive()
+            val source = recoveredSources[id]?.second
+                ?: cancellableLocalSourceDirectoryFor(appContext.contentResolver, Uri.parse(uri)) ?: return@map entry
+            recoveredSources[id] = uri to source
+            entry.copy(sourceDirectory = source)
+        }) else target
+        coroutineContext.ensureActive()
+        if (recoveredSources.isNotEmpty()) withContext(Dispatchers.Main.immediate) {
+            _state.update { current -> current.copy(files = current.files.map { file ->
+                val recovered = recoveredSources[file.id]
+                if (file.sourceDirectory == null && recovered != null && file.uri == recovered.first)
+                    file.copy(sourceDirectory = recovered.second) else file
+            }) }
+            persistSession()
+        }
+        if (sourceWriteback && recoveredTarget.entries.any { entry ->
+                val source = entry.sourceDirectory
+                source == null || (source.localDirectoryPath.isNullOrBlank() &&
+                    (source.treeUri.isBlank() || source.parentDocumentId.isBlank()))
+            }) {
+            _state.update {
+                it.copy(message = "无法识别所选文件的原路径；请重新导入本地文件，或改用“指定目录”导出")
+            }
+            return
+        }
+        if (sourceWriteback && recoveredTarget.entries.any { !it.sourceDirectory?.localDirectoryPath.isNullOrBlank() } &&
+            !exportStore.canWriteSourcePaths()) {
+            _state.update { it.copy(message = "请在系统设置中允许 DictsBox 管理共享存储文件后再导出原路径") }
+            return
+        }
+        val exportTarget = if (sourceWriteback && recoveredTarget.entries.size > 1)
+            recoveredTarget.copy(asZip = false) else recoveredTarget
+        coroutineContext.ensureActive()
+        runCatching {
+            if (!sourceWriteback) {
+                exportStore.save(
+                    payload = exportTarget,
+                    directoryUri = snapshot.exportDirectoryUri,
+                    directoryName = snapshot.exportDirectoryName,
+                    conflictMode = conflictMode,
+                )
+            } else {
+                val savedResults = mutableListOf<ExportWriteResult>()
+                val destinationLabels = mutableListOf<String>()
+                val failedNames = mutableListOf<String>()
+                val receipts = mutableListOf<ExternalOutputReceipt>()
+                val failureMessages = mutableListOf<String>()
+                var unavailable: ExternalOutputUnavailable? = null
+                for (entry in exportTarget.entries) {
+                    val source = requireNotNull(entry.sourceDirectory)
+                    val rootName = runCatching { exportStore.directoryName(Uri.parse(source.treeUri)) }
+                        .getOrNull()?.takeIf { it.isNotBlank() } ?: snapshot.sourceDirectoryName
+                    val directoryName = listOf(rootName, source.relativePath)
+                        .filter { it.isNotBlank() }.joinToString("/")
+                    val single = exportTarget.copy(
+                        name = entry.name,
+                        entries = listOf(entry),
+                        fileId = if (exportTarget.entries.size == 1) exportTarget.fileId else null,
+                        asZip = true,
+                        selectionSnapshot = null,
+                    )
+                    try {
+                        val localDirectoryPath = source.localDirectoryPath
+                        val savedFile = if (!localDirectoryPath.isNullOrBlank()) {
+                            exportStore.saveToSourceDirectory(
+                                payload = single,
+                                directoryPath = localDirectoryPath,
+                                conflictMode = conflictMode,
+                            )
+                        } else {
+                            exportStore.save(
+                                payload = single,
+                                directoryUri = source.treeUri,
+                                directoryName = directoryName,
+                                conflictMode = conflictMode,
+                                destinationDocumentId = source.parentDocumentId,
+                            )
+                        }
+                        savedResults += savedFile
+                        receipts += savedFile.receipts
+                        val destinationDirectory = if (!localDirectoryPath.isNullOrBlank())
+                            source.relativePath else directoryName
+                        destinationLabels += listOf(destinationDirectory, savedFile.fileName)
+                            .filter { it.isNotBlank() }
+                            .joinToString("/")
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        if (unavailable == null && error is ExternalOutputUnavailable) unavailable = error
+                        failedNames += entry.name
+                        failureMessages += entry.name + ": " + (error.message ?: "导出失败")
+                    }
+                }
+                if (savedResults.isEmpty()) {
+                    unavailable?.let { throw it }
+                    throw IllegalStateException(failureMessages.joinToString("；").ifBlank { "导出失败" })
+                }
+                val warnings = savedResults.mapNotNull { it.cleanupWarning }.toMutableList()
+                if (failureMessages.isNotEmpty()) warnings += "部分导出失败：" + failureMessages.joinToString("；")
+                ExportWriteResult(
+                    fileName = if (exportTarget.entries.size == 1) savedResults.first().fileName
+                        else savedResults.size.toString() + "/" + exportTarget.entries.size + " 个文件",
+                    locationLabel = destinationLabels.joinToString("、"),
+                    cleanupWarning = warnings.takeIf { it.isNotEmpty() }?.joinToString("；"),
+                    failedFiles = failedNames,
+                    receipts = receipts, unavailableOutput = unavailable?.receipt,
+                )
+            }
+        }.map { saved ->
+            if (!protectedOverwriteWarning) saved else saved.copy(
+                cleanupWarning = listOfNotNull(saved.cleanupWarning, "为保护仍被引用的处理结果，重名文件将自动加序号")
+                    .joinToString("；"),
+            )
+        }.onSuccess { saved ->
+            val cleanup = commitExportResult(exportTarget, saved)
+            withContext(Dispatchers.Main.immediate) {
+                if (pendingExport === original) pendingExport = null
+                saved.unavailableOutput?.let { _outputRelinkRequest.value = it }
+                val message = if (sourceWriteback && exportTarget.entries.size > 1) "已导出"
+                    else if (sourceWriteback) "已导出：" + saved.locationLabel
+                    else "已导出：" + saved.locationLabel + "/" + saved.fileName
+                _state.update { it.copy(message = exportMessage(saved, cleanup, message)) }
+            }
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+            if (error is ExternalOutputUnavailable) _outputRelinkRequest.value = error.receipt
+            _state.update { state ->
+                state.copy(
+                    message = when {
+                        error !is SecurityException -> error.message ?: "导出失败"
+                        sourceWriteback && exportTarget.entries.any { !it.sourceDirectory?.localDirectoryPath.isNullOrBlank() } ->
+                            "无法访问原文件夹，请检查所有文件访问权限及系统目录限制"
+                        sourceWriteback -> "原文件夹授权已失效，请重新选择来源文件夹"
+                        snapshot.exportDirectoryUri != null -> "导出目录权限已失效，请重新选择导出路径"
+                        else -> "无法写入 Download，请在设置中选择导出路径"
+                    },
+                )
+            }
+        }
     }
 
-    private suspend fun commitExportResult(payload: ExportPayload, saved: ExportWriteResult): Boolean {
-        val receipts = saved.receipts.filter { receipt ->
-            receipt.isValid() && runCatching { OutputReceiptAccess.copyVerified(appContext, receipt, null); true }.getOrDefault(false)
-        }.associateBy { it.outputId }
-        return outputPatchMutex.withLock {
-            var privateCopiesToDelete = emptyList<File>()
-            val persisted = withContext(Dispatchers.Main.immediate) {
-                val attached = mutableListOf<ProcessOutput>()
-                outputsByFile.entries.toList().forEach { (owner, outputs) ->
-                    outputsByFile[owner] = outputs.map { output ->
-                        val receipt = receipts[output.outputId]
-                        if (receipt != null && receipt.matches(output.outputId, output.revision)) {
-                            attached += output.copy(receipt = receipt)
-                            output.copy(receipt = receipt)
-                        } else output
-                    }
+    fun exportTo(uri: Uri) {
+        val original = pendingExport ?: return
+        viewModelScope.launch {
+            outputPatchMutex.withLock {
+                val target = currentExportPayload(original) ?: return@withLock
+                val protected = outputsByFile.values.flatten().mapNotNull { it.receipt }.distinct()
+                try {
+                    val saved = withContext(Dispatchers.IO) { exportStore.writeToUri(target, uri, protected) }
+                    val cleanup = commitExportResult(target, saved)
+                    if (pendingExport === original) pendingExport = null
+                    _state.update { it.copy(message = exportMessage(saved, cleanup, "已导出：" + saved.fileName)) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    if (error is ExternalOutputUnavailable) _outputRelinkRequest.value = error.receipt
+                    _state.update { it.copy(message = error.message ?: "导出失败") }
                 }
-                val owners = attached.map { it.outputId.substringBefore(':') }.toSet()
-                _state.update { current -> current.copy(
-                    files = current.files.map { file ->
-                        if (file.id in owners) file.copy(meta = formatSize(file.sizeBytes) + " · 已导出") else file
-                    },
-                    selectionMode = if (saved.failedFiles.isEmpty()) false else current.selectionMode,
-                    selectedFileIds = if (saved.failedFiles.isEmpty()) emptySet() else current.selectedFileIds,
-                ) }
-                if (!persistSession()) {
-                    _state.update { it.copy(message = "导出收据保存失败；内部处理结果已保留") }
-                    return@withContext false
+            }
+        }
+    }
+
+    private fun exportMessage(saved: ExportWriteResult, cleanup: String?, success: String): String =
+        listOfNotNull(saved.cleanupWarning, cleanup).joinToString("；").ifBlank { success }
+
+    private fun releaseDuplicate(output: ProcessOutput): Boolean =
+        OutputReceiptAccess.removeVerifiedDuplicate(sessionOutputDirectory, output) { receipt ->
+            OutputReceiptAccess.hasStableReadAccess(appContext, receipt) &&
+                runCatching { OutputReceiptAccess.copyVerified(appContext, receipt, null) }.isSuccess
+        }
+
+    /** Requires outputPatchMutex; only the current revision may be released. */
+    private suspend fun commitExportResult(payload: ExportPayload, saved: ExportWriteResult): String? {
+        val versions = payload.entries.associate { it.outputId to it.revision }
+        val receipts = saved.receipts.filter { it.revision == versions[it.outputId] }.associateBy { it.outputId }
+        val release = withContext(NonCancellable + Dispatchers.Main.immediate) {
+            val changes = linkedMapOf<String, Pair<List<ProcessOutput>, List<ProcessOutput>>>()
+            val attached = mutableListOf<ProcessOutput>()
+            for ((owner, prior) in outputsByFile) {
+                val next = prior.map { output ->
+                    val receipt = receipts[output.outputId]
+                    if (receipt != null && receipt.matches(output.outputId, output.revision)) {
+                        output.copy(receipt = receipt).also { attached += it }
+                    } else output
                 }
-                privateCopiesToDelete = attached.mapNotNull { attachedOutput ->
-                    outputsByFile[attachedOutput.outputId.substringBefore(':')].orEmpty().firstOrNull { current ->
-                        current.outputId == attachedOutput.outputId && current.revision == attachedOutput.revision &&
-                            current.receipt == attachedOutput.receipt
+                if (prior != next) changes[owner] = prior to next
+            }
+            changes.forEach { (owner, outputs) -> outputsByFile[owner] = outputs.second }
+            val exported = attached.mapNotNull { parseOutputIdentity(it.outputId)?.ownerFileId }.toSet()
+            val priorFiles = _state.value.files.filter { it.id in exported }.associateBy { it.id }
+            val latestFiles = priorFiles.mapValues { (_, file) -> file.copy(meta = formatSize(file.sizeBytes) + " · 已导出") }
+            _state.update { state -> state.copy(files = state.files.map { latestFiles[it.id] ?: it }) }
+            if (attached.isNotEmpty() && !persistSession()) {
+                changes.forEach { (owner, outputs) -> if (outputsByFile[owner] === outputs.second) outputsByFile[owner] = outputs.first }
+                _state.update { state -> state.copy(files = state.files.map { file ->
+                    if (file === latestFiles[file.id]) requireNotNull(priorFiles[file.id]) else file
+                }) }
+                return@withContext null
+            }
+            val selection = payload.selectionSnapshot
+            if (saved.failedFiles.isEmpty() && selection != null) _state.update { state ->
+                if (state.selectionMode && state.selectedFileIds === selection) state.copy(selectionMode = false, selectedFileIds = emptySet())
+                else state
+            }
+            attached.filter { output ->
+                val owner = parseOutputIdentity(output.outputId)?.ownerFileId
+                owner?.let { outputsByFile[it] }.orEmpty().any { it == output }
+            }
+        } ?: return "导出已完成，但导出引用保存失败，内部结果已保留"
+        val cleaned = withContext(Dispatchers.IO) { release.map(::releaseDuplicate).all { it } }
+        return if (cleaned) null else "部分内部结果未能确认可安全清理，已保留"
+    }
+
+    fun dismissOutputRelink() { _outputRelinkRequest.value = null }
+
+    fun beginOutputRelink(): Boolean {
+        val request = _outputRelinkRequest.value ?: return false
+        pendingOutputRelink = request
+        dismissOutputRelink()
+        return true
+    }
+
+    fun finishOutputRelink(uri: Uri?) {
+        val prior = pendingOutputRelink ?: return
+        pendingOutputRelink = null
+        if (uri == null) return
+        viewModelScope.launch {
+            outputPatchMutex.withLock {
+                val owner = parseOutputIdentity(prior.outputId)?.ownerFileId ?: return@withLock
+                val outputs = outputsByFile[owner] ?: return@withLock
+                val index = outputs.indexOfFirst { it.receipt == prior && prior.matches(it.outputId, it.revision) }
+                if (index < 0) return@withLock
+                try {
+                    val replacement = withContext(Dispatchers.IO) {
+                        val name = runCatching { queryName(appContext.contentResolver, uri) }.getOrDefault(prior.displayName)
+                        val candidate = prior.copy(uri = uri.toString(), localPath = null, grantUri = null, displayName = name)
+                        val scope = coroutineContext
+                        OutputReceiptAccess.copyVerified(appContext, candidate, null) { scope.ensureActive() }
+                        val grant = OutputReceiptAccess.persistReadGrant(appContext, uri)
+                            ?: throw IOException("无法保留所选文件的读取权限")
+                        candidate.copy(grantUri = grant)
                     }
-                }.filter(::managedOutput).map { it.file }.distinct()
-                true
+                    if (outputsByFile[owner] !== outputs) return@withLock
+                    withContext(NonCancellable) {
+                        val updated = outputs.toMutableList().also { it[index] = it[index].copy(receipt = replacement) }
+                        outputsByFile[owner] = updated
+                        if (persistSession()) {
+                            _state.update { it.copy(message = "已重新定位成品，请重试导出或读音替换") }
+                        } else if (outputsByFile[owner] === updated) outputsByFile[owner] = outputs
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    _state.update { state -> state.copy(message = if (error is ExternalOutputUnavailable)
+                        "所选文件与原导出成品内容不一致或不可读" else error.message ?: "重新定位失败") }
+                    _outputRelinkRequest.value = prior
+                }
             }
-            if (!persisted) return@withLock false
-            val deleted = withContext(Dispatchers.IO) {
-                privateCopiesToDelete.map { file -> runCatching { !file.exists() || file.delete() }.getOrDefault(false) }.all { it }
-            }
-            if (!deleted) withContext(Dispatchers.Main.immediate) {
-                _state.update { it.copy(message = "导出收据已保存；部分内部副本未能清理，将在下次启动重试") }
-            }
-            true
         }
     }
 
@@ -1839,30 +1933,28 @@ class MainViewModel(
      * 多音字详情页替换拼音：只改写已处理的输出，不碰原始导入文件。
      * 替换成功后把文件标记为已处理多音字并持久化会话。
      */
-    private suspend fun materializeForEdit(owner: String, index: Int, output: ProcessOutput): Pair<File, Long> =
-        withContext(Dispatchers.IO) {
-            val nextRevision = Math.addExact(output.revision, 1L)
-            if (!sessionOutputDirectory.isDirectory && !sessionOutputDirectory.mkdirs()) throw ProcessingException("无法创建结果目录")
-            val candidate = File(sessionOutputDirectory, "$owner-$index-v$nextRevision-${UUID.randomUUID()}.bin")
-            val temporary = File.createTempFile("$owner-$index-edit-", ".tmp", sessionOutputDirectory)
-            try {
-                FileOutputStream(temporary).use { sink ->
-                    val receipt = output.receipt
-                    if (receipt != null) {
-                        if (!receipt.matches(output.outputId, output.revision)) throw ProcessingException("外部成品版本校验失败")
-                        OutputReceiptAccess.copyVerified(appContext, receipt, sink)
-                    } else {
-                        if (!output.file.isFile || java.nio.file.Files.isSymbolicLink(output.file.toPath())) throw ProcessingException("处理结果不可读")
-                        output.file.inputStream().use { it.copyTo(sink, 64 * 1024) }
-                    }
-                    sink.fd.sync()
+    private fun materializeForEdit(owner: String, index: Int, output: ProcessOutput, checkActive: () -> Unit): Pair<File, Long> {
+        val nextRevision = Math.addExact(output.revision, 1L)
+        if (!sessionOutputDirectory.isDirectory && !sessionOutputDirectory.mkdirs()) throw ProcessingException("无法创建结果目录")
+        val candidate = File(sessionOutputDirectory, "$owner-$index-v$nextRevision-${UUID.randomUUID()}.bin")
+        val temporary = File.createTempFile("$owner-$index-edit-", ".tmp", sessionOutputDirectory)
+        try {
+            FileOutputStream(temporary).use { sink ->
+                val guarded = SpaceCheckingOutputStream(sink, sessionOutputDirectory)
+                if (OutputReceiptAccess.isManagedOutput(sessionOutputDirectory, output)) {
+                    OutputReceiptAccess.copyFile(output.file, guarded, checkActive)
+                } else {
+                    val receipt = output.receipt?.takeIf { it.matches(output.outputId, output.revision) }
+                        ?: throw ProcessingException("处理结果不可读")
+                    OutputReceiptAccess.copyVerified(appContext, receipt, guarded, checkActive)
                 }
-                java.nio.file.Files.move(temporary.toPath(), candidate.toPath())
-                candidate to nextRevision
-            } catch (error: Throwable) {
-                runCatching { temporary.delete() }; runCatching { candidate.delete() }; throw error
+                sink.fd.sync()
             }
-        }
+            checkActive()
+            java.nio.file.Files.move(temporary.toPath(), candidate.toPath())
+            return candidate to nextRevision
+        } finally { runCatching { temporary.delete() } }
+    }
 
     private suspend fun publishOutputEdit(
         owner: String, detailId: String, line: Int, syllableIndex: Int, reading: String,
@@ -1870,29 +1962,34 @@ class MainViewModel(
     ): Boolean = withContext(Dispatchers.Main.immediate) {
         val priorOutputs = outputsByFile[owner] ?: return@withContext false
         if (!isTrackedFile(owner) || priorOutputs.getOrNull(outputIndex) !== previous) return@withContext false
-        val oldState = _state.value
+        val oldFile = _state.value.files.firstOrNull { it.id == owner } ?: return@withContext false
+        val newFile = oldFile.copy(polyphonicHandled = true, hasOutput = true,
+            processedAt = if (oldFile.processedAt > 0L) oldFile.processedAt else System.currentTimeMillis(),
+            meta = formatSize(oldFile.sizeBytes) + " · 已处理")
         val oldOverrides = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[detailId]?.toMap() }
-        outputsByFile[owner] = priorOutputs.toMutableList().also { it[outputIndex] =
+        val edited = priorOutputs.toMutableList().also { it[outputIndex] =
             previous.copy(file = candidate, sizeBytes = candidate.length(), revision = revision, receipt = null) }
+        outputsByFile[owner] = edited
         synchronized(ambiguousReadingOverrides) {
             ambiguousReadingOverrides.getOrPut(detailId) { linkedMapOf() }["$line:$syllableIndex"] = reading
         }
-        _state.update { state -> state.copy(files = state.files.map { file ->
-            if (file.id == owner) file.copy(polyphonicHandled = true, hasOutput = true,
-                processedAt = if (file.processedAt > 0L) file.processedAt else System.currentTimeMillis(),
-                meta = formatSize(file.sizeBytes) + " · 已处理") else file
-        }) }
+        _state.update { state -> state.copy(files = state.files.map { if (it.id == owner) newFile else it }) }
         if (!persistSession()) {
-            val message = _state.value.message
-            outputsByFile[owner] = priorOutputs
-            synchronized(ambiguousReadingOverrides) {
-                if (oldOverrides == null) ambiguousReadingOverrides.remove(detailId)
-                else ambiguousReadingOverrides[detailId] = LinkedHashMap(oldOverrides)
+            if (outputsByFile[owner] === edited) {
+                outputsByFile[owner] = priorOutputs
+                synchronized(ambiguousReadingOverrides) {
+                    if (oldOverrides == null) ambiguousReadingOverrides.remove(detailId)
+                    else ambiguousReadingOverrides[detailId] = LinkedHashMap(oldOverrides)
+                }
+                _state.update { state -> state.copy(files = state.files.map { if (it === newFile) oldFile else it }) }
             }
-            _state.value = oldState.copy(message = message ?: "会话保存失败；原结果仍保留")
             return@withContext false
         }
-        if (previous.file != candidate && managedOutput(previous)) runCatching { previous.file.delete() }
+        withContext(Dispatchers.IO) {
+            if (previous.file != candidate && OutputReceiptAccess.isManagedOutput(sessionOutputDirectory, previous)) {
+                runCatching { previous.file.delete() }
+            }
+        }
         true
     }
 
@@ -1910,9 +2007,10 @@ class MainViewModel(
                 .takeIf { it >= 0 } ?: 0
             val output = outputs.getOrNull(outputIndex) ?: return@withLock false
             val current = _state.value
-            val format = current.files.firstOrNull { it.id == owner }?.specialFormat
+            val ownerFile = current.files.firstOrNull { it.id == owner } ?: return@withLock false
+            val format = ownerFile.specialFormat
             val summary = zipDetail?.let { resultsByFile[owner]?.ambiguousFiles?.firstOrNull { it.fileId == fileId } }
-            if (zipDetail != null && (outputs.size != 1 || summary == null)) return@withLock false
+            if (zipDetail != null && (!ownerFile.name.endsWith(".zip", ignoreCase = true) || outputs.size != 1 || summary == null)) return@withLock false
             if (format != null && (replacementValue == null || expectedValue == null || expectedWord.isNullOrBlank())) return@withLock false
             val activeContext = coroutineContext
             fun outputIsCurrent() = isTrackedFile(owner) && outputsByFile[owner]?.getOrNull(outputIndex) === output &&
@@ -1924,7 +2022,10 @@ class MainViewModel(
             val zipPatch: Triple<ZipEntryPatchTarget, String, String>? = if (zipDetail != null) {
                 val word = expectedWord?.takeIf { it.isNotBlank() } ?: return@withLock false
                 val entry = AmbiguousDetailReader.findEntry(requireNotNull(summary), line, word, checkActive) ?: return@withLock false
-                val target = entry.zipTarget ?: return@withLock false
+                val target = entry.zipTarget ?: run {
+                    _state.update { it.copy(message = "该 ZIP 记录缺少安全定位信息，请重新导入处理后再替换") }
+                    return@withLock false
+                }
                 val detail = entry.readings.firstOrNull { it.index == syllableIndex } ?: return@withLock false
                 if (reading != detail.used && reading !in detail.others) return@withLock false
                 val selected = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[fileId]?.get("$line:$syllableIndex") } ?: detail.used
@@ -1933,35 +2034,55 @@ class MainViewModel(
                 if ((expectedValue != null && expectedValue != expected) || (replacementValue != null && replacementValue != replacement)) return@withLock false
                 Triple(target, replacement, expected)
             } else null
-            val (candidate, revision) = materializeForEdit(owner, outputIndex, output)
-            var committed = false
+            val (candidate, revision) = try {
+                materializeForEdit(owner, outputIndex, output, checkActive)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (error is ExternalOutputUnavailable) _outputRelinkRequest.value = error.receipt
+                _state.update { it.copy(message = error.message ?: "无法读取处理结果") }
+                return@withLock false
+            }
+            var keepCandidate = false
+            val publish: suspend (() -> Unit) -> Boolean = { finish ->
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    activeContext.ensureActive()
+                    if (_state.value.processing || !outputIsCurrent()) false else {
+                        finish()
+                        // Retain the new file before writing the session, not on the cancellable return.
+                        // If persistence is uncertain, keep both versions rather than delete either.
+                        keepCandidate = true
+                        publishOutputEdit(owner, fileId, line, syllableIndex, reading, output, outputIndex, candidate, revision)
+                    }
+                }
+            }
             try {
-                val patched = if (zipDetail != null) {
+                if (zipDetail != null) {
                     val spec = requireNotNull(zipPatch)
                     OutputLinePatcher.replaceZipReading(
                         output = candidate, entryNumber = zipDetail.entryNumber, target = spec.first,
                         syllableIndex = syllableIndex, reading = reading, replacementValue = spec.second,
                         expectedValue = spec.third, expectedWord = requireNotNull(expectedWord), checkActive = checkActive,
-                        commitIfCurrent = { finish -> withContext(NonCancellable + Dispatchers.Main.immediate) {
-                            activeContext.ensureActive()
-                            if (_state.value.processing || !outputIsCurrent()) false else {
-                                finish(); publishOutputEdit(owner, fileId, line, syllableIndex, reading, output, outputIndex, candidate, revision)
-                            }
-                        } },
+                        commitIfCurrent = publish,
                     )
                 } else {
-                    OutputLinePatcher.replaceReading(
+                    val patched = OutputLinePatcher.replaceReading(
                         output = candidate, line = line, pinyinColumn = format?.codeColumn ?: current.pinyinColumn,
                         wordColumn = format?.wordColumn ?: current.wordColumn, syllableIndex = syllableIndex, reading = reading,
                         auxSeparator = format?.auxiliarySeparator ?: current.auxSeparator, tokenSeparator = format?.pinyinSeparator,
-                        alignFlypy = format?.alignFlypy == true, replacementValue = replacementValue,
-                        expectedValue = expectedValue, expectedWord = expectedWord, checkActive = { activeContext.ensureActive() },
+                        alignFlypy = format?.alignFlypy == true, replacementValue = replacementValue, expectedValue = expectedValue,
+                        expectedWord = expectedWord, checkActive = checkActive,
                     )
+                    patched && publish { }
                 }
-                if (!patched) return@withLock false
-                committed = if (zipDetail != null) true else publishOutputEdit(owner, fileId, line, syllableIndex, reading, output, outputIndex, candidate, revision)
-                committed
-            } finally { if (!committed) runCatching { candidate.delete() } }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(message = error.message ?: "读音替换失败") }
+                false
+            } finally {
+                if (!keepCandidate) runCatching { candidate.delete() }
+            }
         }
     }
 

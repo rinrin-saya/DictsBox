@@ -135,6 +135,7 @@ private val LocalAncestorDetailTransition = staticCompositionLocalOf<() -> Boole
 fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.CloudViewModel) {
     val state by viewModel.state.collectAsState()
     val cloudState by cloudViewModel.state.collectAsState()
+    val outputRelink by viewModel.outputRelinkRequest.collectAsState()
     val systemDark = isSystemInDarkTheme()
     val dark = when (state.themeMode) {
         ThemeMode.SYSTEM -> systemDark
@@ -170,7 +171,10 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
             viewModel.importFiles(context.contentResolver, uris)
         }
         val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            if (uri != null) viewModel.exportTo(context.contentResolver, uri)
+            if (uri != null) viewModel.exportTo(uri)
+        }
+        val relinkLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            viewModel.finishOutputRelink(uri)
         }
         val allFilesAccessLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             val requestedMode = pendingExportPathMode
@@ -599,6 +603,29 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                     }
                 },
             )
+            outputRelink?.let { receipt ->
+                OverlayDialog(
+                    show = true,
+                    title = "重新定位导出成品",
+                    summary = "无法读取或校验「${receipt.displayName}」。请选择未修改的原导出文件或 ZIP。若没有备份，请重新导入处理。",
+                    onDismissRequest = viewModel::dismissOutputRelink,
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        DictDialogCancelButton(text = "取消", onClick = viewModel::dismissOutputRelink, modifier = Modifier.weight(1f))
+                        TextButton(
+                            text = "选择文件",
+                            onClick = {
+                                if (viewModel.beginOutputRelink()) runCatching { relinkLauncher.launch(arrayOf("*/*")) }
+                                    .onFailure {
+                                        viewModel.finishOutputRelink(null)
+                                        Toast.makeText(context, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show()
+                                    }
+                            },
+                            modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary(),
+                        )
+                    }
+                }
+            }
         }
         }
     }
