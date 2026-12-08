@@ -101,7 +101,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     implementation("androidx.datastore:datastore-preferences:1.3.0")
     implementation("androidx.graphics:graphics-path:1.1.0")
-    implementation(group = "", name = "quickjs-android-0.9.2-16kb", ext = "aar")
+    // Legacy engine is an Android test oracle only; production has no QuickJS runtime.
+    androidTestImplementation(group = "", name = "quickjs-android-0.9.2-16kb", ext = "aar")
 
     implementation("top.yukonga.miuix.kmp:miuix-ui:0.9.5-rc04")
     implementation("top.yukonga.miuix.kmp:miuix-glass:0.9.5-rc04")
