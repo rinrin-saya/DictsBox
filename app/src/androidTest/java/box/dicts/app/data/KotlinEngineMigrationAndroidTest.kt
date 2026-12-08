@@ -176,7 +176,7 @@ class KotlinEngineMigrationAndroidTest {
         val tables = AuxTables(context)
         var checks = 0
         try {
-            tables.map(AuxType.KIRAKIRA) { if (++checks == 2) throw CancellationException("test cancellation") }
+            tables.map(AuxType.KIRAKIRA) { if (++checks == 3) throw CancellationException("test cancellation") }
             fail("Aux table inflation ignored cancellation")
         } catch (_: CancellationException) { }
         val retried = tables.map(AuxType.KIRAKIRA)
