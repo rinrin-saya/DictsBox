@@ -10,8 +10,8 @@
 
 - **Compose Multiplatform 与 AndroidX**：Compose Runtime、Compose Foundation、Compose UI、Compose Components Resources，以及 AndroidX Activity Compose、Core KTX、Lifecycle ViewModel Compose、DataStore Preferences、Graphics Path，均采用 Apache License 2.0。Graphics Path 使用的本地原生库包含 16 KB RELRO 对齐补丁。
 - **Miuix 0.9.5-rc03**：`miuix-ui`、`miuix-glass`、`miuix-preference`、`miuix-icons-symbol` 及其 `miuix-blur` 等配套依赖，采用 Apache License 2.0。
-- **QuickJS**：QuickJS 2021-03-27 引擎采用 MIT License；`app.cash/quickjs-java` 包装采用 Apache License 2.0。本项目使用基于 app.cash 0.9.2 包装重新编译、用于 16 KB 页面兼容的本地 AAR（`app/libs/quickjs-android-0.9.2-16kb.aar`）。
-- **pinyin-pro 3.27.0**：MIT License，Copyright (c) 2022-present zh-lx。
+- **QuickJS（测试 oracle）**：QuickJS 2021-03-27 引擎采用 MIT License；`app.cash/quickjs-java` 包装采用 Apache License 2.0。本项目保留基于 app.cash 0.9.2 包装重新编译、用于 16 KB 页面兼容的本地 AAR（`app/libs/quickjs-android-0.9.2-16kb.aar`），仅供迁移差分的 Android 仪器测试使用，不作为生产处理引擎依赖。
+- **pinyin-pro 3.27.0**：MIT License，Copyright (c) 2022-present zh-lx。生产运行时由 Kotlin `KotlinPinyin` 使用构建时从仓库固定 bundle 提取的字符、词组、数词规则和现有 zi 权重数据；生成的 TSV 保留 MIT 声明，不执行 pinyin-pro JavaScript。提取脚本核验 bundle git blob `3e99fe6a2420c10d6fa656790952da4e5bcf5d3d` 与 zi 权重 blob `b0d4d9fcb2851c805cf2af5efe38b1f101d9c5ec`。原始 JS 仅编入 instrumented test oracle，不进入生产 APK。
 - **Kotlinx Coroutines / Kotlinx Serialization**：Apache License 2.0。
 - **JetBrains Annotations**：Apache License 2.0。
 - **Guava ListenableFuture**：Apache License 2.0。

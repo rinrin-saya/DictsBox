@@ -110,6 +110,11 @@ jobs:
           "$SDKMANAGER" --install "platforms;android-37.2" "build-tools;37.0.0"
           echo "$ANDROID_HOME/build-tools/37.0.0" >> "$GITHUB_PATH"
 
+      - name: Set up Node.js 24 for Kotlin pinyin assets
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
