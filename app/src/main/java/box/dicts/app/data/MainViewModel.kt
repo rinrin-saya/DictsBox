@@ -56,7 +56,7 @@ class MainViewModel(
     private val backgroundWork: BackgroundWork = BackgroundWork.None,
 ) : ViewModel() {
     private val appContext = context.applicationContext
-    private val engineDelegate = lazy { JsProcessingEngine(appContext) }
+    private val engineDelegate = lazy { KotlinProcessingEngine(appContext) }
     private val engine by engineDelegate
     private val exportStore by lazy { ExportStore(appContext) }
     private val inputFiles = HashMap<String, InputFile>()
