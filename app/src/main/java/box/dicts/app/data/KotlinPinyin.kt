@@ -103,8 +103,9 @@ internal class KotlinPinyin private constructor(private val source: Source) {
         val output = arrayOfNulls<String>(chars.size)
         var match = tokenize(chars, data)
         while (match != null) {
-            match.phrase.readings.forEachIndexed { offset, reading -> output[match.start + offset] = reading }
-            match = match.next
+            val current = match
+            current.phrase.readings.forEachIndexed { offset, reading -> output[current.start + offset] = reading }
+            match = current.next
         }
         val raw = chars.indices.map { index -> output[index] ?: contextualReading(chars, index, data) }
         // Validate the unweighted result first, matching generateSyllables in the
@@ -261,7 +262,7 @@ internal class KotlinPinyin private constructor(private val source: Source) {
         private fun validSyllable(reading: String): Boolean {
             val base = stripTone(reading).lowercase(Locale.ROOT)
             if (!SYLLABLE.matches(base)) return false
-            val plain = if (base.lastOrNull() in '0'..'5') base.dropLast(1) else base
+            val plain = if (base.lastOrNull()?.let { it in '0'..'5' } == true) base.dropLast(1) else base
             return VOWELS.containsMatchIn(plain) || plain in SYLLABIC
         }
 
