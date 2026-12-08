@@ -34,6 +34,7 @@ class KotlinEngineMigrationAndroidTest {
         options: ProcessOptions,
         native: KotlinProcessingEngine,
         legacy: LegacyJsProcessingEngine,
+        expectedPinyinByWord: Map<String, String> = emptyMap(),
     ) {
         var expected: ProcessOutcome? = null
         var actual: ProcessOutcome? = null
@@ -54,9 +55,13 @@ class KotlinEngineMigrationAndroidTest {
             val expectedDetails = details(expected.result)
             val actualDetails = details(actual.result)
             assertEquals(label, expectedDetails.size, actualDetails.size)
+            val remainingPinyin = expectedPinyinByWord.toMutableMap()
             expectedDetails.zip(actualDetails).forEach { (a, b) ->
-                assertEquals(label, canonicalJson(org.json.JSONObject(a)), canonicalJson(org.json.JSONObject(b)))
+                val expectedDetail = org.json.JSONObject(a)
+                remainingPinyin.remove(expectedDetail.getString("word"))?.let { expectedDetail.put("pinyin", it) }
+                assertEquals(label, canonicalJson(expectedDetail), canonicalJson(org.json.JSONObject(b)))
             }
+            assertTrue("$label: missing detail records for ${remainingPinyin.keys}", remainingPinyin.isEmpty())
         } finally {
             remove(actual)
             remove(expected)
@@ -85,7 +90,15 @@ class KotlinEngineMigrationAndroidTest {
                 compare(source, ProcessOptions(mode = mode, auxType = table, tone = tone), native, legacy)
             }
             for (mode in ProcessMode.entries) for (replaceAux in listOf(false, true)) for (replacePinyin in listOf(false, true)) {
-                compare(source, ProcessOptions(mode = mode, replaceAux = replaceAux, replacePinyin = replacePinyin), native, legacy)
+                // Rewritten mixed-word details now show token bases, unlike the legacy JS record.
+                // Keep byte-for-byte output and all other details against the legacy baseline.
+                val expectedPinyin = if (replacePinyin && (mode == ProcessMode.PINYIN_AND_AUX || mode == ProcessMode.PINYIN_ONLY)) {
+                    mapOf("A你好1" to "a nǐ hǎo 1")
+                } else {
+                    emptyMap()
+                }
+                compare(source, ProcessOptions(mode = mode, replaceAux = replaceAux, replacePinyin = replacePinyin),
+                    native, legacy, expectedPinyinByWord = expectedPinyin)
             }
         } finally { native.close(); legacy.close(); source.delete() }
     }
