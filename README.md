@@ -95,7 +95,10 @@ app/src/main/java/box/dicts/app/
 ├── data/
 │   ├── Model.kt             # 数据模型与处理接口
 │   ├── MainViewModel.kt     # 状态管理、处理队列、会话恢复
-│   ├── JsProcessingEngine.kt# QuickJS 处理引擎
+│   ├── KotlinProcessingEngine.kt # Kotlin 流式处理与 ZIP/取消边界
+│   ├── KotlinDictionarySession.kt # Rime/TXT/辅助码行语义
+│   ├── KotlinPinyin.kt      # 本地拼音分词与声调数据
+│   ├── JsProcessingEngine.kt# 旧 API 兼容别名，不启动 QuickJS
 │   ├── AuxTables.kt         # 辅助码表加载
 │   ├── ThemeStore.kt        # 主题与处理设置持久化
 │   ├── ExportStore.kt       # 文件导出与 ZIP 输出
@@ -107,10 +110,14 @@ app/src/main/java/box/dicts/app/
     └── screens/             # Home / Lib / Settings / Report / AmbiguityDetail / About / SourceLicense
 ```
 
-处理资源位于 `app/src/main/assets/`：
+词库处理运行时代码位于 `app/src/main/java/box/dicts/app/data/`，生产处理引擎为 Kotlin。
 
-- `pinyin-pro.js`：pinyin-pro 3.27.0（MIT）
-- `dict_engine.js`：离线词库处理脚本，包含 CRC / ZIP、Rime columns、TXT 与权重处理
+- `pinyin-pro.js`：pinyin-pro 3.27.0（MIT）；构建时提取拼音数据，并保留给 Android 测试中的旧引擎差分 oracle，不进入生产 APK
+- `dict_engine.js`：旧 JS 引擎，仅供 Android instrumented tests 对照，不进入生产 APK
+- `kotlin_pinyin.tsv`：Gradle 构建生成的生产拼音数据资产，生成逻辑在 `tools/pinyin-data.mjs`
+- `aux_tables.tsv.deflate`：墨奇 / 自然码 / 小鹤 / 渊默码 / kirakira 五套辅助码表
+- `zi_weights.json.deflate`：多音字读音权重表
+- `THIRD_PARTY_NOTICES.md`：第三方来源与许可证索引
 - `aux_tables.tsv.deflate`：墨奇 / 自然码 / 小鹤 / 渊默码 / kirakira 五套主码表
 - `zi_weights.json.deflate`：多音字读音权重表
 - `THIRD_PARTY_NOTICES.md`：第三方来源与许可证索引
