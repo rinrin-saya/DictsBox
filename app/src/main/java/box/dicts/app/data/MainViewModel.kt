@@ -155,7 +155,14 @@ class MainViewModel(
                 _state.update { it.copy(message = "本地处理记录读取失败：${error.message ?: "记录格式无效"}") }
             }
             return
-        } ?: return
+        } ?: run {
+            // A forced stop can leave copied inputs before the first session snapshot is saved.
+            // With no session or backup, those files are unreferenced; invalid sessions are kept above.
+            if (!AppTemporaryFiles.pruneInputs(sessionInputDirectory, emptySet())) {
+                _state.update { it.copy(message = "部分词库输入缓存未能清理，将在下次启动重试") }
+            }
+            return
+        }
 
         val restoredInputs = linkedMapOf<String, InputFile>()
         val restoredOutputs = linkedMapOf<String, List<ProcessOutput>>()

@@ -6,6 +6,7 @@ on:
       - master
       - hide-about-homepage
       - kotlin-processing-engine
+      - fix-interrupted-import-data
   pull_request:
     branches:
       - master
@@ -62,6 +63,9 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       # No signing secrets: release signing intentionally falls back to the debug key for CI verification.
+      - name: Run JVM unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
       - name: Assemble minified Release APK
         run: ./gradlew :app:assembleRelease --no-daemon
 

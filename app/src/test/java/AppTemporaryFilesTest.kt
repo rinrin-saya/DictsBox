@@ -66,4 +66,15 @@ class AppTemporaryFilesTest {
         assertTrue(AppTemporaryFiles.removeInput(inputs, input))
         assertEquals("keep source", outside.readText())
     }
+
+    @Test fun emptyKeepSetRemovesAllOwnedInputArtifacts() {
+        val inputs = temporary.newFolder()
+        val orphan = File(inputs, "orphan-1.bin").apply { writeText("unreferenced") }
+        val interrupted = File(inputs, "interrupted-1.tmp").apply { writeText("partial") }
+        val unrelated = File(inputs, "notes.txt").apply { writeText("keep") }
+        assertTrue(AppTemporaryFiles.pruneInputs(inputs, emptySet()))
+        assertFalse(orphan.exists())
+        assertFalse(interrupted.exists())
+        assertTrue(unrelated.exists())
+    }
 }
