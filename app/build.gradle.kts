@@ -122,3 +122,25 @@ dependencies {
     testImplementation("org.json:json:20240303")
     testImplementation("androidx.navigationevent:navigationevent-compose:1.2.0")
 }
+// Reproducibly derive native data from the pinned, locally bundled MIT pinyin-pro data.
+// Node is a BUILD-TIME tool only; the installed app executes Kotlin, never JavaScript.
+val generatedPinyinAssets = layout.buildDirectory.dir("generated/pinyin-assets")
+val generatedPinyinGolden = layout.buildDirectory.file("generated/pinyin-golden.tsv")
+val generateKotlinPinyin by tasks.registering(Exec::class) {
+    workingDir(rootProject.projectDir)
+    commandLine("node", rootProject.file("tools/pinyin-data.mjs").absolutePath,
+        "--output", generatedPinyinAssets.get().file("kotlin_pinyin.tsv").asFile.absolutePath,
+        "--golden", generatedPinyinGolden.get().asFile.absolutePath)
+    inputs.files(rootProject.file("tools/pinyin-data.mjs"),
+        file("src/main/assets/pinyin-pro.js"), file("src/main/assets/zi_weights.json.deflate"))
+    outputs.dir(generatedPinyinAssets)
+    outputs.file(generatedPinyinGolden)
+}
+android.sourceSets.getByName("main").assets.srcDir(generatedPinyinAssets)
+tasks.named("preBuild").configure { dependsOn(generateKotlinPinyin) }
+tasks.withType<Test>().configureEach {
+    dependsOn(generateKotlinPinyin)
+    systemProperty("dictsbox.pinyinAsset", generatedPinyinAssets.get().file("kotlin_pinyin.tsv").asFile.absolutePath)
+    systemProperty("dictsbox.pinyinGolden", generatedPinyinGolden.get().asFile.absolutePath)
+    systemProperty("dictsbox.pinyin.golden", generatedPinyinGolden.get().asFile.absolutePath)
+}
