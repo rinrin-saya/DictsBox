@@ -28,7 +28,7 @@ class ProcessingPipelineAndroidTest {
         val expected = buildString { delimiters.forEach { append(expectedRow).append(it) } }
         val source = File.createTempFile("dict-pipeline-", ".txt", context.cacheDir)
         source.writeText(inputText, Charsets.UTF_8)
-        val engine = JsProcessingEngine(context)
+        val engine = KotlinProcessingEngine(context)
         val outputs = mutableListOf<File>()
         try {
             val outcome = engine.process(InputFile("pipeline-test", source.name, source), ProcessOptions(
@@ -54,7 +54,7 @@ class ProcessingPipelineAndroidTest {
         assertNotNull(table["行"])
         val source = File.createTempFile("dict-pipeline-", ".txt", context.cacheDir)
         source.writeText("银行\t\t5\n", Charsets.UTF_8)
-        val engine = JsProcessingEngine(context)
+        val engine = KotlinProcessingEngine(context)
         val outputs = mutableListOf<File>()
         val detailFiles = mutableListOf<File>()
         try {
@@ -79,7 +79,7 @@ class ProcessingPipelineAndroidTest {
         val input = "---\nname: regression\ncolumns: [text, code, weight, stem]\n...\n你好\tni hao"
         val source = File.createTempFile("dict-weight-columns-", ".yaml", context.cacheDir)
         source.writeText(input, Charsets.UTF_8)
-        val engine = JsProcessingEngine(context)
+        val engine = KotlinProcessingEngine(context)
         val outputs = mutableListOf<File>()
         try {
             val outcome = engine.process(
@@ -101,7 +101,7 @@ class ProcessingPipelineAndroidTest {
         val input = "---\nname: digit-regression\ncolumns: [text, code, weight]\n...\n1\tyi\t"
         val source = File.createTempFile("dict-digit-weight-", ".yaml", context.cacheDir)
         source.writeText(input, Charsets.UTF_8)
-        val engine = JsProcessingEngine(context)
+        val engine = KotlinProcessingEngine(context)
         val outputs = mutableListOf<File>()
         try {
             val outcome = engine.process(

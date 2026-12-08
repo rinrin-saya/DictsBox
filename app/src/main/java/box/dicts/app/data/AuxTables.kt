@@ -14,19 +14,21 @@ class AuxTables(context: Context) {
     private var cachedJson: String? = null
 
     @Synchronized
-    fun map(type: AuxType): Map<String, String> {
-        loadIfNeeded(type)
+    fun map(type: AuxType, checkActive: () -> Unit = {}): Map<String, String> {
+        loadIfNeeded(type, checkActive)
         return cachedTable
     }
 
     @Synchronized
-    fun json(type: AuxType): String {
-        loadIfNeeded(type)
+    fun json(type: AuxType, checkActive: () -> Unit = {}): String {
+        loadIfNeeded(type, checkActive)
         cachedJson?.let { return it }
         val sb = StringBuilder(cachedTable.size * 18)
         sb.append('{')
         var first = true
+        var entriesSinceCheck = 0
         for ((char, code) in cachedTable) {
+            if (++entriesSinceCheck % 128 == 0) checkActive()
             if (!first) sb.append(',')
             first = false
             sb.append(JSONObject.quote(char)).append(':').append(JSONObject.quote(code))
@@ -34,18 +36,20 @@ class AuxTables(context: Context) {
         return sb.append('}').toString().also { cachedJson = it }
     }
 
-    private fun loadIfNeeded(type: AuxType) {
+    private fun loadIfNeeded(type: AuxType, checkActive: () -> Unit) {
+        checkActive()
         if (cachedType == type) return
         // Drop the previous table before inflating another one; only the selected table remains cached.
         cachedType = null
         cachedTable = emptyMap()
         cachedJson = null
-        val table = load(type)
+        val table = load(type, checkActive)
         cachedTable = table
         cachedType = type
     }
 
-    private fun load(type: AuxType): Map<String, String> {
+    private fun load(type: AuxType, checkActive: () -> Unit): Map<String, String> {
+        checkActive()
         val column = when (type) {
             AuxType.MOQI -> 1
             AuxType.ZIRAN -> 2
@@ -59,7 +63,9 @@ class AuxTables(context: Context) {
             try {
                 InflaterInputStream(raw, inflater).use { input ->
                     BufferedReader(InputStreamReader(input, Charsets.UTF_8), 1 shl 16).useLines { lines ->
+                        var linesRead = 0
                         lines.forEach { line ->
+                            if (++linesRead % 128 == 0) checkActive()
                             if (line.isEmpty()) return@forEach
                             val parts = line.split('\t', limit = 6)
                             if (parts.size < 5 || parts.size <= column) return@forEach

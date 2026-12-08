@@ -101,7 +101,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     implementation("androidx.datastore:datastore-preferences:1.3.0")
     implementation("androidx.graphics:graphics-path:1.1.0")
-    implementation(group = "", name = "quickjs-android-0.9.2-16kb", ext = "aar")
+    // Legacy engine is an Android test oracle only; production has no QuickJS runtime.
+    androidTestImplementation(group = "", name = "quickjs-android-0.9.2-16kb", ext = "aar")
 
     implementation("top.yukonga.miuix.kmp:miuix-ui:0.9.5-rc04")
     implementation("top.yukonga.miuix.kmp:miuix-glass:0.9.5-rc04")
@@ -120,4 +121,40 @@ dependencies {
     // Real JSON for JVM protocol simulations; Android uses its platform org.json implementation.
     testImplementation("org.json:json:20240303")
     testImplementation("androidx.navigationevent:navigationevent-compose:1.2.0")
+}
+// Reproducibly derive native data from the pinned, locally bundled MIT pinyin-pro data.
+// Node is a BUILD-TIME tool only; the installed app executes Kotlin, never JavaScript.
+val generatedPinyinAssets = layout.buildDirectory.dir("generated/pinyin-assets")
+val generatedPinyinGolden = layout.buildDirectory.file("generated/pinyin-golden.tsv")
+val generateKotlinPinyin by tasks.registering(Exec::class) {
+    workingDir(rootProject.projectDir)
+    commandLine("node", rootProject.file("tools/pinyin-data.mjs").absolutePath,
+        "--output", generatedPinyinAssets.get().file("kotlin_pinyin.tsv").asFile.absolutePath,
+        "--golden", generatedPinyinGolden.get().asFile.absolutePath)
+    inputs.files(rootProject.file("tools/pinyin-data.mjs"),
+        file("src/main/assets/pinyin-pro.js"), file("src/main/assets/zi_weights.json.deflate"))
+    outputs.dir(generatedPinyinAssets)
+    outputs.file(generatedPinyinGolden)
+}
+// Android asset SourceDirectorySet has no include/exclude API. Keep source inputs
+// untouched and copy the selected assets to separate generated main/test trees.
+val productionAssets = layout.buildDirectory.dir("generated/production-assets")
+val legacyTestAssets = layout.buildDirectory.dir("generated/legacy-test-assets")
+val prepareProductionAssets = tasks.register<Sync>("prepareProductionAssets") {
+    from("src/main/assets") { exclude("pinyin-pro.js", "dict_engine.js") }
+    into(productionAssets)
+}
+val prepareLegacyTestAssets = tasks.register<Sync>("prepareLegacyTestAssets") {
+    from("src/main/assets") { include("pinyin-pro.js", "dict_engine.js") }
+    into(legacyTestAssets)
+}
+android.sourceSets.getByName("main").assets.setSrcDirs(listOf(productionAssets.get().asFile, generatedPinyinAssets.get().asFile))
+android.sourceSets.getByName("androidTest").assets.srcDir(legacyTestAssets.get().asFile)
+tasks.named("preBuild").configure { dependsOn(prepareProductionAssets, prepareLegacyTestAssets) }
+tasks.named("preBuild").configure { dependsOn(generateKotlinPinyin) }
+tasks.withType<Test>().configureEach {
+    dependsOn(generateKotlinPinyin)
+    systemProperty("dictsbox.pinyinAsset", generatedPinyinAssets.get().file("kotlin_pinyin.tsv").asFile.absolutePath)
+    systemProperty("dictsbox.pinyinGolden", generatedPinyinGolden.get().asFile.absolutePath)
+    systemProperty("dictsbox.pinyin.golden", generatedPinyinGolden.get().asFile.absolutePath)
 }
