@@ -76,7 +76,7 @@
 
 ## 构建
 
-环境要求：JDK 21、Android SDK Platform 37.2、Build-Tools 37.0.0。在项目根目录创建 `local.properties` 并配置 `sdk.dir`。
+环境要求：JDK 21、Node.js 24（仅使用内置模块、无须 npm）、Android SDK Platform 37.2、Build-Tools 37.0.0。在项目根目录创建 `local.properties` 并配置 `sdk.dir`。Node 用于从仓库固定的 pinyin-pro bundle 生成 Kotlin 拼音数据及 oracle；生产 APK 不运行 JavaScript。
 
 ```bash
 ./gradlew :app:assembleDebug
