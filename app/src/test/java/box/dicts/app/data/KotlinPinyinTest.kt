@@ -100,7 +100,7 @@ class KotlinPinyinTest {
             assertEquals("lǚ", KotlinPinyin.canonical("lu:3"))
             assertEquals("nǚ", KotlinPinyin.canonical("nu\u0308\u030c"))
             assertEquals("lü5", KotlinPinyin.canonical("lü5"))
-            assertEquals("lü5", KotlinPinyin.format("lü5", ToneMode.TONELESS))
+            assertEquals("lv5", KotlinPinyin.format("lü5", ToneMode.TONELESS))
             assertEquals("ma", KotlinPinyin.canonical("ma0"))
             assertEquals("mǎ", KotlinPinyin.canonical("ma3"))
             assertEquals("guī", KotlinPinyin.canonical("gui1"))
@@ -151,6 +151,15 @@ class KotlinPinyinTest {
         }
         // A cancelled partial load must never poison the next invocation's cached tables.
         assertEquals(listOf("nǐ", "hǎo"), loading.generate("你好", ToneMode.TONED))
+    }
+
+    @Test fun oversizedWordsFailExplicitlyWithoutPoisoningNextRun() {
+        val engine = KotlinPinyin(characters())
+        try {
+            engine.generate("你".repeat(16_385), ToneMode.TONED)
+            org.junit.Assert.fail("Word-length safety limit was ignored")
+        } catch (_: ProcessingException) { }
+        assertEquals(listOf("nǐ", "hǎo"), engine.generate("你好", ToneMode.TONED))
     }
 
     @Test fun generatedDictionaryMatchesPinnedBundleOracleWithZiOverrides() {

@@ -21,7 +21,7 @@ class AuxTables(context: Context) {
 
     @Synchronized
     fun json(type: AuxType, checkActive: () -> Unit = {}): String {
-        loadIfNeeded(type)
+        loadIfNeeded(type, checkActive)
         cachedJson?.let { return it }
         val sb = StringBuilder(cachedTable.size * 18)
         sb.append('{')

@@ -490,7 +490,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
     ): JSONObject {
         val table = if (options.mode == ProcessMode.PINYIN_ONLY || options.mode == ProcessMode.AUX_STRIP) {
             emptyMap()
-        } else auxTables.map(options.auxType)
+        } else auxTables.map(options.auxType, checkActive)
         val session = KotlinDictionarySession(options, table, pinyin, checkActive)
         session.zipOutputCoordinates = zipEntryName != null
         val decoder = Charset.forName(options.inputEncoding.engineValue).newDecoder()

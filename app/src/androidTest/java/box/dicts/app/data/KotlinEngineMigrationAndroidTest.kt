@@ -172,6 +172,18 @@ class KotlinEngineMigrationAndroidTest {
         } finally { native.close(); source.delete(); zip.delete() }
     }
 
+    @Test fun auxiliaryTableLoadCancellationIsRetryable() {
+        val tables = AuxTables(context)
+        var checks = 0
+        try {
+            tables.map(AuxType.KIRAKIRA) { if (++checks == 2) throw CancellationException("test cancellation") }
+            fail("Aux table inflation ignored cancellation")
+        } catch (_: CancellationException) { }
+        val retried = tables.map(AuxType.KIRAKIRA)
+        assertTrue(retried.isNotEmpty())
+        assertTrue(retried.containsKey("你"))
+    }
+
     @Test fun cancellationDoesNotPublishPartialOutputAndNextRunIsClean() = runBlocking {
         val native = KotlinProcessingEngine(context)
         val source = File.createTempFile("dict-cancel-", ".txt", context.cacheDir)
