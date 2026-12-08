@@ -507,7 +507,7 @@ class ParallelDownloadTest {
             assertEquals(4, server.requests.mapNotNull { server.range(it) }.count { it.first == ParallelDownload.CHUNK_BYTES })
             assertEquals(if (failSingle) 4 else 2, server.requests.count { it.requested.get() && server.range(it) == null })
             assertEquals(if (failSingle) 6 else 4, server.waits.size) // Three range waits + switch wait + two single waits.
-            assertTrue(server.waits.all { it == 5_000L })
+            assertTrue(server.waits.all { it == 3_000L })
             assertFalse(root.listFiles().orEmpty().any { it.name.endsWith(".part") || it.name.endsWith(".json") || it.name.endsWith(".tmp") })
             assertTrue(root.listFiles().orEmpty().all { it.name.endsWith(".lock") })
             server.assertClosed()
@@ -561,7 +561,7 @@ class ParallelDownloadTest {
             assertArrayEquals(body, result.readBytes())
             assertEquals(4, server.requests.mapNotNull { server.range(it) }.count { it.first == 0L && it.last > 0L })
             assertEquals(2, server.requests.count { it.requested.get() && server.range(it) == null })
-            assertEquals(List(4) { 5_000L }, server.waits)
+            assertEquals(List(4) { 3_000L }, server.waits)
             server.assertClosed()
         }
     }
@@ -573,11 +573,11 @@ class ParallelDownloadTest {
         assertEquals(4, server.requests.mapNotNull { server.range(it) }.count { it == (0L..0L) })
         assertEquals(2, server.requests.count { it.requested.get() && server.range(it) == null })
         assertTrue(server.workers.isEmpty())
-        assertEquals(List(4) { 5_000L }, server.waits)
+        assertEquals(List(4) { 3_000L }, server.waits)
         server.assertClosed()
     }
 
-    @Test fun singleStreamHasTwoRetriesAndEveryRetryWaitsFiveSeconds() {
+    @Test fun singleStreamHasTwoRetriesAndEveryRetryWaitsThreeSeconds() {
         var attempts = 0
         val waits = mutableListOf<Long>()
         val failure = assertThrows(DownloadRetry.Exhausted::class.java) {
@@ -587,20 +587,20 @@ class ParallelDownloadTest {
         }
         assertEquals(3, attempts)
         assertEquals(2, failure.retries)
-        assertEquals(listOf(5_000L, 5_000L), waits)
+        assertEquals(listOf(3_000L, 3_000L), waits)
     }
 
     @Test fun retryCountdownReportsEachSecondAndClearsWhenTheWaitEnds() {
         val countdown = mutableListOf<Int?>()
         var nanos = 0L
         DownloadRetry.waitForRetry({}, { milliseconds, active ->
-            assertEquals(5_000L, milliseconds)
+            assertEquals(3_000L, milliseconds)
             for (elapsed in 0L..milliseconds step 100L) {
                 nanos = elapsed * 1_000_000L
                 active()
             }
         }, nanoTime = { nanos }) { countdown += it }
-        assertEquals(listOf(5, 4, 3, 2, 1, null), countdown)
+        assertEquals(listOf(3, 2, 1, null), countdown)
     }
 
     @Test fun cancellationInsideRetryWaitNeverStartsTheNextAttempt() {
@@ -609,7 +609,7 @@ class ParallelDownloadTest {
         val countdown = mutableListOf<Pair<Int, Int?>>()
         assertThrows(CancellationException::class.java) {
             DownloadRetry.run({ if (cancelled) throw CancellationException() }, wait = { milliseconds, active ->
-                assertEquals(5_000L, milliseconds)
+                assertEquals(3_000L, milliseconds)
                 cancelled = true
                 active()
             }, onRetryCountdown = { attempt, seconds ->
@@ -617,7 +617,7 @@ class ParallelDownloadTest {
             }) { attempts++; throw DownloadRetry.NetworkFailure("下载中断") }
         }
         assertEquals(1, attempts)
-        assertEquals(listOf(1 to 5, 1 to null), countdown)
+        assertEquals(listOf(1 to 3, 1 to null), countdown)
     }
 
     @Test fun cancellationDuringFallbackWaitDoesNotOpenASingleStream() {
@@ -669,6 +669,30 @@ class ParallelDownloadTest {
             assertFalse(root.listFiles().orEmpty().any { it.name.endsWith(".part") || it.name.endsWith(".json") || it.name.endsWith(".tmp") })
             assertTrue(root.listFiles().orEmpty().all { it.name.endsWith(".lock") })
         }
+    }
+
+    @Test fun singleStreamSuccessClearsAnOlderCancelledRangeCheckpointOnlyForItsKey() {
+        val root = temporary.newFolder()
+        pauseWithOneCompletedBlock(root)
+        val otherKey = DownloadCheckpoint.hash("other-task")
+        val unrelated = File(root, "$otherKey.part").apply { writeText("keep paused other task") }
+        val bytes = "complete single-stream body".toByteArray()
+        val client = GitHubCloudClient().apply {
+            resumeDirectory = root; resumeNamespace = "stable-task"
+            connectionFactory = { url -> object : HttpURLConnection(url) {
+                override fun connect() {}
+                override fun disconnect() {}
+                override fun usingProxy() = false
+                override fun getResponseCode() = 200
+                override fun getContentLengthLong() = bytes.size.toLong()
+                override fun getContentType() = "application/octet-stream"
+                override fun getInputStream(): InputStream = ByteArrayInputStream(bytes)
+            } }
+        }
+        assertArrayEquals(bytes, client.downloadUrl("https://example.com/data", target()).readBytes())
+        val key = DownloadCheckpoint.hash("stable-task\nhttps://example.com/data")
+        assertFalse(File(root, "$key.part").exists()); assertFalse(File(root, "$key.json").exists())
+        assertEquals("keep paused other task", unrelated.readText())
     }
 
     @Test fun stalePayloadCleanupNeverDeletesAnActiveCheckpointOrAnotherKey() {

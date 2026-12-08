@@ -26,7 +26,7 @@ internal object DownloadRetry {
     // Retry counts exclude the initial attempt: four range attempts, then three single-stream attempts.
     const val MAX_RETRIES = 3
     const val SINGLE_RETRIES = 2
-    const val RETRY_DELAY_MILLIS = 5_000L
+    const val RETRY_DELAY_MILLIS = 3_000L
     class NetworkFailure(message: String) : IOException(message)
     class Exhausted(val reason: String, val retries: Int) : IOException("下载网络重试耗尽")
 
@@ -132,7 +132,7 @@ internal object DownloadRetry {
 /** App-owned, JDK-only checkpoint. Data is synced before atomically publishing a completed block hash. */
 internal class DownloadCheckpoint private constructor(
     private val root: Path, private val key: String, private val identity: String,
-    private val size: Long, private val etag: String?,
+    private val size: Long, private val etag: String?, private val namespace: String,
 ) : AutoCloseable {
     private val blockCount = ((size - 1) / ParallelDownload.CHUNK_BYTES + 1).toInt()
     private val blocks = Array(blockCount) { "" }
@@ -174,6 +174,7 @@ internal class DownloadCheckpoint private constructor(
         val json = JSONObject().put("schema", 1).put("identity", identity).put("size", size)
             .put("chunkBytes", ParallelDownload.CHUNK_BYTES).put("etag", etag.orEmpty())
             .put("blocks", JSONArray().apply { blocks.forEach { put(it) } })
+        if (namespace.isNotEmpty()) json.put("namespace", hash(namespace))
         FileOutputStream(owned("$key.tmp").toFile()).use { output ->
             output.write(json.toString().toByteArray(Charsets.UTF_8))
             output.fd.sync()
@@ -300,12 +301,12 @@ internal class DownloadCheckpoint private constructor(
             }
         }
 
-        fun open(directory: File, key: String, identity: String, size: Long, etag: String?, check: () -> Unit): DownloadCheckpoint {
+        fun open(directory: File, key: String, identity: String, size: Long, etag: String?, check: () -> Unit, namespace: String = ""): DownloadCheckpoint {
             require(key.matches(Regex("[0-9a-f]{64}")) && size in 1..CloudChecks.MAX_DOWNLOAD_BYTES)
             val requested = directory.toPath().toAbsolutePath().normalize()
             if (Files.isSymbolicLink(requested)) throw CloudException("下载断点目录不能是符号链接")
             Files.createDirectories(requested)
-            val checkpoint = DownloadCheckpoint(requested.toRealPath(), key, identity, size, etag)
+            val checkpoint = DownloadCheckpoint(requested.toRealPath(), key, identity, size, etag, namespace)
             try { checkpoint.load(check); return checkpoint }
             catch (error: Exception) {
                 if (error !is CancellationException) runCatching { checkpoint.discard() }
