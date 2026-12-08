@@ -356,6 +356,7 @@ fun AmbiguityDetailScreen(
                                 last = index == shown.lastIndex,
                                 replaceMode = replaceMode,
                                 alignFlypy = alignFlypy,
+                                auxiliarySeparator = auxiliarySeparator,
                                 onLongPress = { replaceMode = true },
                                 onReplaceReading = { line, index, reading, replacementValue, expectedValue, expectedWord ->
                                     val updated = onReplaceReading(line, index, reading, replacementValue, expectedValue, expectedWord)
@@ -592,6 +593,7 @@ private fun DetailEntryRow(
     last: Boolean,
     replaceMode: Boolean,
     alignFlypy: Boolean,
+    auxiliarySeparator: String,
     onLongPress: () -> Unit,
     onReplaceReading: suspend (line: Int, syllableIndex: Int, reading: String, replacementValue: String?, expectedValue: String?, expectedWord: String?) -> Boolean,
     modifier: Modifier = Modifier,

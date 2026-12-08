@@ -51,7 +51,9 @@ class DetailUiStateTest {
     @Test fun auxiliaryCodesAreRemovedWithoutChangingPinyinOrInvalidSuffixes() {
         val input = "zhōu;kk sì;oe wǎn;oe bù;ab zhǐ;bl pèng;uy dào;gd chá;cm"
         assertEquals("zhōu sì wǎn bù zhǐ pèng dào chá", stripAuxiliaryCodesFromPinyin(input, ";"))
-        assertEquals("zhou:ab,cd si:xy", stripAuxiliaryCodesFromPinyin("zhou:ab,cd si:xy", ":"))
+        val custom = "zhou:ab,cd si:xy"
+        assertEquals("zhou si", stripAuxiliaryCodesFromPinyin(custom, ":"))
+        assertEquals(custom, stripAuxiliaryCodesFromPinyin(custom, ";"))
         assertEquals("zhou;bad si;xy-z", stripAuxiliaryCodesFromPinyin("zhou;bad si;xy-z", ";"))
         assertEquals(input, stripAuxiliaryCodesFromPinyin(input, ""))
     }
