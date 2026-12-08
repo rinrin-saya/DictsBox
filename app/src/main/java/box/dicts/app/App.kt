@@ -553,6 +553,7 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                 group = group,
                                                 isActive = detailVisible,
                                                 alignFlypy = state.files.firstOrNull { it.id == group.fileId }?.specialFormat?.alignFlypy == true,
+                                                auxiliarySeparator = state.files.firstOrNull { it.id == group.fileId }?.specialFormat?.auxiliarySeparator ?: state.auxSeparator,
                                                 onBack = { detailFileId = null },
                                                 onLoadPage = viewModel::readAmbiguousPage,
                                                 onReplaceReading = { line, index, reading, replacementValue, expectedValue, expectedWord ->

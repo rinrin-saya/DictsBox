@@ -65,6 +65,7 @@ import box.dicts.app.data.AmbiguousFileGroup
 import box.dicts.app.data.AmbiguousDetailPage
 import box.dicts.app.data.withReadingOverrides
 import box.dicts.app.data.replacementLabel
+import box.dicts.app.data.stripAuxiliaryCodesFromPinyin
 import kotlinx.coroutines.CancellationException
 import box.dicts.app.ui.components.DictTopBar
 import box.dicts.app.ui.components.LocalDictTopBarScrollBehavior
@@ -102,6 +103,7 @@ fun AmbiguityDetailScreen(
     /** 替换模式点读音时调用：把该读音写回输出文件对应行。返回是否成功。 */
     onReplaceReading: suspend (line: Int, syllableIndex: Int, reading: String, replacementValue: String?, expectedValue: String?, expectedWord: String?) -> Boolean,
     alignFlypy: Boolean = false,
+    auxiliarySeparator: String = "",
     modifier: Modifier = Modifier,
 ) {
     // 长按卡片进入替换模式：此时点读音是替换，而不是复制。
@@ -674,7 +676,8 @@ private fun DetailEntryRow(
             )
         }
         if (!alignFlypy) {
-            if (entry.pinyin.isNotBlank()) {
+            val displayPinyin = stripAuxiliaryCodesFromPinyin(entry.pinyin, auxiliarySeparator)
+            if (displayPinyin.isNotBlank()) {
                 val replaced = entry.readings.filter { it.replacementLabel != null }
                 val replacementSuffix = if (replaced.isEmpty()) "" else " · " +
                     replaced.joinToString("、") { reading ->
@@ -682,8 +685,8 @@ private fun DetailEntryRow(
                         else reading.character + "[" + (reading.index + 1) + "] " + reading.replacementLabel.orEmpty()
                     }
                 CopyableReading(
-                    value = entry.pinyin,
-                    label = "当前读音：" + entry.pinyin + replacementSuffix,
+                    value = displayPinyin,
+                    label = "当前读音：" + displayPinyin + replacementSuffix,
                     modifier = Modifier.padding(start = 16.dp),
                 )
             } else {
