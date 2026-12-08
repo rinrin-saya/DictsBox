@@ -8,7 +8,7 @@ import org.junit.Test
 
 class SessionZipTargetTest {
     @Test fun acceptsCurrentAndLegacySessionVersions() {
-        assertEquals(3, SESSION_FORMAT_VERSION)
+        assertEquals(4, SESSION_FORMAT_VERSION)
         for (version in 1..SESSION_FORMAT_VERSION) assertTrue(isSupportedSessionVersion(version))
     }
 

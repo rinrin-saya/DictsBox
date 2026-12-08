@@ -107,6 +107,9 @@ enum class ExportConflictMode(val label: String) {
     RENAME("不覆盖，自动加序号"),
 }
 
+internal fun exportConflictMode(requested: ExportConflictMode, hasReferencedOutputs: Boolean): ExportConflictMode =
+    if (hasReferencedOutputs && requested == ExportConflictMode.OVERWRITE) ExportConflictMode.RENAME else requested
+
 enum class MultiFileExportMode(val label: String) {
     ASK("每次询问"),
     FILE("文件"),
@@ -143,10 +146,62 @@ data class SourceDirectoryLocation(
     val localDirectoryPath: String? = null,
 )
 
+internal data class OutputIdentity(val ownerFileId: String, val outputIndex: Int)
+
+internal fun parseOutputIdentity(value: String): OutputIdentity? {
+    val match = Regex("^([A-Za-z0-9-]+):([0-9]{1,4})(?:-[A-Za-z0-9-]+)?$").matchEntire(value) ?: return null
+    return OutputIdentity(match.groupValues[1], match.groupValues[2].toInt())
+}
+
+data class ExternalOutputReceipt(
+    val outputId: String,
+    val revision: Long,
+    val uri: String? = null,
+    val localPath: String? = null,
+    val archiveEntry: String? = null,
+    val grantUri: String? = null,
+    val displayName: String,
+    val sizeBytes: Long,
+    val sha256: String,
+) {
+    fun isValid(): Boolean = parseOutputIdentity(outputId) != null && revision >= 0L &&
+        ((uri != null) xor (localPath != null)) && (uri == null || uri.startsWith("content://")) &&
+        (grantUri == null || grantUri.startsWith("content://")) && (localPath == null || File(localPath).isAbsolute) &&
+        (archiveEntry == null || (archiveEntry.isNotBlank() && !archiveEntry.startsWith('/') && archiveEntry.indexOf(92.toChar()) < 0 &&
+            archiveEntry.split('/').none { it == ".." || it.isBlank() })) &&
+        displayName.isNotBlank() && sizeBytes >= 0L && sha256.matches(Regex("[0-9a-f]{64}"))
+
+    fun toJsonObject(): JSONObject = JSONObject()
+        .put("outputId", outputId).put("revision", revision)
+        .put("uri", uri ?: JSONObject.NULL).put("localPath", localPath ?: JSONObject.NULL)
+        .put("archiveEntry", archiveEntry ?: JSONObject.NULL).put("grantUri", grantUri ?: JSONObject.NULL)
+        .put("displayName", displayName).put("sizeBytes", sizeBytes).put("sha256", sha256)
+
+    companion object {
+        fun fromJsonObject(json: JSONObject?): ExternalOutputReceipt? {
+            if (json == null) return null
+            fun optional(key: String): String? = if (json.isNull(key)) null else
+                json.optString(key).takeUnless { it.isBlank() || it == "null" }
+            return ExternalOutputReceipt(
+                outputId = json.optString("outputId"), revision = json.optLong("revision", -1L),
+                uri = optional("uri"), localPath = optional("localPath"), archiveEntry = optional("archiveEntry"),
+                grantUri = optional("grantUri"), displayName = json.optString("displayName"),
+                sizeBytes = json.optLong("sizeBytes", -1L), sha256 = json.optString("sha256"),
+            ).takeIf { it.isValid() }
+        }
+    }
+}
+
+internal fun ExternalOutputReceipt.matches(id: String, revision: Long): Boolean =
+    isValid() && outputId == id && this.revision == revision
+
 data class ExportEntry(
     val name: String,
     val file: File,
     val sourceDirectory: SourceDirectoryLocation? = null,
+    val outputId: String? = null,
+    val revision: Long = 0L,
+    val receipt: ExternalOutputReceipt? = null,
 )
 
 data class ExportPayload(
@@ -170,6 +225,10 @@ data class AmbiguousReading(
     val replacementValues: Map<String, String> = emptyMap(),
     /** Alternatives the configured encoding cannot distinguish or emit. */
     val unavailableOthers: List<String> = emptyList(),
+    /** 与原始明细相比的有效替换读音；由成功写回的 override 派生，不写入明细文件。 */
+    val replacedWith: String? = null,
+    /** 原始刷写读音，用于显示“原音→最新替换音”；仅由成功替换记录投影。 */
+    val replacedFrom: String? = null,
 )
 
 internal data class ZipDetailTarget(val ownerFileId: String, val entryNumber: Int)
@@ -222,6 +281,34 @@ data class AmbiguousEntry(
     val word: String = "",
     val zipTarget: ZipEntryPatchTarget? = null,
 )
+
+/** 从原始明细投影已确认的最新替换；保留当前采用值以支持再次替换及安全校验。 */
+internal fun List<AmbiguousEntry>.withReadingOverrides(
+    overrides: Map<String, String>,
+    alignFlypy: Boolean = false,
+): List<AmbiguousEntry> {
+    if (overrides.isEmpty()) return this
+    return map { entry ->
+        val pinyinParts = entry.pinyin.split(' ').toMutableList()
+        var pinyinChanged = false
+        val readings = entry.readings.map readingLoop@{ reading ->
+            val selected = overrides["${entry.line}:${reading.index}"] ?: return@readingLoop reading
+            if (selected == reading.used) return@readingLoop reading
+            if (reading.index in pinyinParts.indices) {
+                pinyinParts[reading.index] = if (alignFlypy) selected else reading.replacementValues[selected] ?: selected
+                pinyinChanged = true
+            }
+            val alternatives = (reading.others + reading.used)
+                .filter { it.isNotBlank() && it != selected }
+                .distinct()
+            reading.copy(used = selected, others = alternatives, replacedWith = selected, replacedFrom = reading.used)
+        }
+        entry.copy(readings = readings, pinyin = if (pinyinChanged) pinyinParts.joinToString(" ") else entry.pinyin)
+    }
+}
+
+internal val AmbiguousReading.replacementLabel: String?
+    get() = replacedFrom?.let { before -> replacedWith?.let { after -> "$before→$after" } }
 
 data class AmbiguousFileSummary(
     val fileId: String,
@@ -278,6 +365,9 @@ data class ProcessOutput(
     val file: File,
     val sizeBytes: Long = file.length(),
     val result: ProcessResult,
+    val outputId: String = "",
+    val revision: Long = 0L,
+    val receipt: ExternalOutputReceipt? = null,
 )
 
 data class ProcessOutcome(
@@ -371,6 +461,8 @@ data class DictUiState(
     val currentFileId: String? = null,
     val processing: Boolean = false,
     val estimatedSeconds: Int = 0,
+    /** 剩余时间估算的单调时钟锚点；0 表示尚无估算。 */
+    val estimateUpdatedAt: Long = 0L,
     val processingFile: String? = null,
     val progress: Float = 0f,
     val hasResult: Boolean = false,
@@ -404,7 +496,13 @@ data class DictFile(
     val importedAt: Long = 0L,
     /** SAF 目录授权与原文件父目录，供处理后回写到来源文件夹。 */
     val sourceDirectory: SourceDirectoryLocation? = null,
+    /** 用户主动取消时刻；0 表示旧记录或未知，不用其他文件时间冒充。 */
+    val cancelledAt: Long = 0L,
 )
+
+/** 列表展示取消时刻或处理完成时刻；不改变原有文件排序依据。 */
+internal val DictFile.displayTimeMillis: Long?
+    get() = (if (status == FileStatus.CANCELLED) cancelledAt else processedAt).takeIf { it > 0L }
 
 enum class FileStatus(val label: String, val highlighted: Boolean) {
     PINYIN_AUX_DONE("拼辅", true),

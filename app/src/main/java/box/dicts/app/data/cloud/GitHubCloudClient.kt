@@ -664,7 +664,7 @@ class GitHubCloudClient(
                                 val rangeSupported = !singleStreamOnly && connection.getHeaderField("Accept-Ranges").orEmpty().trim().equals("bytes", true) &&
                                     ParallelDownload.canTransfer(length, etag, expectedSha != null || expectedBlob != null)
                                 resumeDirectory?.takeIf { rangeSupported }?.let { directory ->
-                                    checkpoint = DownloadCheckpoint.open(directory, key, identity, length, etag, checkCancelled)
+                                    checkpoint = DownloadCheckpoint.open(directory, key, identity, length, etag, checkCancelled, namespace = resumeNamespace)
                                     staged = checkpoint!!.file.toPath()
                                 }
                                 val required = expectedSize.takeIf { it > 0 } ?: length
@@ -751,7 +751,11 @@ class GitHubCloudClient(
             // Publication is OUTSIDE all retries; never replace an existing target or replay an uncertain write.
             Files.move(staged, target)
             published = true
-            try { checkpoint?.discard() }
+            try {
+                val current = checkpoint
+                if (current != null) current.discard()
+                else resumeDirectory?.let { DownloadCheckpoint.discardExisting(it, key) }
+            }
             catch (_: IOException) { throw CloudException("下载数据已完整暂存，但断点记录清理失败；未继续写入目标目录") }
             onProgress("下载完成")
             return target.toFile()
