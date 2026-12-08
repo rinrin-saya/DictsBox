@@ -7,12 +7,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
-import java.io.DataOutputStream
 import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.InputStream
@@ -22,8 +20,6 @@ import java.io.OutputStreamWriter
 import java.io.Reader
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
-import java.util.zip.Inflater
-import java.util.zip.InflaterInputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -204,7 +200,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                     }
                     try {
                         checkActive()
-                        val activePinyin = ensureLoaded()
+                        val activePinyin = ensureLoaded(checkActive)
                         checkActive()
                         val outcome = if (file.name.endsWith(".zip", ignoreCase = true)) {
                             processZip(activePinyin, file, options, started, onProgress, checkActive)
@@ -240,7 +236,8 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         mutex.withLock {
             coroutineContext.ensureActive()
             if (closed.get()) throw ProcessingException("处理引擎已关闭")
-            val result = KotlinDictionarySession.detectColumns(example, pinyinSeparator, auxiliarySeparator, alignFlypy, ensureLoaded())
+            val activeContext = coroutineContext
+            val result = KotlinDictionarySession.detectColumns(example, pinyinSeparator, auxiliarySeparator, alignFlypy, ensureLoaded { activeContext.ensureActive() })
             coroutineContext.ensureActive()
             result
         }
@@ -249,7 +246,8 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
     suspend fun prewarm() = withContext(dispatcher) {
         mutex.withLock {
             coroutineContext.ensureActive()
-            if (!closed.get()) ensureLoaded()
+            val activeContext = coroutineContext
+            if (!closed.get()) ensureLoaded { activeContext.ensureActive() }
         }
     }
 
@@ -260,7 +258,15 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         }
     }
 
-    private fun ensureLoaded(): KotlinPinyin = pinyin ?: KotlinPinyin(appContext).also { pinyin = it }
+    private fun ensureLoaded(checkActive: () -> Unit = {}): KotlinPinyin {
+        checkActive()
+        pinyin?.let { return it }
+        return KotlinPinyin(appContext).also { candidate ->
+            candidate.prewarm(checkActive)
+            checkActive()
+            pinyin = candidate
+        }
+    }
 
     private fun validateOptions(options: ProcessOptions) {
         if (options.wordColumn !in 1..128 || options.pinyinColumn !in 1..128 || options.wordColumn == options.pinyinColumn) {

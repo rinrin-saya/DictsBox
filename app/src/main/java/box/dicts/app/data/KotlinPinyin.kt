@@ -34,10 +34,10 @@ import java.util.Locale
  * SOFTWARE.
  */
 internal class KotlinPinyin private constructor(private val source: Source) {
-    private fun interface Source { fun load(): Tables }
+    private fun interface Source { fun load(checkActive: () -> Unit): Tables }
 
-    constructor(context: Context) : this(Source {
-        context.applicationContext.assets.open(DATA_ASSET).use(::readTables)
+    constructor(context: Context) : this(Source { checkActive ->
+        context.applicationContext.assets.open(DATA_ASSET).use { readTables(it, checkActive) }
     })
 
     /** Pure JVM seam: no Android assets or Android method calls are required. */
@@ -45,14 +45,27 @@ internal class KotlinPinyin private constructor(private val source: Source) {
         readingTable: Map<String, List<String>>,
         ziWeights: Map<String, Map<String, Double>> = emptyMap(),
         phraseReadings: Map<String, List<String>> = emptyMap(),
-    ) : this(Source { tablesFromMaps(readingTable, ziWeights, phraseReadings) })
-
-    /** Test/build-time parity seam; the caller owns where the input comes from. */
-    internal constructor(openAsset: () -> InputStream) : this(Source {
-        openAsset().use(::readTables)
+    ) : this(Source { checkActive ->
+        checkActive()
+        tablesFromMaps(readingTable, ziWeights, phraseReadings).also { checkActive() }
     })
 
-    private val tables by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { source.load() }
+    /** Test/build-time parity seam; the caller owns where the input comes from. */
+    internal constructor(openAsset: () -> InputStream) : this(Source { checkActive ->
+        openAsset().use { readTables(it, checkActive) }
+    })
+
+    @Volatile private var loadedTables: Tables? = null
+    private val loadLock = Any()
+    private val tables: Tables get() = loadTables()
+
+    private fun loadTables(checkActive: () -> Unit = {}): Tables {
+        checkActive()
+        loadedTables?.let { return it }
+        return synchronized(loadLock) {
+            loadedTables ?: source.load(checkActive).also { checkActive(); loadedTables = it }
+        }
+    }
     private data class CachedWord(val syllables: List<String>?)
     private val words = object : LinkedHashMap<String, CachedWord>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedWord>?): Boolean = size > WORD_CACHE_LIMIT
@@ -61,17 +74,22 @@ internal class KotlinPinyin private constructor(private val source: Source) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean = size > READING_CACHE_LIMIT
     }
 
-    fun prewarm() { tables }
+    fun prewarm(checkActive: () -> Unit = {}) { loadTables(checkActive) }
 
-    fun generate(word: String, tone: ToneMode): List<String>? {
+    fun generate(word: String, tone: ToneMode, checkActive: () -> Unit = {}): List<String>? {
+        checkActive()
+        require(word.length <= 256 * 1024) { "Pinyin input exceeds the line character budget" }
         val cacheable = word.length <= MAX_CACHED_WORD_CHARS
         val cached = if (cacheable) synchronized(words) { words[word] } else null
         val syllables = if (cached != null) cached.syllables else {
-            generateCanonical(word).also { result ->
+            generateCanonical(word, checkActive).also { result ->
                 if (cacheable) synchronized(words) { words[word] = CachedWord(result) }
             }
         }
-        return syllables?.map { format(it, tone) }
+        return syllables?.mapIndexed { index, reading ->
+            if (index % 128 == 0) checkActive()
+            format(reading, tone)
+        }
     }
 
     /** zi canonical order first, followed by the bundle's ordered all-readings. */
@@ -96,22 +114,30 @@ internal class KotlinPinyin private constructor(private val source: Source) {
     fun isPolyphonic(character: String): Boolean =
         singleCodePoint(character)?.let { (tables.weights[it]?.originalCount ?: 0) >= 2 } ?: false
 
-    private fun generateCanonical(word: String): List<String>? {
+    private fun generateCanonical(word: String, checkActive: () -> Unit): List<String>? {
         val chars = word.codePoints().toArray()
         if (chars.isEmpty()) return emptyList()
-        val data = tables
+        val data = loadTables(checkActive)
         val output = arrayOfNulls<String>(chars.size)
-        var match = tokenize(chars, data)
+        var match = tokenize(chars, data, checkActive)
         while (match != null) {
+            checkActive()
             val current = match
             current.phrase.readings.forEachIndexed { offset, reading -> output[current.start + offset] = reading }
             match = current.next
         }
-        val raw = chars.indices.map { index -> output[index] ?: contextualReading(chars, index, data) }
+        val raw = chars.indices.map { index ->
+            if (index % 128 == 0) checkActive()
+            output[index] ?: contextualReading(chars, index, data)
+        }
         // Validate the unweighted result first, matching generateSyllables in the
         // old engine. A zi entry must not silently add coverage the bundle lacked.
-        if (raw.any { !validSyllable(it) }) return null
+        for (index in raw.indices) {
+            if (index % 128 == 0) checkActive()
+            if (!validSyllable(raw[index])) return null
+        }
         return raw.mapIndexed { index, reading ->
+            if (index % 128 == 0) checkActive()
             val weighted = data.weights[chars[index]]
             if (weighted != null && weighted.originalCount >= 2) weighted.best ?: reading else reading
         }
@@ -161,7 +187,7 @@ internal class KotlinPinyin private constructor(private val source: Source) {
      * Ending positions are scanned right-to-left and same-end phrases from
      * shortest to longest, matching the reverse order of the upstream AC hits.
      */
-    private fun tokenize(chars: IntArray, data: Tables): Match? {
+    private fun tokenize(chars: IntArray, data: Tables, checkActive: () -> Unit): Match? {
         val scores = arrayOfNulls<Score>(chars.size + 1)
         scores[chars.size] = Score(1.0, 0, null)
         fun offer(index: Int, probability: Double, decimal: Int, matches: Match?) {
@@ -175,6 +201,7 @@ internal class KotlinPinyin private constructor(private val source: Source) {
             }
         }
         for (end in chars.lastIndex downTo 0) {
+            if (end % 128 == 0) checkActive()
             val suffix = checkNotNull(scores[end + 1])
             var node = data.reversePhrases
             for (start in end downTo maxOf(0, end - data.maxPhraseLength + 1)) {
@@ -316,7 +343,7 @@ internal class KotlinPinyin private constructor(private val source: Source) {
             return Tables(characters, weights, root, maxLength)
         }
 
-        private fun readTables(input: InputStream): Tables {
+        private fun readTables(input: InputStream, checkActive: () -> Unit): Tables {
             val characters = LinkedHashMap<Int, List<String>>()
             val weights = LinkedHashMap<Int, LinkedHashMap<String, Double>>()
             val root = Node()
@@ -324,6 +351,7 @@ internal class KotlinPinyin private constructor(private val source: Source) {
             input.bufferedReader(Charsets.UTF_8).use { reader ->
                 require(reader.readLine() == "# KotlinPinyinData\t1") { "Missing Kotlin pinyin data; run tools/pinyin-data.mjs" }
                 reader.forEachLine { line ->
+                    checkActive()
                     if (line.isEmpty() || line.startsWith('#')) return@forEachLine
                     val fields = line.split('\t')
                     when (fields[0]) {
