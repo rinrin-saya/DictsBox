@@ -3,6 +3,7 @@ package box.dicts.app.data
 // Frozen d882a137 oracle, compiled ONLY into the instrumentation test APK.
 
 import android.content.Context
+import androidx.test.platform.app.InstrumentationRegistry
 import app.cash.quickjs.QuickJs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -321,8 +322,8 @@ class LegacyJsProcessingEngine(context: Context) : ProcessingEngine {
         val js = QuickJs.create()
         var transferred = false
         try {
-            val pinyin = appContext.assets.open("pinyin-pro.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val engine = appContext.assets.open("dict_engine.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val pinyin = InstrumentationRegistry.getInstrumentation().context.assets.open("pinyin-pro.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val engine = InstrumentationRegistry.getInstrumentation().context.assets.open("dict_engine.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
             js.evaluate(pinyin, "pinyin-pro.js")
             js.evaluate(engine, "dict_engine.js")
             val tables = LegacyMutableJsStringProvider("{}")

@@ -126,6 +126,32 @@ class KotlinPinyinTest {
         assertTrue(size("candidates") <= 4096)
     }
 
+    @Test fun longWordGenerationAndFirstLoadAreCooperativelyCancellable() {
+        val cancelled = java.util.concurrent.CancellationException("test cancellation")
+        val engine = KotlinPinyin(characters())
+        var checks = 0
+        try {
+            engine.generate("你好".repeat(10_000), ToneMode.TONED) {
+                if (++checks == 8) throw cancelled
+            }
+            org.junit.Assert.fail("Long-word generation ignored cancellation")
+        } catch (error: java.util.concurrent.CancellationException) {
+            assertTrue(error === cancelled)
+        }
+        assertEquals(listOf("nǐ", "hǎo"), engine.generate("你好", ToneMode.TONED))
+        val data = "# KotlinPinyinData\t1\nC\t你\tnǐ\nC\t好\thǎo\n".toByteArray(Charsets.UTF_8)
+        val loading = KotlinPinyin { data.inputStream() }
+        checks = 0
+        try {
+            loading.prewarm { if (++checks == 3) throw cancelled }
+            org.junit.Assert.fail("Asset loading ignored cancellation")
+        } catch (error: java.util.concurrent.CancellationException) {
+            assertTrue(error === cancelled)
+        }
+        // A cancelled partial load must never poison the next invocation's cached tables.
+        assertEquals(listOf("nǐ", "hǎo"), loading.generate("你好", ToneMode.TONED))
+    }
+
     @Test fun generatedDictionaryMatchesPinnedBundleOracleWithZiOverrides() {
         val configured = System.getProperty("dictsbox.pinyin.golden")
         val golden = if (configured != null) File(configured) else listOf(

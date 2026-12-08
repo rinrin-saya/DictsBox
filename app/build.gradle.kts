@@ -137,6 +137,11 @@ val generateKotlinPinyin by tasks.registering(Exec::class) {
     outputs.file(generatedPinyinGolden)
 }
 android.sourceSets.getByName("main").assets.srcDir(generatedPinyinAssets.get().asFile)
+android.sourceSets.getByName("main").assets.exclude("pinyin-pro.js", "dict_engine.js")
+android.sourceSets.getByName("androidTest").assets.apply {
+    srcDir("src/main/assets")
+    include("pinyin-pro.js", "dict_engine.js")
+}
 tasks.named("preBuild").configure { dependsOn(generateKotlinPinyin) }
 tasks.withType<Test>().configureEach {
     dependsOn(generateKotlinPinyin)

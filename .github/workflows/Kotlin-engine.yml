@@ -80,6 +80,9 @@ jobs:
           path = "app/build/outputs/apk/release/app-release.apk"
           with zipfile.ZipFile(path) as apk:
               assert not any("quickjs" in name.lower() and name.endswith(".so") for name in apk.namelist()), "QuickJS native runtime leaked into production"
+              assert "assets/pinyin-pro.js" not in apk.namelist(), "Legacy pinyin JS leaked into production"
+              assert "assets/dict_engine.js" not in apk.namelist(), "Legacy row JS leaked into production"
+              assert "assets/kotlin_pinyin.tsv" in apk.namelist(), "Native pinyin data missing"
               for name in apk.namelist():
                   if name.endswith(".dex"):
                       assert b"Lapp/cash/quickjs/" not in apk.read(name), "QuickJS Java runtime leaked into production"
