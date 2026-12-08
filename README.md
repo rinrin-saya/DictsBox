@@ -148,7 +148,7 @@ app/src/main/java/box/dicts/app/
 - [amzxyz/rime-wanxiang](https://github.com/amzxyz/rime-wanxiang)：万象码表与辅助码数据来源。
 - [yuanz-12/momo](https://github.com/yuanz-12/momo)：渊默辅助码表来源。
 - [rinrin-saya/kirakira](https://github.com/rinrin-saya/kirakira)：kirakira 辅助码表来源。
-- [bellard/quickjs](https://github.com/bellard/quickjs) 与 [cashapp/quickjs-java](https://github.com/cashapp/quickjs-java)：离线处理引擎与 Android 绑定。
+- [bellard/quickjs](https://github.com/bellard/quickjs) 与 [cashapp/quickjs-java](https://github.com/cashapp/quickjs-java)：旧处理引擎的 Android 差分测试 oracle，仅测试构建使用。
 
 ## 许可
 
