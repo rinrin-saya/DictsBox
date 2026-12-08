@@ -63,6 +63,8 @@ import kotlinx.coroutines.launch
 import box.dicts.app.data.AmbiguousEntry
 import box.dicts.app.data.AmbiguousFileGroup
 import box.dicts.app.data.AmbiguousDetailPage
+import box.dicts.app.data.withReadingOverrides
+import box.dicts.app.data.replacementLabel
 import kotlinx.coroutines.CancellationException
 import box.dicts.app.ui.components.DictTopBar
 import box.dicts.app.ui.components.LocalDictTopBarScrollBehavior
@@ -145,6 +147,7 @@ fun AmbiguityDetailScreen(
     var loading by remember(group.fileId, q, pageIndex) { mutableStateOf(true) }
     var loadError by remember(group.fileId, q, pageIndex) { mutableStateOf<String?>(null) }
     var refreshVersion by remember(group.fileId, q) { mutableIntStateOf(0) }
+    var previewOverrides by remember(group.fileId) { mutableStateOf(emptyMap<String, String>()) }
     LaunchedEffect(group, q, pageIndex, refreshVersion) {
         loading = true
         loadError = null
@@ -156,7 +159,7 @@ fun AmbiguityDetailScreen(
             } else {
                 val numeric = q.isNotEmpty() && q.all(Char::isDigit)
                 val exact = q.drop(1).takeIf { q.startsWith("l", true) && it.isNotEmpty() && it.all(Char::isDigit) }
-                val rows = group.entries.filter { entry ->
+                val rows = group.entries.withReadingOverrides(previewOverrides, alignFlypy).filter { entry ->
                     entry.message.contains(q, true) || entry.pinyin.contains(q, true) ||
                         entry.readings.any { reading -> reading.character.contains(q) || reading.used.contains(q, true) ||
                             reading.others.any { it.contains(q, true) } } ||
@@ -217,6 +220,38 @@ fun AmbiguityDetailScreen(
                                 Spacer(Modifier.height(16.dp))
                                 SearchField(query, { query = it }, focusRequester, alignFlypy)
                             }
+                        }
+                        if (shown.isNotEmpty() && (pageIndex > 0 || nextOffset != null)) {
+                        // 左右两侧各占一半剩余宽度，中间的页码才会真正居中。
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                if (pageIndex > 0) {
+                                    Text(
+                                        "上一页",
+                                        modifier = Modifier.clickable(enabled = !loading) { pageIndex-- },
+                                        color = MiuixTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                            Text(
+                                "第 " + (pageIndex + 1) + " 页",
+                                fontSize = 11.sp,
+                                color = MiuixTheme.colorScheme.onBackgroundVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                                val next = nextOffset
+                                if (next != null) {
+                                    Text("下一页", modifier = Modifier.clickable(enabled = !loading) {
+                                        if (pageIndex + 1 == offsets.size) offsets.add(next)
+                                        pageIndex++
+                                    }, color = MiuixTheme.colorScheme.primary)
+                                }
+                            }
+                        }
                         }
                     }
                 },
@@ -322,45 +357,16 @@ fun AmbiguityDetailScreen(
                                 onLongPress = { replaceMode = true },
                                 onReplaceReading = { line, index, reading, replacementValue, expectedValue, expectedWord ->
                                     val updated = onReplaceReading(line, index, reading, replacementValue, expectedValue, expectedWord)
-                                    if (updated) refreshVersion++
+                                    if (updated) {
+                                        if (group.summary == null) {
+                                            previewOverrides = previewOverrides + ("$line:$index" to reading)
+                                        }
+                                        refreshVersion++
+                                    }
                                     updated
                                 },
                                 modifier = Modifier.padding(horizontal = 24.dp),
                             )
-                        }
-                        if (pageIndex > 0 || nextOffset != null) {
-                            item(key = "pagination:" + group.fileId + ":" + pageIndex, contentType = "pagination") {
-                                // 左右两侧各占一半剩余宽度，中间的页码才会真正居中。
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                                        if (pageIndex > 0) {
-                                            Text(
-                                                "上一页",
-                                                modifier = Modifier.clickable { pageIndex-- },
-                                                color = MiuixTheme.colorScheme.primary,
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        "第 " + (pageIndex + 1) + " 页",
-                                        fontSize = 11.sp,
-                                        color = MiuixTheme.colorScheme.onBackgroundVariant,
-                                        textAlign = TextAlign.Center,
-                                    )
-                                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                                        val next = nextOffset
-                                        if (next != null) {
-                                            Text("下一页", modifier = Modifier.clickable {
-                                                if (pageIndex + 1 == offsets.size) offsets.add(next)
-                                                pageIndex++
-                                            }, color = MiuixTheme.colorScheme.primary)
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -381,7 +387,7 @@ fun AmbiguityDetailScreen(
                         }
                     },
                     onJumpBottom = {
-                        // 只滚到本页底部，不自动翻页：翻页交给底部「下一页」，避免滚动完立刻跳页。
+                        // 只滚到本页底部，不自动翻页：翻页交给顶栏「下一页」，避免滚动完立刻跳页。
                         scope.launch {
                             val lastIndex = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
                             val scrollable = listState.canScrollBackward || listState.canScrollForward
@@ -396,7 +402,7 @@ fun AmbiguityDetailScreen(
                     },
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        // 贴右侧、位于分页行上方；按反馈再左移 10dp、上移 5dp。
+                        // 保留原有右侧悬浮位置，不随分页行移到顶栏而改变。
                         // 额外 6dp 是 FAB 阴影绘制边距，抵消后保持圆形按钮的视觉位置不变。
                         .padding(end = 42.dp, bottom = 61.dp),
                 )
@@ -669,9 +675,15 @@ private fun DetailEntryRow(
         }
         if (!alignFlypy) {
             if (entry.pinyin.isNotBlank()) {
+                val replaced = entry.readings.filter { it.replacementLabel != null }
+                val replacementSuffix = if (replaced.isEmpty()) "" else " · " +
+                    replaced.joinToString("、") { reading ->
+                        if (replaced.size == 1) reading.replacementLabel.orEmpty()
+                        else reading.character + "[" + (reading.index + 1) + "] " + reading.replacementLabel.orEmpty()
+                    }
                 CopyableReading(
                     value = entry.pinyin,
-                    label = "当前读音：" + entry.pinyin,
+                    label = "当前读音：" + entry.pinyin + replacementSuffix,
                     modifier = Modifier.padding(start = 16.dp),
                 )
             } else {

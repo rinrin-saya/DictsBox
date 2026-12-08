@@ -283,7 +283,7 @@ private fun MiuixField(
 ) {
     SmallTitle(
         text = subtitle,
-        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        insideMargin = PaddingValues(start = 28.dp, top = 6.dp, end = 12.dp, bottom = 6.dp),
     )
     TextField(
         state = state,
