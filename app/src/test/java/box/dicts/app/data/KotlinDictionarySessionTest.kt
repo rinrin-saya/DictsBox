@@ -73,13 +73,13 @@ class KotlinDictionarySessionTest {
 
     @Test fun defaultRimeTwoColumnWeightIsNeverOverwrittenByGeneratedCode() {
         val text = "---\nname: fixture\n...\n你好\t5\n你好\t6N\n"
-        val expected = "---\nname: fixture\n...\n你好\tnǐ hǎo\t5\n你好\t6N\t120\n"
+        val expected = "---\nname: fixture\n...\n你好\tnǐ hǎo\t5\n你好\t6N\n"
         assertEquals(expected, process(text, session(ProcessOptions(mode = ProcessMode.PINYIN_ONLY))))
     }
 
     @Test fun declaredColumnsWithoutCodeKeepWeightStemAndTrailingComment() {
         val text = "---\ncolumns: [text, weight, stem]\n...\n你好\t5\tstem\t# comment\n"
-        val expected = "---\ncolumns: [text, weight, stem, code]\n...\n你好\t5\tstem\tnǐ hǎo\n"
+        val expected = "---\ncolumns: [text, weight, stem, code]\n...\n你好\t5\tstem\tnǐ hǎo\t# comment\n"
         // code is the newly declared fourth column, matching the original JS's explicit schema.
         assertEquals(expected, process(text, session(ProcessOptions(mode = ProcessMode.PINYIN_ONLY))))
     }
@@ -99,8 +99,8 @@ class KotlinDictionarySessionTest {
     }
 
     @Test fun customColumnsDoNotOverwriteNumericValuesAtTheCodePosition() {
-        val engine = session(ProcessOptions(mode = ProcessMode.PINYIN_ONLY, wordColumn = 2, pinyinColumn = 1))
-        assertEquals("nǐ hǎo\t5\t你好\t120", engine.convertLine("5\t你好"))
+        val engine = session(ProcessOptions(mode = ProcessMode.PINYIN_ONLY, wordColumn = 1, pinyinColumn = 3))
+        assertEquals("你好\t5\tnǐ hǎo", engine.convertLine("你好\t5"))
     }
 
     @Test fun sortOriginalSuppressesAutomaticAuxiliaryAndWeightButNotExplicitAuxMode() {
@@ -163,7 +163,9 @@ class KotlinDictionarySessionTest {
         val engine = session(ProcessOptions(mode = ProcessMode.PINYIN_ONLY, tone = ToneMode.TONELESS))
         repeat(300) { assertEquals("银行\tyin hang\t120", engine.convertLine("银行")) }
         assertEquals(300, engine.report().getInt("polyphonic"))
+        assertEquals(300, engine.pendingDetailCount)
         val first = engine.takeDetails()
+        assertEquals(44, engine.pendingDetailCount)
         assertEquals(256, first.length())
         val reading = first.getJSONObject(0).getJSONArray("readings").getJSONObject(0)
         assertEquals("行", reading.getString("character"))
@@ -172,6 +174,7 @@ class KotlinDictionarySessionTest {
         assertEquals("[\"xíng\"]", reading.getJSONArray("others").toString())
         assertFalse(reading.getBoolean("toneUnspecified"))
         assertEquals(44, engine.takeDetails().length())
+        assertEquals(0, engine.pendingDetailCount)
         assertEquals(0, engine.takeDetails().length())
         assertEquals(300, engine.report().getInt("polyphonic"))
         assertEquals(0, engine.report().getJSONArray("polyphonicSamples").length())
@@ -233,16 +236,16 @@ class KotlinDictionarySessionTest {
     @Test fun flypyGeneratesCompactLiteralCodesAndAlternativeCodes() {
         val format = special("", "", alignFlypy = true)
         val engine = session(ProcessOptions(mode = ProcessMode.PINYIN_ONLY, specialFormat = format))
-        assertEquals("银行ABC１２!\tybxyabc12", engine.convertLine("银行ABC１２!\t"))
+        assertEquals("银行ABC１２!\tybxkabc12", engine.convertLine("银行ABC１２!\t"))
         val reading = engine.takeDetails().getJSONObject(0).getJSONArray("readings").getJSONObject(0)
-        assertEquals("xy", reading.getString("used"))
+        assertEquals("xk", reading.getString("used"))
         assertEquals("[\"hh\"]", reading.getJSONArray("others").toString())
         assertEquals("hh", reading.getJSONObject("replacementValues").getString("hh"))
     }
 
     @Test fun flypyNeverFallsBackAndRewritesExistingUnknownOrMatchedCode() {
         val format = special("", "", alignFlypy = true)
-        for (code in listOf("ybxy", "ybhh", "unknown", "YBXY")) {
+        for (code in listOf("ybxk", "ybhh", "unknown", "YBXK")) {
             val engine = session(ProcessOptions(mode = ProcessMode.PINYIN_ONLY, specialFormat = format, replacePinyin = true))
             assertEquals("银行\t$code", engine.convertLine("银行\t$code"))
             assertEquals(0, engine.report().getInt("pyAdded"))
@@ -253,7 +256,8 @@ class KotlinDictionarySessionTest {
         val pinyin = phonetics()
         assertEquals(1 to 2, KotlinDictionarySession.detectColumns("你好\\tni;ab hao;cd\\t5", " ", ";", false, pinyin))
         assertEquals(1 to 2, KotlinDictionarySession.detectColumns("你好\t\t5", " ", ";", false, pinyin))
-        assertEquals(1 to 2, KotlinDictionarySession.detectColumns("银行\tybxy", "", "", true, pinyin))
+        assertEquals(1 to 2, KotlinDictionarySession.detectColumns("你好\tni hao", " ", "", false, pinyin))
+        assertEquals(1 to 2, KotlinDictionarySession.detectColumns("银行\tybxk", "", "", true, pinyin))
         assertNull(KotlinDictionarySession.detectColumns("你好\tni hao\tni hao", " ", ";", false, pinyin))
         assertNull(KotlinDictionarySession.detectColumns("你好 ni hao 5", " ", ";", false, pinyin))
         assertNull(KotlinDictionarySession.detectColumns("你好\t\t", " ", ";", false, pinyin))

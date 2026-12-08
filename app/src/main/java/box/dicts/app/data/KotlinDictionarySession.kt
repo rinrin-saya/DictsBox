@@ -66,8 +66,11 @@ internal class KotlinDictionarySession(
     private val validCache = HashMap<String, Boolean>()
     private val strictCache = HashMap<String, Boolean>()
     private val flypyCodeCache = HashMap<String, List<String>>()
+    private val canonicalCache = HashMap<String, String>()
     var zipOutputCoordinates: Boolean = false
     private var zipOutputLines = 0
+    /** Avoid allocating an empty JSONArray on every ordinary line; callers drain only when non-zero. */
+    val pendingDetailCount: Int get() = details.size
 
     init {
         if (wordColumn !in 0..127 || pinyinColumn !in 0..127 || wordColumn == pinyinColumn) {
@@ -161,8 +164,8 @@ internal class KotlinDictionarySession(
         val fields = row.fields
         if (currentLayout?.standard == true) currentLayout = defaultRimeLayout(fields)
         else if (currentLayout == null) currentLayout = plainLayout(fields)
-        currentLayout?.output?.let {
-            while (fields.size < currentLayout.input.size) fields.add("")
+        currentLayout?.let { activeLayout ->
+            if (activeLayout.output != null) while (fields.size < activeLayout.input.size) fields.add("")
         }
         val w = currentLayout?.w ?: wordColumn
         val word = withoutBom(fields.getOrElse(w) { "" })
@@ -477,7 +480,7 @@ internal class KotlinDictionarySession(
 
     private fun generateSyllables(word: String): List<String>? {
         checkActive()
-        val generated = pinyin.generate(word, options.tone) ?: return null
+        val generated = pinyin.generate(word, options.tone, checkActive) ?: return null
         val chars = characters(word)
         if (generated.size != chars.size || generated.any { !validSyllable(it) }) return null
         return generated.mapIndexed { index, reading ->
@@ -674,8 +677,16 @@ internal class KotlinDictionarySession(
         addDetail(word, unique, detail, false)
     }
 
+    private fun canonical(reading: String): String {
+        val key = reading.lowercase(Locale.ROOT).replace('v', 'ü')
+        canonicalCache[key]?.let { return it }
+        val value = KotlinPinyin.canonical(key)
+        if (key.length <= 32 && canonicalCache.size < 1024) canonicalCache[key] = value
+        return value
+    }
+
     private fun excludedReading(character: String, used: String, generated: Boolean): String {
-        var excluded = KotlinPinyin.canonical(used)
+        var excluded = canonical(used)
         if (generated && used.isNotEmpty()) {
             val best = pinyin.best(character)
             if (best != null && KotlinPinyin.format(best, ToneMode.TONELESS) == used.lowercase(Locale.ROOT).replace('ü', 'v')) excluded = KotlinPinyin.canonical(best)
@@ -1074,7 +1085,7 @@ internal class KotlinDictionarySession(
             return if (initial in listOf("j", "q", "x", "y") && final == "u") listOf(first + finalKey, first + "v") else listOf(first + finalKey)
         }
         private fun validAux(value: String?): Boolean = value != null && AUX.matches(value)
-        private fun auxBase(value: String, aux: String): String = if (aux.isEmpty()) value.take(1) else value.substringBefore(aux)
+        private fun auxBase(value: String, aux: String): String = if (aux.isEmpty()) value else value.substringBefore(aux)
         private fun splitFields(value: String): List<String> = splitLiteral(value, "\t")
         private fun splitLiteral(value: String, delimiter: String): List<String> {
             if (delimiter.isEmpty()) return value.map { it.toString() }
