@@ -509,7 +509,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                     writer.write(delimiter)
                 }
                 // Only actual ambiguity details use JSON; dictionary rows never cross a JS/JSON bridge.
-                while (true) {
+                while (session.pendingDetailCount > 0) {
                     checkActive()
                     val details = session.takeDetails(POLYPHONIC_BATCH)
                     if (details.length() == 0) break
