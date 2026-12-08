@@ -136,7 +136,7 @@ val generateKotlinPinyin by tasks.registering(Exec::class) {
     outputs.dir(generatedPinyinAssets)
     outputs.file(generatedPinyinGolden)
 }
-android.sourceSets.getByName("main").assets.srcDir(generatedPinyinAssets)
+android.sourceSets.getByName("main").assets.srcDir(generatedPinyinAssets.get().asFile)
 tasks.named("preBuild").configure { dependsOn(generateKotlinPinyin) }
 tasks.withType<Test>().configureEach {
     dependsOn(generateKotlinPinyin)
