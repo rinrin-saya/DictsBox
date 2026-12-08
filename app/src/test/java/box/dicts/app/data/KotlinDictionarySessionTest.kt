@@ -188,6 +188,15 @@ class KotlinDictionarySessionTest {
         assertEquals(0, engine.report().getJSONArray("polyphonicSamples").length())
     }
 
+    @Test fun generatedMixedPolyphonicDetailsOmitAuxiliaryCodesFromPinyin() {
+        val engine = session(ProcessOptions(mode = ProcessMode.PINYIN_AND_AUX))
+        assertNotNull(engine.convertLine("银行·中国"))
+        val detail = engine.takeDetails().getJSONObject(0)
+        assertEquals("银行·中国", detail.getString("word"))
+        assertEquals("yín háng zhōng guó", detail.getString("pinyin"))
+        assertFalse(detail.getString("pinyin").contains(";"))
+    }
+
     @Test fun zipCoordinatesReferToRewrittenOutputHeaderAndTokenColumns() {
         val engine = session(ProcessOptions(mode = ProcessMode.PINYIN_ONLY, tone = ToneMode.TONELESS))
         engine.zipOutputCoordinates = true

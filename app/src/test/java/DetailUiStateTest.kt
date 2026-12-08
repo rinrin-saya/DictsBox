@@ -48,6 +48,14 @@ class DetailUiStateTest {
         assertNull(source.single().readings.single().replacedWith)
     }
 
+    @Test fun auxiliaryCodesAreRemovedWithoutChangingPinyinOrInvalidSuffixes() {
+        val input = "zhōu;kk sì;oe wǎn;oe bù;ab zhǐ;bl pèng;uy dào;gd chá;cm"
+        assertEquals("zhōu sì wǎn bù zhǐ pèng dào chá", stripAuxiliaryCodesFromPinyin(input, ";"))
+        assertEquals("zhou:ab,cd si:xy", stripAuxiliaryCodesFromPinyin("zhou:ab,cd si:xy", ":"))
+        assertEquals("zhou;bad si;xy-z", stripAuxiliaryCodesFromPinyin("zhou;bad si;xy-z", ";"))
+        assertEquals(input, stripAuxiliaryCodesFromPinyin(input, ""))
+    }
+
     @Test fun confirmedOverrideUpdatesReadingAndAddsMarker() {
         val source = entry()
         val changed = listOf(source).withReadingOverrides(mapOf("12:0" to "á")).single()
