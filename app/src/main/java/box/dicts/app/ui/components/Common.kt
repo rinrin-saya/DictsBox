@@ -158,18 +158,41 @@ fun SectionHeader(
     action: String? = null,
     onAction: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    secondaryAction: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
+    endPadding: Dp = 24.dp,
+    showActionIndication: Boolean = true,
 ) {
     val p = DictTheme.palette
     val indication = rememberMiuixIndication()
     val actionInteraction = remember { MutableInteractionSource() }
+    val secondaryInteraction = remember { MutableInteractionSource() }
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 12.dp),
+            .padding(start = 34.dp, end = endPadding, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(title, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = p.text2)
         Spacer(Modifier.weight(1f))
+        if (secondaryAction != null) {
+            Text(
+                secondaryAction,
+                fontSize = 12.5.sp,
+                color = p.accent,
+                modifier = Modifier.then(
+                    if (onSecondaryAction != null) {
+                        Modifier.clickable(
+                            interactionSource = secondaryInteraction,
+                            indication = indication,
+                        ) { onSecondaryAction() }
+                    } else {
+                        Modifier
+                    },
+                ),
+            )
+            if (action != null) Spacer(Modifier.width(16.dp))
+        }
         if (action != null) {
             Text(
                 action,
@@ -179,7 +202,7 @@ fun SectionHeader(
                     if (onAction != null) {
                         Modifier.clickable(
                             interactionSource = actionInteraction,
-                            indication = indication,
+                            indication = if (showActionIndication) indication else null,
                         ) { onAction() }
                     } else {
                         Modifier

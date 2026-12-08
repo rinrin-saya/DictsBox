@@ -196,12 +196,12 @@ function headerColumns(st){const h=st.header;let found=false,a=null;
 // 只做基本拼音形态校验，不声称识别所有双拼或形码。
 // Bound pure validation caches; raw syllable keys preserve the existing Unicode rules.
 var __validSyllableCache=new Map(),__strictSyllableCache=new Map();
-const __SYLLABLE_CACHE_LIMIT=4096;
+const __SYLLABLE_CACHE_LIMIT=4096,__SYLLABLE_CACHE_KEY_MAX=64;
 function validSyllable(s){
  const cached=__validSyllableCache.get(s);if(cached!==undefined)return cached;
  let n=s.normalize('NFD').replace(/[̄́̌̀]/g,'').normalize('NFC').toLowerCase(),result=false;
  if(/^[a-züvê]+[0-5]?$/.test(n)){n=n.replace(/[0-5]$/,'');result=/[aeiouüvê]/.test(n)||/^(m|n|ng|hm|hng)$/.test(n)}
- if(__validSyllableCache.size<__SYLLABLE_CACHE_LIMIT)__validSyllableCache.set(s,result);
+ if(s.length<=__SYLLABLE_CACHE_KEY_MAX&&__validSyllableCache.size<__SYLLABLE_CACHE_LIMIT)__validSyllableCache.set(s,result);
  return result;
 }
 function __matchesStandardSyllable(base){
@@ -211,7 +211,7 @@ function __matchesStandardSyllable(base){
   const n=base.normalize('NFD').replace(/[̄́̌̀]/g,'').normalize('NFC').toLowerCase().replace(/[0-5]$/,'').replace(/ü/g,'v');
   result=/^(?:(?:zh|ch|sh|[bpmfdtnlgkhjqxzcsrwy])?(?:a|o|e|ê|ai|ei|ao|ou|an|en|ang|eng|ong|i|ia|ie|iao|iu|ian|in|iang|ing|iong|u|ua|uo|ue|uai|ui|uan|un|uang|ueng|v|ve|van|vn|er)|m|n|ng|hm|hng)$/.test(n);
  }
- if(__strictSyllableCache.size<__SYLLABLE_CACHE_LIMIT)__strictSyllableCache.set(base,result);
+ if(base.length<=__SYLLABLE_CACHE_KEY_MAX&&__strictSyllableCache.size<__SYLLABLE_CACHE_LIMIT)__strictSyllableCache.set(base,result);
  return result;
 }
 // 辅助码允许一字多码（如 momo / kirakira 的兼容码）：逗号分隔的多个两字母码。
@@ -357,7 +357,7 @@ function defaultRimeLayout(fields,no,opt){
  return{input:fields,w:0,p:1,has:true};
 }
 var __ziWeights={},__ziMetadata=new Map();
-function __setPinyinWeights(json){__ziWeights=JSON.parse(json);__ziMetadata.clear();__flypyCodeCache.clear();__flypyReadingCache.clear();}
+function __setPinyinWeights(json){__ziWeights=JSON.parse(json);__ziMetadata.clear();__flypyCodeCache.clear();__flypyReadingCache.clear();__canonicalReadingCache.clear();}
 function __ziInfo(ch){
  var cached=__ziMetadata.get(ch);if(cached!==undefined)return cached;
  var m=__ziWeights[ch],poly=!!m&&Object.keys(m).length>=2,best='',bestWeight=-1;
@@ -649,9 +649,15 @@ function replacePinyinInRow(raw,st,row,w,p,addAux,replaceAux){
  if(addAux)st.auxAdded=(st.auxAdded||0)+1;
  return raw.slice(0,a)+out+raw.slice(b);
 }
+var __canonicalReadingCache=new Map();
+const __CANONICAL_READING_CACHE_LIMIT=1024,__CANONICAL_READING_KEY_MAX=32;
 function canonicalReading(reading){
- const symbol=pinyinPro.convert(String(reading).toLowerCase().replace(/v/g,'ü'),{format:'numToSymbol'});
- return 'ā'.normalize('NFC')==='ā'?symbol.normalize('NFC'):symbol;
+ const key=String(reading).toLowerCase().replace(/v/g,'ü');
+ const cached=__canonicalReadingCache.get(key);if(cached!==undefined)return cached;
+ const symbol=pinyinPro.convert(key,{format:'numToSymbol'});
+ const canonical='ā'.normalize('NFC')==='ā'?symbol.normalize('NFC'):symbol;
+ if(key.length<=__CANONICAL_READING_KEY_MAX&&__canonicalReadingCache.size<__CANONICAL_READING_CACHE_LIMIT)__canonicalReadingCache.set(key,canonical);
+ return canonical;
 }
 function zipOutputDetail(st,word,output,layout,p,detail){
  if(!st.zipOutputCoordinates)return detail;
@@ -714,7 +720,7 @@ function padDeclaredFields(fields,layout,no){
  // Missing declared trailing columns are retained as empty values.
  while(fields.length<layout.input.length)fields.push('');
 }
-function fillRowWeight(raw,st,layout,codeAdded=false){
+function fillRowWeight(raw,st,layout,codeAdded=false,validatedWord=null,knownRow=null){
  // Rime 的 sort: original 按原顺序排序，不补权重，也不改 weight 列。
  if(st.sortOriginal)return raw;
  // An existing numeric third column needs no weight edit, even when earlier checks would reject the row.
@@ -722,9 +728,9 @@ function fillRowWeight(raw,st,layout,codeAdded=false){
   const first=raw.indexOf('\t'),second=first<0?-1:raw.indexOf('\t',first+1);
   if(second>=0&&raw.indexOf('\t',second+1)<0&&/^\d+(?:\.\d+)?(?:\s+#.*)?$/.test(raw.slice(second+1)))return raw;
  }
- let row=parseRow(raw,st.opt,layout.w,[layout.p]);if(row.ambiguous)return raw;
+ let row=knownRow||parseRow(raw,st.opt,layout.w,[layout.p]);if(row.ambiguous)return raw;
  const word=(row.fields[layout.w]||'').replace(/^\uFEFF/,'');
- if(!isValidWord(word))return raw;
+ if(word!==validatedWord&&!isValidWord(word))return raw;
  let weight,insert=false;
  if(layout.output){
   if(!layout.has&&!codeAdded){
@@ -777,6 +783,7 @@ function autoConvert(raw,st,delimiter=''){
  if(st.autoPhase==='header'){st.autoLines.push({raw,delimiter});if(st.autoLines.length>100000)throw Error('header 过长');if(/^\.\.\.(?:\s+#.*)?$/.test(t)){const h=autoHeader(st);st.autoPhase='body';return h.map((raw,index)=>raw+(index<st.autoLines.length-1?st.autoLines[index].delimiter:'')).join('')}return null}
  if(!t||t.startsWith('#'))return raw;
  let l=st.layout;const wcol=l?(l.standard?st.opt.w:l.w):st.opt.w,codeColumns=l?(l.standard?[1,st.opt.p]:(l.has?[l.p]:[])):[st.opt.p,st.opt.w+1];
+ const canReuseInitialRow=!!(l&&!l.standard&&l.has);
  let row=parseRow(raw,st.opt,wcol,codeColumns);if(row.ambiguous)return note(st,'拼音列有歧义，请改用 Tab 分列',raw);let fields=row.fields;
  // 四种处理方式共用头部与逻辑列，补权重不依赖是否修改拼音或辅助码。
  if(l?.standard)l=defaultRimeLayout(fields,st.no,st.opt);
@@ -784,14 +791,15 @@ function autoConvert(raw,st,delimiter=''){
  if(l?.output){padDeclaredFields(fields,l,st.no);}
  const w=l?l.w:st.opt.w,word=(fields[w]||'').replace(/^\uFEFF/,'');
  if(!word)return note(st,'缺少词语列',raw);
- let wordOK=isValidWord(word);
+ const wordValidForWeight=isValidWord(word);
+ let wordOK=wordValidForWeight;
  if(!wordOK&&l&&l.has){const hint=(fields[l.p]||'').trim();if(hint&&isDigitWord(word,hint,st.opt))wordOK=true}
  if(!wordOK)return note(st,'混合非汉字',raw);
  const target=l||{w,p:st.opt.w+1,has:false};
  // sort: original 的词库（如 otae.dict.yaml）在“刷拼音和辅助码”时自动只刷拼音，不写辅助码。
  const effMode=(st.opt.mode==='autoAux'&&st.sortOriginal)?'autoOnly':st.opt.mode;
  const replacedBefore=st.pyReplaced||0;
-  const weighted=(text,added=false)=>{const out=fillRowWeight(text,st,{...target,rimeDefault:!!l?.standard},added);notePolyphonic(st,word,out,target,added||(st.pyReplaced||0)>replacedBefore);return out};
+  const weighted=(text,added=false)=>{const knownRow=text===raw&&canReuseInitialRow&&row.fields.length===row.spans.length?row:null;const out=fillRowWeight(text,st,{...target,rimeDefault:!!l?.standard},added,wordValidForWeight?word:null,knownRow);notePolyphonic(st,word,out,target,added||(st.pyReplaced||0)>replacedBefore);return out};
  if(l?.has&&!l.insertAt&&(fields[l.p]||'').trim()){
    if(effMode==='autoOnly'){
     if(st.opt.replacePinyin)return weighted(replacePinyinInRow(raw,st,row,l.w,l.p,false,false));
@@ -959,10 +967,11 @@ function isDigitWord(word,code,opt){
  return !!(mixed&&mixed.digitPinyin);
 }
 var __st=null;var __tables={};
-function __setTable(id,json){var o=JSON.parse(json);var m=new Map();for(var k in o)m.set(k,o[k]);__tables[id]=m;}
+function __clearTable(){__tables={};}
+function __setTable(id,json){var o=JSON.parse(json);var m=new Map();for(var k in o)m.set(k,o[k]);__tables={};__tables[id]=m;}
 function __start(auxType,mode,toneType,sep,encoding,replace,aux,w,p,weight,replacePinyin,specialFormatJson){if(!Number.isInteger(w)||!Number.isInteger(p)||w<0||p<0||w>=128||p>=128||w===p)throw Error('列号必须是不同的 1–128 正整数');var specialFormat=specialFormatJson?JSON.parse(specialFormatJson):null;var opt={mode:mode,toneType:toneType,sep:sep,encoding:encoding,replace:replace,replacePinyin:replacePinyin===true||replacePinyin==='true',specialFormat:specialFormat,aux:aux,auxType:auxType,w:w,p:p,weight:String(weight||'120'),table:__tables[auxType]||new Map()};__st=state(opt);}
 function __line(line){return convertLine(line,__st);}
-function __lines(lines){var out=[];for(var i=0;i<lines.length;i++)out.push(convertLine(lines[i].text,__st,lines[i].delimiter));return JSON.stringify(out);}
+function __lines(lines){var out=[];for(var i=0;i<lines.length;i++)out.push(convertLine(lines[i].text,__st,lines[i].delimiter));return JSON.stringify({lines:out,pendingPolyphonicDetails:__st.polyphonicDetails.length});}
 // The Android bridge drains details in bounded batches without limiting the file total.
 function __takePolyphonicDetails(limit){var details=__st.polyphonicDetails.splice(0,limit);__st.polyphonicSamples.splice(0,details.length);return JSON.stringify(details);}
 function __clear(){__st=null}

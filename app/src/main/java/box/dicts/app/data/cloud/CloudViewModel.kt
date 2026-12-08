@@ -83,8 +83,9 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     private var downloaded = emptyMap<String, File>()
     private var install: CloudDirectoryStore.InstallPlan? = null
     private val stages = File(context.cacheDir, "cloud-staging")
-    // Resumable bytes survive stage pruning, cache clearing and process restarts; never resume SAF writes.
-    private val downloadResumes = File(context.noBackupFilesDir, "cloud-downloads")
+    // Paused bytes may resume until Android clears/evicts cache; never resume SAF writes.
+    private val downloadResumes = File(context.cacheDir, "cloud-downloads")
+    private val legacyDownloadResumes = File(context.noBackupFilesDir, "cloud-downloads")
     private val backups = File(context.noBackupFilesDir, "cloud-recovery").apply { mkdirs() }
 
     init { reloadConfiguration() }
@@ -92,6 +93,9 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     fun reloadConfiguration() {
         launchOperation("读取配置", requiresConfiguration = false, foreground = false) {
             try {
+                if (!DownloadCacheMaintenance.migrateLegacy(legacyDownloadResumes, downloadResumes)) {
+                    notice("部分旧下载断点尚未迁移，将在下次读取配置时重试")
+                }
                 val saved = preferences.load()
                 configuration.replaceLoaded(Configuration(saved.profile, saved.token.takeIf { saved.error == null },
                     saved.downloadToken.takeIf { saved.downloadError == null }))
@@ -204,8 +208,10 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     }
 
     /** Only unreferenced task-* directories directly inside this app-owned cache root are removed. */
-    private fun pruneStages() {
-        runCatching {
+    private fun pruneStages(): Boolean {
+        if (!stages.exists()) return true
+        return runCatching {
+            if (java.nio.file.Files.isSymbolicLink(stages.toPath())) throw java.io.IOException("不清理链接目录")
             val root = stages.toPath().toRealPath()
             val keep = if (cleared) emptyList() else downloaded.values.map { it.toPath().toAbsolutePath().normalize() }
             java.nio.file.Files.newDirectoryStream(root).use { entries ->
@@ -226,7 +232,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                     })
                 }
             }
-        }
+        }.isSuccess
     }
 
     override fun onCleared() {
@@ -442,12 +448,15 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                 it.id to DownloadTaskProgress(targetTree = target)
             }) }
             DownloadBatch.run(tasks, ::check, { id, phase -> taskProgress(id) { it.copy(phase = phase) } }) { task ->
+                var terminalCleanup = false
+                var downloadedReady = false
                 try {
                     clearDownload()
                     pruneStages() // Release the preceding task only after all its streams have closed.
                     _state.update { it.copy(assets = emptyList(), assetTaskId = null, packageTaskId = task.id) }
                     if (!fetchTask(task, allowAssetPicker && tasks.size == 1, selectedAsset)) false
                     else {
+                        downloadedReady = true
                         check()
                         val files = downloaded.mapKeys { (path, _) -> DownloadTasks.targetPath(task, path) }
                         taskProgress(task.id) { it.copy(phase = DownloadPhase.WRITING, message = "") }
@@ -458,9 +467,11 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                         }
                         // Keep the completed phase, transfer totals, and verified write evidence visible.
                         taskProgress(task.id) { it.copy(message = "") }
+                        terminalCleanup = true
                         true
                     }
                 } catch (error: Exception) {
+                    terminalCleanup = error !is CancellationException || downloadedReady
                     val message = when (error) {
                         is CancellationException -> "已取消；已写入项不会撤销，请核对结果清单"
                         is CloudException, is IllegalArgumentException -> error.message ?: "下载或写入失败"
@@ -470,6 +481,17 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                     if (error !is CancellationException) clearDownload()
                     taskProgress(task.id) { it.copy(message = message + "；目标写入未自动重试或回滚") }
                     throw error
+                } finally {
+                    if (terminalCleanup) {
+                        // Writers have returned: release the final task as well as its predecessors.
+                        clearDownload()
+                        val stagesCleaned = pruneStages()
+                        val checkpointsCleaned = DownloadCacheMaintenance.discardTask(downloadResumes, task.id)
+                        if (!stagesCleaned || !checkpointsCleaned) taskProgress(task.id) { progress ->
+                            progress.copy(message = listOf(progress.message, "部分下载缓存未能清理，将在下次任务或启动时重试")
+                                .filter { it.isNotBlank() }.joinToString("；"))
+                        }
+                    }
                 }
             }
         }

@@ -14,7 +14,11 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.os.SystemClock
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -30,7 +34,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import box.dicts.app.data.DictFile
+import box.dicts.app.data.displayTimeMillis
 import box.dicts.app.data.DictUiState
+import box.dicts.app.data.countdownSeconds
 import box.dicts.app.data.FileStatus
 import box.dicts.app.data.ProcessMode
 import box.dicts.app.data.ProcessResult
@@ -64,6 +70,7 @@ fun HomeScreen(
     state: DictUiState,
     onSelectMode: (ProcessMode) -> Unit,
     onStart: () -> Unit,
+    onCancel: () -> Unit,
     onImport: () -> Unit,
     onOpenFile: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -97,8 +104,12 @@ fun HomeScreen(
                 }
                 SectionHeader(
                     "排队中",
-                    action = queueAction,
-                    onAction = if (queueAction == null) null else ({ showAllQueue = !showAllQueue }),
+                    action = "取消处理",
+                    onAction = onCancel,
+                    showActionIndication = false,
+                    secondaryAction = queueAction,
+                    onSecondaryAction = if (queueAction == null) null else ({ showAllQueue = !showAllQueue }),
+                    endPadding = 34.dp,
                 )
                 QueueCard(
                     queue = state.queueFiles,
@@ -212,6 +223,16 @@ private fun HomeStatusCard(state: DictUiState) {
     val active = state.processing
     val progress = if (active) state.progress.coerceIn(0f, 1f) else 0f
     val percent = (progress * 100).toInt()
+    var remainingSeconds by remember { mutableIntStateOf(0) }
+    LaunchedEffect(active, state.estimatedSeconds, state.estimateUpdatedAt) {
+        while (true) {
+            remainingSeconds = if (active) countdownSeconds(
+                state.estimatedSeconds, state.estimateUpdatedAt, SystemClock.elapsedRealtime(),
+            ) else 0
+            if (!active || state.estimateUpdatedAt == 0L || remainingSeconds == 0) break
+            delay(1_000L)
+        }
+    }
     val animatedProgress by animateFloatAsState(
         targetValue = progress,
         animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
@@ -278,7 +299,7 @@ private fun HomeStatusCard(state: DictUiState) {
             ) {
                 Text(
                     if (active) {
-                        if (state.estimatedSeconds > 0) "当前文件预计用时 ${formatEstimatedDuration(state.estimatedSeconds)}" else "当前文件预计用时计算中…"
+                        if (state.estimateUpdatedAt > 0L) "当前文件预计用时 ${formatEstimatedDuration(remainingSeconds)}" else "当前文件预计用时计算中…"
                     } else "导入词库后自动排队处理",
                     fontSize = 10.5.sp,
                     color = p.text2,
@@ -415,8 +436,8 @@ private fun RecentCard(files: List<DictFile>, onOpenFile: (String) -> Unit) {
                         RecentRow(
                             name = file.name,
                             meta = file.meta,
-                            // 只显示处理时间：未处理过的文件不回退到源文件修改时间。
-                            processedAt = file.processedAt.takeIf { it > 0L },
+                            // 取消显示取消时刻，其他状态显示处理完成时刻；未知时不回退。
+                            processedAt = file.displayTimeMillis,
                             status = file.status,
                             last = index == files.lastIndex,
                             onClick = { file.id?.let(onOpenFile) },
@@ -499,7 +520,7 @@ private fun RecentRow(
     }
 }
 
-/** 首页最近使用的时间：与词库页同一格式 yy-MM-dd HH:mm:ss；null 表示还没处理过，不显示。 */
+/** 首页最近使用的事件时间：yy-MM-dd HH:mm:ss；取消或处理时刻未知时不显示。 */
 private fun formatModifiedTime(millis: Long?): String? {
     if (millis == null || millis <= 0L) return null
     return SimpleDateFormat("yy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(millis))
