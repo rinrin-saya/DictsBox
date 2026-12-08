@@ -180,6 +180,13 @@ internal class KotlinDictionarySession(
         if (!wordOK) return note("混合非汉字", raw)
         val target = currentLayout ?: Layout(w = w, p = wordColumn + 1)
         val effectiveMode = if (options.mode == ProcessMode.PINYIN_AND_AUX && sortOriginal) ProcessMode.PINYIN_ONLY else options.mode
+        // Fail closed when inserting before the word would shift existing column meanings.
+        val requestedPinyinColumn = currentLayout?.p
+        if (currentLayout?.insertAt == true && requestedPinyinColumn != null && requestedPinyinColumn < currentLayout.w &&
+            effectiveMode in setOf(ProcessMode.PINYIN_ONLY, ProcessMode.PINYIN_AND_AUX)
+        ) {
+            return note("拼音列位于词语列之前且占用非拼音值，已保留原行", raw)
+        }
         val replacedBefore = pyReplaced
         fun weighted(text: String, added: Boolean = false): String {
             // bc4afcb: padding fields invalidates raw spans; never reuse that logical row.

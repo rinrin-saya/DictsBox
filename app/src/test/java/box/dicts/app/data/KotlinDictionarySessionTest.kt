@@ -103,6 +103,14 @@ class KotlinDictionarySessionTest {
         assertEquals("你好\t5\tnǐ hǎo", engine.convertLine("你好\t5"))
     }
 
+    @Test fun pinyinInsertionBeforeWordFailsClosedInsteadOfShiftingExistingColumns() {
+        val engine = session(ProcessOptions(mode = ProcessMode.PINYIN_ONLY, wordColumn = 2, pinyinColumn = 1))
+        assertEquals("5\t你好", engine.convertLine("5\t你好"))
+        assertEquals(1, engine.report().getJSONObject("counts").getInt("拼音列位于词语列之前且占用非拼音值，已保留原行"))
+        assertEquals(0, engine.report().getInt("pyAdded"))
+        assertEquals(0, engine.report().getInt("auxAdded"))
+    }
+
     @Test fun sortOriginalSuppressesAutomaticAuxiliaryAndWeightButNotExplicitAuxMode() {
         val header = "---\nsort: 'original' # keep order\n...\n"
         val engine = session()

@@ -78,7 +78,16 @@ internal class KotlinPinyin private constructor(private val source: Source) {
 
     fun generate(word: String, tone: ToneMode, checkActive: () -> Unit = {}): List<String>? {
         checkActive()
-        require(word.length <= 256 * 1024) { "Pinyin input exceeds the line character budget" }
+        if (word.length > 256 * 1024) throw ProcessingException("拼音输入超过 256 Ki 字符预算")
+        var scan = 0
+        var codePoints = 0
+        while (scan < word.length) {
+            if (codePoints % 128 == 0) checkActive()
+            scan += Character.charCount(word.codePointAt(scan))
+            if (++codePoints > MAX_PINYIN_WORD_CODE_POINTS) {
+                throw ProcessingException("单词超过 16384 Unicode 码点预算，已停止处理以保护内存")
+            }
+        }
         val cacheable = word.length <= MAX_CACHED_WORD_CHARS
         val cached = if (cacheable) synchronized(words) { words[word] } else null
         val syllables = if (cached != null) cached.syllables else {
@@ -223,6 +232,7 @@ internal class KotlinPinyin private constructor(private val source: Source) {
         private const val WORD_CACHE_LIMIT = 1024
         private const val READING_CACHE_LIMIT = 4096
         private const val MAX_CACHED_WORD_CHARS = 128
+        private const val MAX_PINYIN_WORD_CODE_POINTS = 16_384
         private const val UNKNOWN_PROBABILITY = 1e-13
         private const val YI = 0x4e00
         private const val BU = 0x4e0d
@@ -247,9 +257,10 @@ internal class KotlinPinyin private constructor(private val source: Source) {
                 Normalizer.Form.NFC,
             )
             val digit = value.lastOrNull()?.digitToIntOrNull()
-            if (digit == null || digit !in 0..5) return value
+            // pinyin-pro numToSymbol converts 0..4; tone 5 remains unchanged.
+            if (digit == null || digit !in 0..4) return value
             val base = stripTone(value.dropLast(1))
-            if (digit == 0 || digit == 5) return base
+            if (digit == 0) return base
             // Same precedence as pinyin-pro's convert(numToSymbol). The special
             // ui/iu rules put the accent on their second vowel.
             val at = when {
