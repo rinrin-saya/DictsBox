@@ -136,12 +136,21 @@ val generateKotlinPinyin by tasks.registering(Exec::class) {
     outputs.dir(generatedPinyinAssets)
     outputs.file(generatedPinyinGolden)
 }
-android.sourceSets.getByName("main").assets.srcDir(generatedPinyinAssets.get().asFile)
-android.sourceSets.getByName("main").assets.exclude("pinyin-pro.js", "dict_engine.js")
-android.sourceSets.getByName("androidTest").assets.apply {
-    srcDir("src/main/assets")
-    include("pinyin-pro.js", "dict_engine.js")
+// Android asset SourceDirectorySet has no include/exclude API. Keep source inputs
+// untouched and copy the selected assets to separate generated main/test trees.
+val productionAssets = layout.buildDirectory.dir("generated/production-assets")
+val legacyTestAssets = layout.buildDirectory.dir("generated/legacy-test-assets")
+val prepareProductionAssets = tasks.register<Sync>("prepareProductionAssets") {
+    from("src/main/assets") { exclude("pinyin-pro.js", "dict_engine.js") }
+    into(productionAssets)
 }
+val prepareLegacyTestAssets = tasks.register<Sync>("prepareLegacyTestAssets") {
+    from("src/main/assets") { include("pinyin-pro.js", "dict_engine.js") }
+    into(legacyTestAssets)
+}
+android.sourceSets.getByName("main").assets.setSrcDirs(listOf(productionAssets.get().asFile, generatedPinyinAssets.get().asFile))
+android.sourceSets.getByName("androidTest").assets.srcDir(legacyTestAssets.get().asFile)
+tasks.named("preBuild").configure { dependsOn(prepareProductionAssets, prepareLegacyTestAssets) }
 tasks.named("preBuild").configure { dependsOn(generateKotlinPinyin) }
 tasks.withType<Test>().configureEach {
     dependsOn(generateKotlinPinyin)
