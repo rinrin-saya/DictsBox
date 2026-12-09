@@ -6,6 +6,12 @@ import java.text.Normalizer
 import java.util.ArrayDeque
 import java.util.Locale
 
+internal sealed interface KotlinSessionEvent
+internal data class KotlinSessionCountEvent(val line: Int, val reason: String) : KotlinSessionEvent
+internal data class KotlinSessionSampleEvent(val line: Int, val sample: String) : KotlinSessionEvent
+internal data class KotlinSessionMissingEvent(val line: Int, val character: String) : KotlinSessionEvent
+internal data class KotlinSessionSpecialFailureEvent(val line: Int, val raw: String, val missingSensitive: Boolean) : KotlinSessionEvent
+
 /**
  * Stateful, streaming port of dict_engine.js at d882a137 (including bc4afcb's weight fixes).
  * Input/output ownership, byte/ZIP budgets and decoding belong to KotlinProcessingEngine.
@@ -40,6 +46,10 @@ internal class KotlinDictionarySession(
     private data class Step(val unit: Int? = null, val token: Int? = null, val digit: Boolean = false)
     private data class Path(val score: Int, val steps: List<Step>)
     private data class FlypyData(val code: String, val units: List<UnitPart>, val codesByUnit: List<String>)
+    private data class ProcessingPlan(
+        val layout: Layout?, val sortOriginal: Boolean, val phase: String,
+        val autoPhase: String?, val specialPhase: String?,
+    )
 
     private val wordColumn = options.wordColumn - 1
     private val pinyinColumn = options.pinyinColumn - 1
@@ -67,6 +77,9 @@ internal class KotlinDictionarySession(
     private val strictCache = HashMap<String, Boolean>()
     private val flypyCodeCache = HashMap<String, List<String>>()
     private val canonicalCache = HashMap<String, String>()
+    private val deferredEvents = ArrayList<KotlinSessionEvent>()
+    private var frozenPlan: ProcessingPlan? = null
+    private var deferSpecialDiagnostics = false
     var zipOutputCoordinates: Boolean = false
     private var zipOutputLines = 0
     /** Avoid allocating an empty JSONArray on every ordinary line; callers drain only when non-zero. */
@@ -77,6 +90,65 @@ internal class KotlinDictionarySession(
             throw ProcessingException("列号必须是不同的 1–128 正整数")
         }
     }
+
+    private constructor(
+        options: ProcessOptions,
+        table: Map<String, String>,
+        pinyin: KotlinPinyin,
+        checkActive: () -> Unit,
+        plan: ProcessingPlan,
+        firstLineNumber: Int,
+        deferSpecialDiagnostics: Boolean,
+    ) : this(options, table, pinyin, checkActive) {
+        if (firstLineNumber < 1) throw IllegalArgumentException("行号必须从 1 开始")
+        layout = plan.layout
+        sortOriginal = plan.sortOriginal
+        phase = plan.phase
+        autoPhase = plan.autoPhase
+        specialPhase = plan.specialPhase
+        no = firstLineNumber - 1
+        this.deferSpecialDiagnostics = deferSpecialDiagnostics
+    }
+
+    /** True when this physical line is the first data line after any one-time header prelude. */
+    internal fun isBodyCandidate(raw: String): Boolean {
+        checkActive()
+        val trimmed = jsTrim(withoutBom(raw))
+        val currentPhase = if (options.specialFormat != null) specialPhase else autoPhase
+        if (currentPhase == "body") return true
+        if (currentPhase == "header") return false
+        if (trimmed.isEmpty() || trimmed.startsWith('#')) return false
+        return trimmed != "---" && !YAML_DIRECTIVE.containsMatchIn(trimmed)
+    }
+
+    /** Freeze only header-derived state. Plain/default layouts remain inferred independently per row. */
+    internal fun prepareForChunks() {
+        checkActive()
+        if (frozenPlan != null) return
+        if (options.specialFormat != null) {
+            if (specialPhase == null) specialPhase = "body"
+        } else if (autoPhase == null) {
+            autoPhase = "body"
+        }
+        frozenPlan = ProcessingPlan(layout, sortOriginal, phase, autoPhase, specialPhase)
+    }
+
+    internal fun newWorkerSession(
+        firstLineNumber: Int,
+        workerPinyin: KotlinPinyin,
+        workerCheckActive: () -> Unit,
+        deferSpecialFailureClassification: Boolean,
+    ): KotlinDictionarySession {
+        checkActive()
+        val plan = frozenPlan ?: throw IllegalStateException("并行处理计划尚未冻结")
+        return KotlinDictionarySession(options, table, workerPinyin, workerCheckActive, plan,
+            firstLineNumber, deferSpecialFailureClassification)
+    }
+
+    internal val outputLineCount: Int get() = zipOutputLines
+
+    internal fun takeDeferredEvents(): List<KotlinSessionEvent> =
+        deferredEvents.toList().also { deferredEvents.clear() }
 
     fun convertLine(raw: String, delimiter: String = ""): String? {
         checkActive()
@@ -122,7 +194,12 @@ internal class KotlinDictionarySession(
 
     private fun note(reason: String, raw: String): String {
         counts[reason] = (counts[reason] ?: 0) + 1
-        if (samples.size < 60) samples.add("第 $no 行 $reason：" + raw.take(180))
+        if (deferSpecialDiagnostics) deferredEvents.add(KotlinSessionCountEvent(no, reason))
+        if (samples.size < 60) {
+            val sample = "第 $no 行 $reason：" + raw.take(180)
+            samples.add(sample)
+            if (deferSpecialDiagnostics) deferredEvents.add(KotlinSessionSampleEvent(no, sample))
+        }
         return raw
     }
 
@@ -521,7 +598,10 @@ internal class KotlinDictionarySession(
         var complete = true
         for (char in chars) {
             checkActive()
-            if (!validAux(table[char])) { missing.add(char); complete = false }
+            if (!validAux(table[char])) {
+                if (missing.add(char) && deferSpecialDiagnostics) deferredEvents.add(KotlinSessionMissingEvent(no, char))
+                complete = false
+            }
         }
         return complete
     }
@@ -569,7 +649,13 @@ internal class KotlinDictionarySession(
             if (mode == ProcessMode.AUX_ONLY || mode == ProcessMode.AUX_STRIP) return note("无 code", finishSpecialFields(fields, format))
             val data = if (flypy) generateFlypy(word) else null
             val generated = if (flypy) data?.code else generateMixedCode(word, addAux, separator, aux)
-            if (generated == null) return note(if (addAux && missing.isNotEmpty()) "缺辅助码" else "未识别读音", raw)
+            if (generated == null) {
+                if (deferSpecialDiagnostics && addAux) {
+                    deferredEvents.add(KotlinSessionSpecialFailureEvent(no, raw, missingSensitive = true))
+                    return raw
+                }
+                return note(if (addAux && missing.isNotEmpty()) "缺辅助码" else "未识别读音", raw)
+            }
             while (fields.size <= pinyinColumn) fields.add("")
             fields[pinyinColumn] = generated
             coded++; pyAdded++; if (addAux) auxAdded++

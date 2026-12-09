@@ -7,6 +7,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
@@ -23,19 +24,47 @@ import java.nio.charset.CodingErrorAction
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import java.util.ArrayDeque
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.EmptyCoroutineContext
 
 class ProcessingException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+private class SerializedSpaceCheckingOutputStream(
+    delegate: OutputStream,
+    directory: File,
+    private val lock: Any,
+) : OutputStream() {
+    private val checked = SpaceCheckingOutputStream(delegate, directory)
+    override fun write(value: Int) = synchronized(lock) { checked.write(value) }
+    override fun write(buffer: ByteArray, offset: Int, length: Int) = synchronized(lock) {
+        checked.write(buffer, offset, length)
+    }
+    override fun flush() = synchronized(lock) { checked.flush() }
+    override fun close() = synchronized(lock) { checked.close() }
+}
 
 private const val MAX_LINE_BYTES = 256 * 1024
 private const val MAX_ZIP_ENTRY_BYTES = 256L * 1024L * 1024L
 private const val MAX_ZIP_TOTAL_BYTES = 512L * 1024L * 1024L
 private const val MAX_ZIP_ENTRIES = 10_000
 private const val POLYPHONIC_BATCH = 256
+private const val MAX_DETAIL_BATCH_UTF16_BYTES = 512L * 1024L
 private const val READ_BUFFER_CHARS = 64 * 1024
 private const val PROGRESS_INTERVAL_NS = 80_000_000L
+private const val MAX_ROW_WORKERS = 4
+private const val ROW_CHUNK_MAX_LINES = 512
+private const val ROW_CHUNK_MAX_UTF16_BYTES = 512L * 1024L
+private const val ADAPTIVE_WINDOW_CHUNKS = 4
 
 private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
     var count: Long = 0L
@@ -170,9 +199,8 @@ internal class BufferedLineReader(
 }
 
 /**
- * Kotlin-only processing: the streaming I/O and publication/cleanup boundaries are retained
- * from d882a137. No runtime JavaScript evaluation or dictionary-row JSON serialization.
- * Each process/detection call owns its session and shares a single serialized worker.
+ * Kotlin-only processing: file tasks remain serialized while one file can use bounded row workers.
+ * Streaming I/O, publication/cleanup boundaries and non-JavaScript row semantics are retained.
  */
 class KotlinProcessingEngine(context: Context) : ProcessingEngine {
     private val appContext = context.applicationContext
@@ -182,6 +210,12 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         Thread(runnable, "dict-kotlin").apply { isDaemon = true }
     }.asCoroutineDispatcher()
     private val closed = AtomicBoolean(false)
+    private val workerThreadNumber = AtomicInteger()
+    private val rowWorkerPool = Executors.newFixedThreadPool(MAX_ROW_WORKERS) { runnable ->
+        Thread(runnable, "dict-kotlin-row-" + workerThreadNumber.incrementAndGet()).apply { isDaemon = true }
+    }
+    /** Serializes free-space checks and writes across bounded intermediate block files/output. */
+    private val rowOutputLock = Any()
     private var pinyin: KotlinPinyin? = null
 
     override suspend fun process(file: InputFile, options: ProcessOptions, onProgress: (Float) -> Unit): ProcessOutcome {
@@ -253,6 +287,8 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        // Graceful shutdown keeps queued wrappers runnable so every cancellation latch is released.
+        rowWorkerPool.shutdown()
         dispatcher.dispatch(EmptyCoroutineContext) {
             try { pinyin = null } finally { dispatcher.close() }
         }
@@ -418,21 +454,45 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                         reportProgress(force = true)
                         continue
                     }
-                    activeZipOut.putNextEntry(ZipEntry(name))
-                    val report = processLines(
-                        pinyin, boundedEntry, options, activeZipOut, checkActive, closeInput = false,
-                        fileName = file.name + " / " + name, fileId = file.id + "/" + entries,
-                        fileModifiedAt = file.file.lastModified(), detailWriter = writer, zipEntryName = name,
-                    ) { reportProgress() }
-                    activeZipIn.closeEntry()
-                    activeZipOut.closeEntry()
-                    totalLines = Math.addExact(totalLines, report.optInt("no", 0))
-                    pinyinAdded = Math.addExact(pinyinAdded, report.optInt("pyAdded", 0))
-                    auxReplaced = Math.addExact(auxReplaced, report.optInt("auxAdded", 0))
-                    ambiguous = Math.addExact(ambiguous, countPolyphonic(report))
-                    mergeCounts(report, counts)
-                    val miss = report.optJSONArray("missing")
-                    if (miss != null) for (i in 0 until miss.length()) missing.append(miss.optString(i))
+                    // Decompress one dictionary entry under the existing ZIP budget before parallel row reads.
+                    val stagedEntry = newOutputFile(".txt")
+                    var stagingFailure: Throwable? = null
+                    try {
+                        BufferedOutputStream(
+                            SpaceCheckingOutputStream(FileOutputStream(stagedEntry), stagedEntry.parentFile!!),
+                            READ_BUFFER_CHARS,
+                        ).use { stagedOutput -> copyStream(boundedEntry, stagedOutput, checkActive) { reportProgress() } }
+                        activeZipIn.closeEntry()
+                        activeZipOut.putNextEntry(ZipEntry(name))
+                        val report = FileInputStream(stagedEntry).use { stagedInput ->
+                            processLines(
+                                pinyin, stagedInput, options, activeZipOut, checkActive, closeInput = true,
+                                fileName = file.name + " / " + name, fileId = file.id + "/" + entries,
+                                fileModifiedAt = file.file.lastModified(), detailWriter = writer, zipEntryName = name,
+                            ) { reportProgress() }
+                        }
+                        activeZipOut.closeEntry()
+                        totalLines = Math.addExact(totalLines, report.optInt("no", 0))
+                        pinyinAdded = Math.addExact(pinyinAdded, report.optInt("pyAdded", 0))
+                        auxReplaced = Math.addExact(auxReplaced, report.optInt("auxAdded", 0))
+                        ambiguous = Math.addExact(ambiguous, countPolyphonic(report))
+                        mergeCounts(report, counts)
+                        val miss = report.optJSONArray("missing")
+                        if (miss != null) for (i in 0 until miss.length()) missing.append(miss.optString(i))
+                    } catch (error: Throwable) {
+                        stagingFailure = error
+                        throw error
+                    } finally {
+                        val cleanupFailure: Throwable? = try {
+                            if (stagedEntry.exists() && !stagedEntry.delete()) java.io.IOException("无法清理 ZIP 条目暂存文件") else null
+                        } catch (error: Throwable) {
+                            error
+                        }
+                        cleanupFailure?.let { cleanupError ->
+                            val priorFailure = stagingFailure
+                            if (priorFailure != null) priorFailure.addSuppressed(cleanupError) else throw cleanupError
+                        }
+                    }
                 }
                 if (entries == 0) throw ProcessingException("ZIP 中没有可读取的条目")
                 activeZipOut.finish()
@@ -474,6 +534,167 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         }
     }
 
+    private data class ChunkLine(val raw: String, val delimiter: String, val sourceLine: Int, val inputUnits: Long)
+
+    private data class ProcessedChunk(
+        val outputFile: File,
+        val report: JSONObject,
+        val detailFile: File,
+        val events: List<KotlinSessionEvent>,
+        val outputLineCount: Int,
+        val inputUnits: Long,
+        val submittedAtNanos: Long,
+        val completedAtNanos: Long,
+    )
+
+    private class ChunkTask(
+        val slot: Int,
+        val future: FutureTask<ProcessedChunk>,
+        val exited: CountDownLatch,
+        val cancelled: AtomicBoolean,
+        val outputFile: AtomicReference<File?>,
+        val detailFile: AtomicReference<File?>,
+    )
+
+    /** Slow, hysteretic 1..4 controller; promotion requires two consecutive gain windows. */
+    private class AdaptiveWorkerLimit {
+        var limit: Int = 1
+            private set
+        private var chunks = 0
+        private var units = 0L
+        private var windowStart = Long.MAX_VALUE
+        private var windowEnd = 0L
+        private var candidate: Int? = null
+        private var candidateWindows = 0
+        private var candidateWins = 0
+        private var candidateRateTotal = 0.0
+        private var baselineRate = 0.0
+        private var cooldownWindows = 0
+
+        fun observe(chunk: ProcessedChunk): Int {
+            chunks++
+            units += chunk.inputUnits
+            windowStart = minOf(windowStart, chunk.submittedAtNanos)
+            windowEnd = maxOf(windowEnd, chunk.completedAtNanos)
+            if (chunks < ADAPTIVE_WINDOW_CHUNKS) return limit
+            val elapsed = (windowEnd - windowStart).coerceAtLeast(1L)
+            val rate = units.toDouble() / elapsed.toDouble()
+            chunks = 0; units = 0L; windowStart = Long.MAX_VALUE; windowEnd = 0L
+            val trying = candidate
+            if (trying != null) {
+                candidateWindows++
+                candidateRateTotal += rate
+                if (rate >= baselineRate * 1.05) candidateWins++
+                if (candidateWindows >= 2) {
+                    if (candidateWins == 2) {
+                        baselineRate = candidateRateTotal / candidateWindows
+                    } else {
+                        limit = trying - 1
+                        baselineRate = rate
+                        cooldownWindows = 2
+                    }
+                    candidate = null
+                    candidateWindows = 0
+                    candidateWins = 0
+                    candidateRateTotal = 0.0
+                }
+            } else if (cooldownWindows > 0) {
+                cooldownWindows--
+                baselineRate = rate
+            } else {
+                baselineRate = rate
+                if (limit < MAX_ROW_WORKERS) {
+                    candidate = limit + 1
+                    limit++
+                    candidateWindows = 0
+                    candidateWins = 0
+                    candidateRateTotal = 0.0
+                }
+            }
+            return limit
+        }
+    }
+
+    /** Ordered reducer keeps samples/missing characters and deferred special diagnostics source-stable. */
+    private class OrderedReportAccumulator {
+        private var no = 0
+        private var coded = 0
+        private var pyAdded = 0
+        private var pyReplaced = 0
+        private var auxAdded = 0
+        private var auxStripped = 0
+        private var polyphonic = 0
+        private var phase = "start"
+        private var autoPhase: String? = null
+        private var specialPhase: String? = null
+        private val counts = linkedMapOf<String, Int>()
+        private val samples = ArrayList<String>(60)
+        private val missing = linkedSetOf<String>()
+        private val polyphonicSamples = ArrayList<String>()
+        private val polyphonicDetails = JSONArray()
+
+        private fun addCount(reason: String) { counts[reason] = (counts[reason] ?: 0) + 1 }
+        private fun addSample(value: String) { if (samples.size < 60) samples.add(value) }
+
+        fun add(report: JSONObject, events: List<KotlinSessionEvent>, deferredSpecial: Boolean) {
+            no = maxOf(no, report.optInt("no", 0))
+            coded += report.optInt("coded", 0)
+            pyAdded += report.optInt("pyAdded", 0)
+            pyReplaced += report.optInt("pyReplaced", 0)
+            auxAdded += report.optInt("auxAdded", 0)
+            auxStripped += report.optInt("auxStripped", 0)
+            polyphonic += report.optInt("polyphonic", 0)
+            if (report.optString("phase", phase) == "body") phase = "body"
+            if (report.has("autoPhase")) autoPhase = report.optString("autoPhase")
+            if (report.has("specialPhase")) specialPhase = report.optString("specialPhase")
+
+            if (deferredSpecial) {
+                for (event in events) when (event) {
+                    is KotlinSessionCountEvent -> addCount(event.reason)
+                    is KotlinSessionSampleEvent -> addSample(event.sample)
+                    is KotlinSessionMissingEvent -> missing.add(event.character)
+                    is KotlinSessionSpecialFailureEvent -> {
+                        val reason = if (event.missingSensitive && missing.isNotEmpty()) "缺辅助码" else "未识别读音"
+                        addCount(reason)
+                        addSample("第 " + event.line + " 行 " + reason + "：" + event.raw.take(180))
+                    }
+                }
+            } else {
+                val sourceCounts = report.optJSONObject("counts")
+                if (sourceCounts != null) {
+                    val keys = sourceCounts.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        counts[key] = (counts[key] ?: 0) + sourceCounts.optInt(key, 0)
+                    }
+                }
+                val sourceSamples = report.optJSONArray("samples")
+                if (sourceSamples != null) for (index in 0 until sourceSamples.length()) addSample(sourceSamples.optString(index))
+                val sourceMissing = report.optJSONArray("missing")
+                if (sourceMissing != null) for (index in 0 until sourceMissing.length()) missing.add(sourceMissing.optString(index))
+            }
+            val sourcePolyphonicSamples = report.optJSONArray("polyphonicSamples")
+            if (sourcePolyphonicSamples != null) for (index in 0 until sourcePolyphonicSamples.length()) {
+                polyphonicSamples.add(sourcePolyphonicSamples.optString(index))
+            }
+            val sourceDetails = report.optJSONArray("polyphonicDetails")
+            if (sourceDetails != null) for (index in 0 until sourceDetails.length()) {
+                polyphonicDetails.put(sourceDetails.opt(index))
+            }
+        }
+
+        fun toJson(): JSONObject = JSONObject()
+            .put("no", no).put("coded", coded).put("counts", JSONObject(counts))
+            .put("samples", JSONArray(samples)).put("missing", JSONArray(missing.toList()))
+            .put("pyAdded", pyAdded).put("auxAdded", auxAdded).put("auxStripped", auxStripped)
+            .put("polyphonic", polyphonic).put("polyphonicSamples", JSONArray(polyphonicSamples))
+            .put("polyphonicDetails", polyphonicDetails).put("phase", phase).also {
+                autoPhase?.let { value -> it.put("autoPhase", value) }
+                specialPhase?.let { value -> it.put("specialPhase", value) }
+                if (pyReplaced != 0) it.put("pyReplaced", pyReplaced)
+            }
+    }
+
     private fun processLines(
         pinyin: KotlinPinyin,
         input: InputStream,
@@ -498,49 +719,315 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
             .onUnmappableCharacter(CodingErrorAction.REPORT)
         val reader = BufferedLineReader(InputStreamReader(LineBudgetInputStream(input, checkActive), decoder), checkActive)
         val writer = OutputStreamWriter(output, Charsets.UTF_8)
-        var sinceProgress = 0
-        try {
-            reader.forEachLine { raw, delimiter ->
+        val report = OrderedReportAccumulator()
+        val pending = ArrayDeque<ChunkTask>()
+        val inUse = BooleanArray(MAX_ROW_WORKERS)
+        val workerPinyin = arrayOfNulls<KotlinPinyin>(MAX_ROW_WORKERS)
+        val adaptive = AdaptiveWorkerLimit()
+        var sourceLine = 0
+        var bodyStarted = false
+        var prefixReportAdded = false
+        var currentLines = ArrayList<ChunkLine>()
+        var currentInputUnits = 0L
+        var linesSinceProgress = 0
+        var outputLineOffset = 0
+        var successful = false
+
+        fun writePrefix(converted: String?, delimiter: String) {
+            if (converted == null) return
+            if (converted.length > 2 * 1024 * 1024) throw ProcessingException("单行输出超过 2 MiB 字符预算，未截断输出")
+            synchronized(rowOutputLock) {
+                writer.write(converted)
+                writer.write(delimiter)
+            }
+        }
+
+        fun drainPrefixDetails() {
+            while (session.pendingDetailCount > 0) {
                 checkActive()
-                val converted = session.convertLine(raw, delimiter)
-                if (converted != null) {
-                    if (converted.length > 2 * 1024 * 1024) throw ProcessingException("单行输出超过 2 MiB 字符预算，未截断输出")
-                    writer.write(converted)
-                    writer.write(delimiter)
+                val details = session.takeDetails(POLYPHONIC_BATCH)
+                if (details.length() == 0) break
+                if (zipEntryName != null) repeat(details.length()) { index ->
+                    details.optJSONObject(index)?.optJSONObject("zipTarget")?.put("entryName", zipEntryName)
                 }
-                // Only actual ambiguity details use JSON; dictionary rows never cross a JS/JSON bridge.
-                while (session.pendingDetailCount > 0) {
+                synchronized(rowOutputLock) { detailWriter.append(details, fileName, fileId, fileModifiedAt) }
+            }
+        }
+
+        fun appendChunkDetails(detailFile: File, precedingOutputLines: Int) {
+            var batch = JSONArray()
+            var batchBytes = 0L
+            fun flushBatch() {
+                if (batch.length() == 0) return
+                synchronized(rowOutputLock) { detailWriter.append(batch, fileName, fileId, fileModifiedAt) }
+                batch = JSONArray()
+                batchBytes = 0L
+            }
+            detailFile.bufferedReader(Charsets.UTF_8).use { detailReader ->
+                while (true) {
                     checkActive()
-                    val details = session.takeDetails(POLYPHONIC_BATCH)
-                    if (details.length() == 0) break
-                    if (zipEntryName != null) repeat(details.length()) { index ->
-                        details.optJSONObject(index)?.optJSONObject("zipTarget")?.put("entryName", zipEntryName)
+                    val encoded = detailReader.readLine() ?: break
+                    val recordBytes = encoded.length.toLong() * 2L
+                    if (batch.length() >= POLYPHONIC_BATCH ||
+                        (batch.length() > 0 && batchBytes + recordBytes > MAX_DETAIL_BATCH_UTF16_BYTES)
+                    ) flushBatch()
+                    val detail = JSONObject(encoded)
+                    if (zipEntryName != null) {
+                        detail.optJSONObject("zipTarget")?.let { target ->
+                            target.put("outputLine", target.optInt("outputLine") + precedingOutputLines)
+                        }
                     }
-                    detailWriter.append(details, fileName, fileId, fileModifiedAt)
-                }
-                if (++sinceProgress >= 64) {
-                    sinceProgress = 0
-                    onProgress()
+                    batch.put(detail)
+                    batchBytes += recordBytes
+                    if (batch.length() >= POLYPHONIC_BATCH || batchBytes >= MAX_DETAIL_BATCH_UTF16_BYTES) flushBatch()
                 }
             }
+            flushBatch()
+        }
+
+        fun completeOldest() {
+            val task = pending.peekFirst() ?: return
+            val completed = awaitChunk(task, checkActive)
             checkActive()
-            val report = session.report() // Rejects an unclosed header before publication.
-            writer.flush()
+            synchronized(rowOutputLock) { writer.flush() }
+            FileInputStream(completed.outputFile).use { copyStream(it, output, checkActive) }
+            appendChunkDetails(completed.detailFile, outputLineOffset)
+            outputLineOffset += completed.outputLineCount
+            report.add(completed.report, completed.events, deferredSpecial = options.specialFormat != null)
+            if (completed.outputFile.exists() && !completed.outputFile.delete()) {
+                throw java.io.IOException("无法清理有序输出块临时文件")
+            }
+            if (completed.detailFile.exists() && !completed.detailFile.delete()) {
+                throw java.io.IOException("无法清理有序详情块临时文件")
+            }
+            pending.removeFirst()
+            inUse[task.slot] = false
+            adaptive.observe(completed)
             onProgress()
-            return report
+        }
+
+        fun submitCurrentChunk() {
+            if (currentLines.isEmpty()) return
+            while (pending.size >= adaptive.limit) completeOldest()
+            var slot = (0 until MAX_ROW_WORKERS).firstOrNull { !inUse[it] }
+            while (slot == null) {
+                completeOldest()
+                slot = (0 until MAX_ROW_WORKERS).firstOrNull { !inUse[it] }
+            }
+            val workerSlot = requireNotNull(slot)
+            val lines = currentLines.toList()
+            val tableForWorker = workerPinyin[workerSlot] ?: pinyin.newWorkerCopy().also {
+                workerPinyin[workerSlot] = it
+            }
+            val submittedAt = System.nanoTime()
+            val cancelled = AtomicBoolean(false)
+            val outputFileRef = AtomicReference<File?>(null)
+            val detailFileRef = AtomicReference<File?>(null)
+            val exited = CountDownLatch(1)
+            val future = FutureTask(Callable<ProcessedChunk> {
+                processChunk(lines, session, tableForWorker, options, fileName, fileId, fileModifiedAt,
+                    zipEntryName, submittedAt, cancelled, outputFileRef, detailFileRef, checkActive)
+            })
+            val task = ChunkTask(workerSlot, future, exited, cancelled, outputFileRef, detailFileRef)
+            rowWorkerPool.execute {
+                try {
+                    if (!future.isCancelled) future.run()
+                } finally {
+                    exited.countDown()
+                }
+            }
+            pending.addLast(task)
+            inUse[workerSlot] = true
+            currentLines = ArrayList()
+            currentInputUnits = 0L
+        }
+
+        try {
+            try {
+                reader.forEachLine { raw, delimiter ->
+                    checkActive()
+                    val lineNumber = ++sourceLine
+                    if (!bodyStarted && !session.isBodyCandidate(raw)) {
+                        writePrefix(session.convertLine(raw, delimiter), delimiter)
+                        drainPrefixDetails()
+                    } else {
+                        if (!bodyStarted) {
+                            session.prepareForChunks()
+                            outputLineOffset = session.outputLineCount
+                            report.add(session.report(), emptyList(), deferredSpecial = false)
+                            prefixReportAdded = true
+                            bodyStarted = true
+                        }
+                        val units = (raw.length.toLong() + delimiter.length) * 2L
+                        if (currentLines.isNotEmpty() &&
+                            (currentLines.size >= ROW_CHUNK_MAX_LINES || currentInputUnits + units > ROW_CHUNK_MAX_UTF16_BYTES)
+                        ) {
+                            submitCurrentChunk()
+                        }
+                        currentLines.add(ChunkLine(raw, delimiter, lineNumber, units))
+                        currentInputUnits += units
+                        if (currentLines.size >= ROW_CHUNK_MAX_LINES || currentInputUnits >= ROW_CHUNK_MAX_UTF16_BYTES) {
+                            submitCurrentChunk()
+                        }
+                    }
+                    if (++linesSinceProgress >= 64) {
+                        linesSinceProgress = 0
+                        onProgress()
+                    }
+                }
+            } finally {
+                if (closeInput) reader.close()
+            }
+            if (currentLines.isNotEmpty()) submitCurrentChunk()
+            while (pending.isNotEmpty()) completeOldest()
+            if (!prefixReportAdded) report.add(session.report(), emptyList(), deferredSpecial = false)
+            checkActive()
+            synchronized(rowOutputLock) { writer.flush() }
+            onProgress()
+            successful = true
+            return report.toJson()
         } finally {
-            // Do not close writer here: a ZIP entry shares its output stream with later entries.
-            if (closeInput) reader.close()
+            if (!successful) {
+                val outstanding = pending.toList()
+                outstanding.forEach { task ->
+                    task.cancelled.set(true)
+                    task.future.cancel(true)
+                }
+                outstanding.forEach { task ->
+                    awaitChunkExit(task)
+                    runCatching { task.outputFile.get()?.let { if (it.exists()) it.delete() } }
+                    runCatching { task.detailFile.get()?.let { if (it.exists()) it.delete() } }
+                    inUse[task.slot] = false
+                }
+            }
         }
     }
 
-    private fun copyStream(input: InputStream, output: OutputStream, checkActive: () -> Unit) {
+    private fun processChunk(
+        lines: List<ChunkLine>,
+        planSource: KotlinDictionarySession,
+        workerPinyin: KotlinPinyin,
+        options: ProcessOptions,
+        fileName: String,
+        fileId: String,
+        fileModifiedAt: Long,
+        zipEntryName: String?,
+        submittedAtNanos: Long,
+        cancelled: AtomicBoolean,
+        outputFileRef: AtomicReference<File?>,
+        detailFileRef: AtomicReference<File?>,
+        checkActive: () -> Unit,
+    ): ProcessedChunk {
+        val workerCheckActive: () -> Unit = {
+            checkActive()
+            if (Thread.currentThread().isInterrupted) throw kotlinx.coroutines.CancellationException("词库行块已取消")
+        }
+        workerCheckActive()
+        val session = planSource.newWorkerSession(lines.first().sourceLine, workerPinyin, workerCheckActive,
+            deferSpecialFailureClassification = options.specialFormat != null)
+        session.zipOutputCoordinates = zipEntryName != null
+        val outputFile = newOutputFile(".txt")
+        outputFileRef.set(outputFile)
+        var detailFile: File? = null
+        var successful = false
+        try {
+            val activeDetailFile = newOutputFile(".txt")
+            detailFile = activeDetailFile
+            detailFileRef.set(activeDetailFile)
+            val rawOutput = BufferedOutputStream(
+                SerializedSpaceCheckingOutputStream(FileOutputStream(outputFile), outputFile.parentFile!!, rowOutputLock),
+                READ_BUFFER_CHARS,
+            )
+            OutputStreamWriter(rawOutput, Charsets.UTF_8).use { writer ->
+                val rawDetailOutput = BufferedOutputStream(
+                    SerializedSpaceCheckingOutputStream(FileOutputStream(activeDetailFile), activeDetailFile.parentFile!!, rowOutputLock),
+                    READ_BUFFER_CHARS,
+                )
+                OutputStreamWriter(rawDetailOutput, Charsets.UTF_8).use { detailWriter ->
+                    for (line in lines) {
+                        workerCheckActive()
+                        val converted = session.convertLine(line.raw, line.delimiter)
+                        if (converted != null) {
+                            if (converted.length > 2 * 1024 * 1024) throw ProcessingException("单行输出超过 2 MiB 字符预算，未截断输出")
+                            writer.write(converted)
+                            writer.write(line.delimiter)
+                        }
+                        while (session.pendingDetailCount > 0) {
+                            workerCheckActive()
+                            val batch = session.takeDetails(POLYPHONIC_BATCH)
+                            if (batch.length() == 0) break
+                            if (zipEntryName != null) repeat(batch.length()) { index ->
+                                batch.optJSONObject(index)?.optJSONObject("zipTarget")?.put("entryName", zipEntryName)
+                            }
+                            for (index in 0 until batch.length()) {
+                                val detail = batch.optJSONObject(index) ?: continue
+                                detailWriter.write(detail.toString())
+                                detailWriter.write("\n")
+                            }
+                        }
+                    }
+                }
+            }
+            workerCheckActive()
+            val rowReport = session.report()
+            val events = session.takeDeferredEvents()
+            val result = ProcessedChunk(
+                outputFile = outputFile,
+                report = rowReport,
+                detailFile = activeDetailFile,
+                events = events,
+                outputLineCount = session.outputLineCount,
+                inputUnits = lines.sumOf { it.inputUnits },
+                submittedAtNanos = submittedAtNanos,
+                completedAtNanos = System.nanoTime(),
+            )
+            successful = true
+            return result
+        } finally {
+            if (!successful || cancelled.get() || Thread.currentThread().isInterrupted) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+                runCatching { detailFile?.let { if (it.exists()) it.delete() } }
+            }
+        }
+    }
+
+    private fun awaitChunk(task: ChunkTask, checkActive: () -> Unit): ProcessedChunk {
+        while (true) {
+            checkActive()
+            try {
+                return task.future.get(50, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                // Poll at a bounded interval so coroutine cancellation reaches workers promptly.
+            } catch (error: ExecutionException) {
+                throw error.cause ?: error
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw kotlinx.coroutines.CancellationException("协调线程被中断").also { it.initCause(error) }
+            }
+        }
+    }
+
+    private fun awaitChunkExit(task: ChunkTask) {
+        var interrupted = false
+        while (true) {
+            try {
+                task.exited.await()
+                break
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
+    }
+
+    private fun copyStream(input: InputStream, output: OutputStream, checkActive: () -> Unit, onProgress: () -> Unit = {}) {
         val buffer = ByteArray(READ_BUFFER_CHARS)
         while (true) {
             checkActive()
             val read = input.read(buffer)
             if (read < 0) break
-            output.write(buffer, 0, read)
+            synchronized(rowOutputLock) { output.write(buffer, 0, read) }
+            onProgress()
         }
     }
 

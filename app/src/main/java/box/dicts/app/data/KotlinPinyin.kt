@@ -55,6 +55,13 @@ internal class KotlinPinyin private constructor(private val source: Source) {
         openAsset().use { readTables(it, checkActive) }
     })
 
+    private constructor(sharedTables: Tables) : this(Source { sharedTables }) {
+        loadedTables = sharedTables
+    }
+
+    /** Shares only immutable source tables; LRU caches are new for each worker instance. */
+    internal fun newWorkerCopy(): KotlinPinyin = KotlinPinyin(loadTables())
+
     @Volatile private var loadedTables: Tables? = null
     private val loadLock = Any()
     private val tables: Tables get() = loadTables()

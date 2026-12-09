@@ -163,6 +163,83 @@ class KotlinEngineMigrationAndroidTest {
     private fun cacheOutputs(): Set<String> = context.cacheDir.listFiles().orEmpty()
         .filter { it.name.startsWith("dict-out-") }.map { it.absolutePath }.toSet()
 
+    @Test fun parallelChunksPreserveLegacyOutputReportsDetailsAndZipOrder() = runBlocking {
+        val source = File.createTempFile("dict-parallel-", ".yaml", context.cacheDir)
+        val specialSource = File.createTempFile("dict-parallel-special-", ".txt", context.cacheDir)
+        val archive = File.createTempFile("dict-parallel-", ".zip", context.cacheDir)
+        val native = KotlinProcessingEngine(context)
+        val legacy = LegacyJsProcessingEngine(context)
+        val ordinary = buildString {
+            append("---\r\nname: parallel\nsort: original\ncolumns: [text, code, weight]\n...\n")
+            repeat(6144) { index ->
+                when (index % 4) {
+                    0 -> append("银行\t\t5\r\n")
+                    1 -> append("重庆\t\t7\r")
+                    2 -> append("你好\tni;old hao;old\t3\n")
+                    else -> append("A你好1\t\t9\r\n")
+                }
+            }
+        }
+        try {
+            source.writeText(ordinary, Charsets.UTF_8)
+            for (mode in ProcessMode.entries) {
+                compare(source, ProcessOptions(mode = mode, replacePinyin = true), native, legacy)
+            }
+
+            val format = SpecialDictionaryFormat("parallel-special", "parallel", "parallel", "parallel",
+                1, 2, "-", ";")
+            specialSource.writeText(buildString {
+                repeat(6144) { index ->
+                    when (index % 3) {
+                        0 -> append("龘\t\r\n")
+                        1 -> append("𠀀\t\n")
+                        else -> append("银行\t\r")
+                    }
+                }
+            }, Charsets.UTF_8)
+            compare(specialSource, ProcessOptions(specialFormat = format), native, legacy)
+
+            ZipOutputStream(archive.outputStream()).use { zip ->
+                zip.putNextEntry(ZipEntry("before.bin")); zip.write(byteArrayOf(0, 1, -1)); zip.closeEntry()
+                zip.putNextEntry(ZipEntry("nested/words.yaml")); zip.write(ordinary.toByteArray(Charsets.UTF_8)); zip.closeEntry()
+                zip.putNextEntry(ZipEntry("after.bin")); zip.write(byteArrayOf(13, 10, 42)); zip.closeEntry()
+            }
+            val input = InputFile("parallel-zip", archive.name, archive)
+            var expected: ProcessOutcome? = null
+            var actual: ProcessOutcome? = null
+            try {
+                expected = legacy.process(input, ProcessOptions()) {}
+                actual = native.process(input, ProcessOptions()) {}
+                fun entries(file: File): List<Pair<String, ByteArray>> = buildList {
+                    ZipInputStream(file.inputStream()).use { zip ->
+                        while (true) {
+                            val entry = zip.nextEntry ?: break
+                            add(entry.name to zip.readBytes())
+                            zip.closeEntry()
+                        }
+                    }
+                }
+                val expectedEntries = entries(expected.outputs.single().file)
+                val actualEntries = entries(actual.outputs.single().file)
+                assertEquals(expectedEntries.map { it.first }, actualEntries.map { it.first })
+                expectedEntries.zip(actualEntries).forEach { (a, b) -> assertArrayEquals(a.second, b.second) }
+                assertEquals(expected.result.totalLines, actual.result.totalLines)
+                assertEquals(expected.result.counts, actual.result.counts)
+                assertEquals(expected.result.samples, actual.result.samples)
+                assertEquals(expected.result.missingChars, actual.result.missingChars)
+                assertEquals(expected.result.ambiguousCount, actual.result.ambiguousCount)
+                val expectedDetails = details(expected.result).map { canonicalJson(org.json.JSONObject(it)) }
+                val actualDetails = details(actual.result).map { canonicalJson(org.json.JSONObject(it)) }
+                assertEquals(expectedDetails, actualDetails)
+            } finally {
+                remove(actual); remove(expected)
+            }
+        } finally {
+            native.close(); legacy.close()
+            source.delete(); specialSource.delete(); archive.delete()
+        }
+    }
+
     @Test fun malformedInputUnclosedHeaderOversizedLineAndUnsafeZipFailWithoutOutput() = runBlocking {
         val native = KotlinProcessingEngine(context)
         val source = File.createTempFile("dict-reject-", ".yaml", context.cacheDir)
@@ -205,7 +282,8 @@ class KotlinEngineMigrationAndroidTest {
             val before = cacheOutputs()
             try {
                 native.process(InputFile("cancel-test", source.name, source), ProcessOptions()) { progress ->
-                    if (progress > 0f) throw CancellationException("test cancellation")
+                    // Reach the bounded chunk pipeline before cancellation, then verify workers join and clean up.
+                    if (progress >= 0.2f) throw CancellationException("test cancellation")
                 }
                 fail("Expected cancellation")
             } catch (_: CancellationException) { }
