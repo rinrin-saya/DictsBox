@@ -2003,6 +2003,7 @@ class MainViewModel(
     suspend fun replaceAmbiguousReading(
         fileId: String, line: Int, syllableIndex: Int, reading: String,
         replacementValue: String? = null, expectedValue: String? = null, expectedWord: String? = null,
+        toneChange: Boolean = false,
     ): Boolean = withContext(Dispatchers.IO) {
         outputPatchMutex.withLock {
             if (_state.value.processing) return@withLock false
@@ -2019,6 +2020,8 @@ class MainViewModel(
             val summary = zipDetail?.let { resultsByFile[owner]?.ambiguousFiles?.firstOrNull { it.fileId == fileId } }
             if (zipDetail != null && (!ownerFile.name.endsWith(".zip", ignoreCase = true) || outputs.size != 1 || summary == null)) return@withLock false
             if (format != null && (replacementValue == null || expectedValue == null || expectedWord.isNullOrBlank())) return@withLock false
+            if (toneChange && (format?.alignFlypy == true || replacementValue == null || expectedValue.isNullOrBlank() || expectedWord.isNullOrBlank() ||
+                    reading != replacementValue || replacementValue != neutralTonePinyin(expectedValue) || replacementValue == expectedValue)) return@withLock false
             val activeContext = coroutineContext
             fun outputIsCurrent() = isTrackedFile(owner) && outputsByFile[owner]?.getOrNull(outputIndex) === output &&
                 (summary == null || resultsByFile[owner]?.ambiguousFiles?.any { it === summary } == true)
@@ -2033,12 +2036,22 @@ class MainViewModel(
                     _state.update { it.copy(message = "该 ZIP 记录缺少安全定位信息，请重新导入处理后再替换") }
                     return@withLock false
                 }
-                val detail = entry.readings.firstOrNull { it.index == syllableIndex } ?: return@withLock false
-                if (reading != detail.used && reading !in detail.others) return@withLock false
-                val selected = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[fileId]?.get("$line:$syllableIndex") } ?: detail.used
-                val expected = detail.replacementValues[selected] ?: return@withLock false
-                val replacement = detail.replacementValues[reading] ?: return@withLock false
-                if ((expectedValue != null && expectedValue != expected) || (replacementValue != null && replacementValue != replacement)) return@withLock false
+                val overrides = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[fileId]?.toMap().orEmpty() }
+                val projected = listOf(entry).withReadingOverrides(overrides).single()
+                val expected = projected.pinyin.split(' ').getOrNull(syllableIndex)?.takeIf { it.isNotBlank() }
+                    ?: return@withLock false
+                if (expectedValue != null && expectedValue != expected) return@withLock false
+                val replacement = if (toneChange) {
+                    val toneEligible = syllableIndex in projected.pinyinTokenIndicesForHanCharacters(projected.pinyin)
+                    val neutral = neutralTonePinyin(expected)
+                    if (!toneEligible || reading != neutral || replacementValue != neutral || neutral == expected) return@withLock false
+                    neutral
+                } else {
+                    val detail = projected.readings.firstOrNull { it.index == syllableIndex } ?: return@withLock false
+                    if (reading != detail.used && reading !in detail.others) return@withLock false
+                    detail.replacementValues[reading] ?: return@withLock false
+                }
+                if (replacementValue != null && replacementValue != replacement) return@withLock false
                 Triple(target, replacement, expected)
             } else null
             val (candidate, revision) = try {
@@ -2069,7 +2082,7 @@ class MainViewModel(
                     OutputLinePatcher.replaceZipReading(
                         output = candidate, entryNumber = zipDetail.entryNumber, target = spec.first,
                         syllableIndex = syllableIndex, reading = reading, replacementValue = spec.second,
-                        expectedValue = spec.third, expectedWord = requireNotNull(expectedWord), checkActive = checkActive,
+                        expectedValue = spec.third, expectedWord = requireNotNull(expectedWord), toneChange = toneChange, checkActive = checkActive,
                         commitIfCurrent = publish,
                     )
                 } else {
@@ -2078,7 +2091,7 @@ class MainViewModel(
                         wordColumn = format?.wordColumn ?: current.wordColumn, syllableIndex = syllableIndex, reading = reading,
                         auxSeparator = format?.auxiliarySeparator ?: current.auxSeparator, tokenSeparator = format?.pinyinSeparator,
                         alignFlypy = format?.alignFlypy == true, replacementValue = replacementValue, expectedValue = expectedValue,
-                        expectedWord = expectedWord, checkActive = checkActive,
+                        expectedWord = expectedWord, toneChange = toneChange, checkActive = checkActive,
                     )
                     patched && publish { }
                 }
