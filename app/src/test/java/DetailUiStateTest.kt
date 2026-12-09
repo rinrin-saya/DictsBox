@@ -22,6 +22,18 @@ class DetailUiStateTest {
         assertEquals("windows10", neutralTonePinyin("windows10"))
     }
 
+    @Test fun neutralToneAlternativesShowUniqueLightTonePinyinAndExcludeCurrent() {
+        val reading = AmbiguousReading(
+            character = "啊",
+            used = "ā",
+            others = listOf("á", "ǎ", "à"),
+            index = 0,
+            replacementValues = mapOf("á" to "á", "ǎ" to "ǎ", "à" to "à"),
+        )
+        assertEquals(listOf("á" to "a"), reading.neutralToneAlternatives("ā"))
+        assertEquals(emptyList<Pair<String, String>>(), reading.neutralToneAlternatives("a"))
+    }
+
     @Test fun neutralToneProjectionUpdatesNonPolyphonicSyllables() {
         val source = entry().copy(
             pinyin = "ā mā hā",

@@ -2020,8 +2020,8 @@ class MainViewModel(
             val summary = zipDetail?.let { resultsByFile[owner]?.ambiguousFiles?.firstOrNull { it.fileId == fileId } }
             if (zipDetail != null && (!ownerFile.name.endsWith(".zip", ignoreCase = true) || outputs.size != 1 || summary == null)) return@withLock false
             if (format != null && (replacementValue == null || expectedValue == null || expectedWord.isNullOrBlank())) return@withLock false
-            if (toneChange && (format?.alignFlypy == true || replacementValue == null || expectedValue.isNullOrBlank() || expectedWord.isNullOrBlank() ||
-                    reading != replacementValue || replacementValue != neutralTonePinyin(expectedValue) || replacementValue == expectedValue)) return@withLock false
+            if (toneChange && (format?.alignFlypy == true || replacementValue.isNullOrBlank() || expectedValue.isNullOrBlank() || expectedWord.isNullOrBlank() ||
+                    reading != replacementValue || replacementValue != neutralTonePinyin(replacementValue) || replacementValue == expectedValue)) return@withLock false
             val activeContext = coroutineContext
             fun outputIsCurrent() = isTrackedFile(owner) && outputsByFile[owner]?.getOrNull(outputIndex) === output &&
                 (summary == null || resultsByFile[owner]?.ambiguousFiles?.any { it === summary } == true)
@@ -2038,14 +2038,20 @@ class MainViewModel(
                 }
                 val overrides = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[fileId]?.toMap().orEmpty() }
                 val projected = listOf(entry).withReadingOverrides(overrides).single()
-                val expected = projected.pinyin.split(' ').getOrNull(syllableIndex)?.takeIf { it.isNotBlank() }
+                val projectedPinyin = stripAuxiliaryCodesFromPinyin(projected.pinyin, target.auxSeparator)
+                val pinyinTokens = Regex("""[^\s'’]+""").findAll(projectedPinyin).map { it.value }.toList()
+                val expected = pinyinTokens.getOrNull(syllableIndex)?.takeIf { it.isNotBlank() }
                     ?: return@withLock false
                 if (expectedValue != null && expectedValue != expected) return@withLock false
                 val replacement = if (toneChange) {
-                    val toneEligible = syllableIndex in projected.pinyinTokenIndicesForHanCharacters(projected.pinyin)
-                    val neutral = neutralTonePinyin(expected)
-                    if (!toneEligible || reading != neutral || replacementValue != neutral || neutral == expected) return@withLock false
-                    neutral
+                    val toneEligible = syllableIndex in projected.pinyinTokenIndicesForHanCharacters(projectedPinyin)
+                    val neutralCurrent = neutralTonePinyin(expected)
+                    val isCurrentToneChange = replacementValue == neutralCurrent && neutralCurrent != expected
+                    val isNeutralAlternative = projected.readings.firstOrNull { it.index == syllableIndex }
+                        ?.neutralToneAlternatives(expected)
+                        ?.any { it.second == reading && it.second == replacementValue } == true
+                    if (!toneEligible || (!isCurrentToneChange && !isNeutralAlternative)) return@withLock false
+                    requireNotNull(replacementValue)
                 } else {
                     val detail = projected.readings.firstOrNull { it.index == syllableIndex } ?: return@withLock false
                     if (reading != detail.used && reading !in detail.others) return@withLock false

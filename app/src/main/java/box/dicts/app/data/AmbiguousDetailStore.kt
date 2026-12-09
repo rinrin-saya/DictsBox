@@ -388,8 +388,9 @@ internal object OutputLinePatcher {
         if (expectedWord != null && word != expectedWord) return null
         val code = raw.substring(codeSpan.start, codeSpan.end)
         if (toneChange) {
+            val neutralValue = replacementValue ?: reading
             if (alignFlypy || expectedWord.isNullOrBlank() || expectedValue.isNullOrBlank() ||
-                (replacementValue ?: reading) != neutralTonePinyin(expectedValue)) return null
+                neutralValue.isBlank() || neutralValue != neutralTonePinyin(neutralValue) || neutralValue == expectedValue) return null
             val pinyinTokens = tokenSpans(code, tokenSeparator).map { span ->
                 val token = code.substring(span.start, span.end)
                 val auxAt = if (auxSeparator.isEmpty()) -1 else token.indexOf(auxSeparator)

@@ -297,6 +297,14 @@ internal fun neutralTonePinyin(value: String): String {
 
 private val PINYIN_TONE_MARKS = setOf(0x0304, 0x0301, 0x030C, 0x0300)
 
+/** Return unique neutral-tone outputs for available alternatives, excluding the current reading. */
+internal fun AmbiguousReading.neutralToneAlternatives(currentPinyin: String): List<Pair<String, String>> =
+    others.mapNotNull { reading ->
+        if (reading == currentPinyin) return@mapNotNull null
+        val neutral = neutralTonePinyin(replacementValues[reading] ?: reading)
+        neutral.takeIf { it.isNotBlank() && it != currentPinyin }?.let { reading to it }
+    }.distinctBy { it.second }
+
 /** Map token indexes to Han; uncertain mixed-word alignments fail closed. */
 internal fun AmbiguousEntry.pinyinTokenIndicesForHanCharacters(pinyinText: String = pinyin): Set<Int> =
     pinyinTokenIndicesForHanCharacters(word, pinyinText)
