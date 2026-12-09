@@ -12,6 +12,14 @@ internal data class KotlinSessionSampleEvent(val line: Int, val sample: String) 
 internal data class KotlinSessionMissingEvent(val line: Int, val character: String) : KotlinSessionEvent
 internal data class KotlinSessionSpecialFailureEvent(val line: Int, val raw: String, val missingSensitive: Boolean) : KotlinSessionEvent
 
+/** Bounded caches owned exclusively by one worker slot for the duration of an input stream. */
+internal class KotlinDictionaryCaches {
+    val validSyllables = HashMap<String, Boolean>()
+    val strictSyllables = HashMap<String, Boolean>()
+    val flypyCodes = HashMap<String, List<String>>()
+    val canonicalReadings = HashMap<String, String>()
+}
+
 /**
  * Stateful, streaming port of dict_engine.js at d882a137 (including bc4afcb's weight fixes).
  * Input/output ownership, byte/ZIP budgets and decoding belong to KotlinProcessingEngine.
@@ -23,6 +31,7 @@ internal class KotlinDictionarySession(
     private val table: Map<String, String>,
     private val pinyin: KotlinPinyin,
     private val checkActive: () -> Unit = {},
+    private val caches: KotlinDictionaryCaches = KotlinDictionaryCaches(),
 ) {
     private data class Span(val start: Int, val end: Int)
     private data class Row(val spans: List<Span>, val fields: MutableList<String>)
@@ -73,10 +82,10 @@ internal class KotlinDictionarySession(
     private val missing = linkedSetOf<String>()
     private val polyphonicSamples = ArrayDeque<String>()
     private val details = ArrayDeque<JSONObject>()
-    private val validCache = HashMap<String, Boolean>()
-    private val strictCache = HashMap<String, Boolean>()
-    private val flypyCodeCache = HashMap<String, List<String>>()
-    private val canonicalCache = HashMap<String, String>()
+    private val validCache = caches.validSyllables
+    private val strictCache = caches.strictSyllables
+    private val flypyCodeCache = caches.flypyCodes
+    private val canonicalCache = caches.canonicalReadings
     private val deferredEvents = ArrayList<KotlinSessionEvent>()
     private var frozenPlan: ProcessingPlan? = null
     private var deferSpecialDiagnostics = false
@@ -96,10 +105,11 @@ internal class KotlinDictionarySession(
         table: Map<String, String>,
         pinyin: KotlinPinyin,
         checkActive: () -> Unit,
+        caches: KotlinDictionaryCaches,
         plan: ProcessingPlan,
         firstLineNumber: Int,
         deferSpecialDiagnostics: Boolean,
-    ) : this(options, table, pinyin, checkActive) {
+    ) : this(options, table, pinyin, checkActive, caches) {
         if (firstLineNumber < 1) throw IllegalArgumentException("行号必须从 1 开始")
         layout = plan.layout
         sortOriginal = plan.sortOriginal
@@ -138,10 +148,11 @@ internal class KotlinDictionarySession(
         workerPinyin: KotlinPinyin,
         workerCheckActive: () -> Unit,
         deferSpecialFailureClassification: Boolean,
+        workerCaches: KotlinDictionaryCaches = KotlinDictionaryCaches(),
     ): KotlinDictionarySession {
         checkActive()
         val plan = frozenPlan ?: throw IllegalStateException("并行处理计划尚未冻结")
-        return KotlinDictionarySession(options, table, workerPinyin, workerCheckActive, plan,
+        return KotlinDictionarySession(options, table, workerPinyin, workerCheckActive, workerCaches, plan,
             firstLineNumber, deferSpecialFailureClassification)
     }
 

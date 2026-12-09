@@ -332,6 +332,24 @@ class KotlinDictionarySessionTest {
         } catch (_: ProcessingException) { }
     }
 
+    @Test fun workerCachesAreReusableAcrossSequentialChunkSessions() {
+        val options = ProcessOptions()
+        val pinyin = phonetics()
+        val plan = KotlinDictionarySession(options, table, pinyin)
+        plan.prepareForChunks()
+        val caches = KotlinDictionaryCaches()
+
+        val first = plan.newWorkerSession(1, pinyin, {}, false, caches)
+        val firstOutput = first.convertLine("你好\tni hao")
+        assertTrue(caches.validSyllables.isNotEmpty())
+        assertTrue(caches.strictSyllables.isNotEmpty())
+
+        val next = plan.newWorkerSession(2, pinyin, {}, false, caches)
+        assertEquals(firstOutput, next.convertLine("你好\tni hao"))
+        assertEquals(1, first.report().getInt("no"))
+        assertEquals(2, next.report().getInt("no"))
+    }
+
     @Test fun reportAndDrainsRemainUsableForEmptyInput() {
         val engine = session()
         assertEquals(0, engine.report().getInt("no"))
