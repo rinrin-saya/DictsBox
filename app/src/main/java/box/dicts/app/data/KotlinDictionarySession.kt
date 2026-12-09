@@ -289,9 +289,9 @@ internal class KotlinDictionarySession(
         if (options.mode == ProcessMode.AUX_ONLY || options.mode == ProcessMode.AUX_STRIP) return weighted(note("无 code", raw))
         val addAux = effectiveMode == ProcessMode.PINYIN_AND_AUX
         val py: String
-        if (characters(word).all(::isHan)) {
-            val syllables = generateSyllables(word) ?: return weighted(note("未识别读音", raw))
+        if (isAllHan(word)) {
             val chars = characters(word)
+            val syllables = generateSyllables(word, chars) ?: return weighted(note("未识别读音", raw))
             if (addAux && !requireAux(chars)) return weighted(note("缺辅助码", raw))
             py = syllables.mapIndexed { index, reading -> if (addAux) reading + options.auxSeparator + table.getValue(chars[index]) else reading }.joinToString(" ")
         } else {
@@ -475,9 +475,10 @@ internal class KotlinDictionarySession(
         if (word.isEmpty()) return note("缺少词语列", raw)
         val py = row.fields.getOrElse(p) { "" }
         if (jsTrim(py).isEmpty()) return note("无 code", raw)
-        val chars = characters(word)
+        val allHan = isAllHan(word)
+        val chars = if (allHan) characters(word) else emptyList()
         val out: String
-        if (!chars.all(::isHan)) {
+        if (!allHan) {
             if (!isValidWord(word) && !isDigitWord(word, py, options.auxSeparator)) return note("混合非汉字", raw)
             val mixed = analyzeMixedCode(word, py, options.auxSeparator) ?: return note("混合非汉字", raw)
             val cells = mixed.tokenToUnit.filter { it >= 0 }.map { mixed.units[it].text }
@@ -520,9 +521,10 @@ internal class KotlinDictionarySession(
     private fun replacePinyinInRow(raw: String, row: Row, w: Int, p: Int, addAux: Boolean, replaceAux: Boolean): String {
         val span = row.spans.getOrNull(p) ?: return raw
         val word = withoutBom(row.fields.getOrElse(w) { "" })
-        val chars = characters(word)
+        val allHan = isAllHan(word)
+        val chars = if (allHan) characters(word) else emptyList()
         val py = raw.substring(span.start, span.end)
-        val mixed = if (!chars.all(::isHan)) analyzeMixedCode(word, py, options.auxSeparator) ?: return note("字音数量不匹配", raw) else null
+        val mixed = if (!allHan) analyzeMixedCode(word, py, options.auxSeparator) ?: return note("字音数量不匹配", raw) else null
         val syllables: List<String>
         if (mixed == null) {
             syllables = generateSyllables(word) ?: return note("未识别读音", raw)
@@ -562,10 +564,10 @@ internal class KotlinDictionarySession(
         return replaceField(raw, row, p, out)
     }
 
-    private fun generateSyllables(word: String): List<String>? {
+    private fun generateSyllables(word: String, charUnits: List<String>? = null): List<String>? {
         checkActive()
         val generated = pinyin.generate(word, options.tone, checkActive) ?: return null
-        val chars = characters(word)
+        val chars = charUnits ?: characters(word)
         if (generated.size != chars.size || generated.any { !validSyllable(it) }) return null
         return generated.mapIndexed { index, reading ->
             checkActive()
@@ -626,7 +628,7 @@ internal class KotlinDictionarySession(
         val fields = splitFields(raw).toMutableList()
         val word = withoutBom(fields.getOrElse(wordColumn) { "" })
         if (word.isEmpty()) return note("缺少词语列", raw)
-        if (!characters(word).any(::isHan)) return note("无汉字可刷拼音", raw)
+        if (!isValidWord(word)) return note("无汉字可刷拼音", raw)
         val current = fields.getOrElse(pinyinColumn) { "" }
         val mode = if (aux.isNotEmpty()) options.mode else ProcessMode.PINYIN_ONLY
         val addAux = mode == ProcessMode.PINYIN_AND_AUX || mode == ProcessMode.AUX_ONLY
@@ -721,8 +723,9 @@ internal class KotlinDictionarySession(
     }
 
     private fun notePolyphonic(word: String, output: String, target: Layout, generated: Boolean) {
+        if (!generated) return
         val chars = characters(word)
-        if (!generated || chars.size < 2) return
+        if (chars.size < 2) return
         val unique = chars.filter { pinyin.isPolyphonic(it) }.distinct()
         if (unique.isEmpty()) return
         val p = target.p ?: (target.w + 1)
@@ -919,10 +922,10 @@ internal class KotlinDictionarySession(
     }
 
     private fun matchesCode(code: String, word: String, aux: String, allowApostrophe: Boolean = false): Boolean {
-        val chars = characters(word)
-        if (chars.isEmpty()) return false
+        if (word.isEmpty()) return false
         val text = jsTrim(code)
-        if (chars.all(::isHan)) {
+        if (isAllHan(word)) {
+            val chars = characters(word)
             val tokens = (if (allowApostrophe) STRIP_DELIMITER else SPACE_RUN).split(text).filter { it.isNotEmpty() }
             return tokens.size == chars.size && tokens.all { strictSyllable(auxBase(it, aux)) }
         }
@@ -1004,7 +1007,7 @@ internal class KotlinDictionarySession(
     }
 
     private fun isDigitWord(word: String, code: String, aux: String): Boolean =
-        characters(word).none(::isHan) && analyzeMixedCode(word, code, aux)?.digitPinyin == true
+        !isValidWord(word) && analyzeMixedCode(word, code, aux)?.digitPinyin == true
 
     private fun validSyllable(value: String): Boolean {
         validCache[value]?.let { return it }
@@ -1150,13 +1153,28 @@ internal class KotlinDictionarySession(
             while (index < value.length) { val cp = value.codePointAt(index); out.add(String(Character.toChars(cp))); index += Character.charCount(cp) }
             return out
         }
-        private fun isHan(value: String): Boolean {
-            if (value.isEmpty()) return false
-            val cp = value.codePointAt(0)
-            return cp == 0x3007 || cp in 0x3400..0x4dbf || cp in 0x4e00..0x9fff || cp in 0x20000..0x2ebef || cp in 0x30000..0x3134f
+        private fun isHan(value: String): Boolean = value.isNotEmpty() && isHanCodePoint(value.codePointAt(0))
+        private fun isHanCodePoint(cp: Int): Boolean =
+            cp == 0x3007 || cp in 0x3400..0x4dbf || cp in 0x4e00..0x9fff || cp in 0x20000..0x2ebef || cp in 0x30000..0x3134f
+        private fun isAllHan(value: String): Boolean {
+            var index = 0
+            while (index < value.length) {
+                val cp = value.codePointAt(index)
+                if (!isHanCodePoint(cp)) return false
+                index += Character.charCount(cp)
+            }
+            return true
         }
         // This intentionally mirrors the JS's permissive any-Han predicate, not a new whitelist.
-        private fun isValidWord(word: String): Boolean = characters(word).any(::isHan)
+        private fun isValidWord(word: String): Boolean {
+            var index = 0
+            while (index < word.length) {
+                val cp = word.codePointAt(index)
+                if (isHanCodePoint(cp)) return true
+                index += Character.charCount(cp)
+            }
+            return false
+        }
         private fun isJsWhitespace(char: Char): Boolean = char in "\t\n\u000b\u000c\r \u00a0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff" || char in '\u2000'..'\u200a'
         private fun jsTrim(value: String): String = value.trim(::isJsWhitespace)
         private fun withoutBom(value: String): String = value.removePrefix("\uFEFF")
