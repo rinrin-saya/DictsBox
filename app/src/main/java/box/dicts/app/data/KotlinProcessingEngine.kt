@@ -62,7 +62,7 @@ private const val MAX_DETAIL_BATCH_UTF16_BYTES = 512L * 1024L
 private const val READ_BUFFER_CHARS = 64 * 1024
 private const val PROGRESS_INTERVAL_NS = 80_000_000L
 private const val MAX_ROW_WORKERS = 4
-private const val ROW_CHUNK_MAX_LINES = 512
+private const val ROW_CHUNK_MAX_LINES = 1024
 private const val ROW_CHUNK_MAX_UTF16_BYTES = 512L * 1024L
 private const val ADAPTIVE_WINDOW_CHUNKS = 4
 
@@ -558,7 +558,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
 
     /** Slow, hysteretic 1..4 controller; promotion requires two consecutive gain windows. */
     private class AdaptiveWorkerLimit {
-        var limit: Int = 1
+        var limit: Int = 2
             private set
         private var chunks = 0
         private var units = 0L
@@ -815,7 +815,8 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                 slot = (0 until MAX_ROW_WORKERS).firstOrNull { !inUse[it] }
             }
             val workerSlot = requireNotNull(slot)
-            val lines = currentLines.toList()
+            val lines = currentLines // Transfer ownership; the coordinator replaces this buffer below.
+            val chunkInputUnits = currentInputUnits
             val tableForWorker = workerPinyin[workerSlot] ?: pinyin.newWorkerCopy().also {
                 workerPinyin[workerSlot] = it
             }
@@ -826,7 +827,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
             val exited = CountDownLatch(1)
             val future = FutureTask(Callable<ProcessedChunk> {
                 processChunk(lines, session, tableForWorker, options, fileName, fileId, fileModifiedAt,
-                    zipEntryName, submittedAt, cancelled, outputFileRef, detailFileRef, checkActive)
+                    zipEntryName, chunkInputUnits, submittedAt, cancelled, outputFileRef, detailFileRef, checkActive)
             })
             val task = ChunkTask(workerSlot, future, exited, cancelled, outputFileRef, detailFileRef)
             rowWorkerPool.execute {
@@ -912,6 +913,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         fileId: String,
         fileModifiedAt: Long,
         zipEntryName: String?,
+        chunkInputUnits: Long,
         submittedAtNanos: Long,
         cancelled: AtomicBoolean,
         outputFileRef: AtomicReference<File?>,
@@ -977,7 +979,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                 detailFile = activeDetailFile,
                 events = events,
                 outputLineCount = session.outputLineCount,
-                inputUnits = lines.sumOf { it.inputUnits },
+                inputUnits = chunkInputUnits,
                 submittedAtNanos = submittedAtNanos,
                 completedAtNanos = System.nanoTime(),
             )
