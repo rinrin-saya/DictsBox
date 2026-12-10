@@ -11,7 +11,7 @@
 - **Compose Multiplatform 与 AndroidX**：Compose Runtime、Compose Foundation、Compose UI、Compose Components Resources，以及 AndroidX Activity Compose、Core KTX、Lifecycle ViewModel Compose、DataStore Preferences、Graphics Path，均采用 Apache License 2.0。Graphics Path 使用的本地原生库包含 16 KB RELRO 对齐补丁。
 - **Miuix 0.9.5-rc03**：`miuix-ui`、`miuix-glass`、`miuix-preference`、`miuix-icons-symbol` 及其 `miuix-blur` 等配套依赖，采用 Apache License 2.0。
 - **QuickJS（测试 oracle）**：QuickJS 2021-03-27 引擎采用 MIT License；`app.cash/quickjs-java` 包装采用 Apache License 2.0。本项目保留基于 app.cash 0.9.2 包装重新编译、用于 16 KB 页面兼容的本地 AAR（`app/libs/quickjs-android-0.9.2-16kb.aar`），仅供迁移差分的 Android 仪器测试使用，不作为生产处理引擎依赖。
-- **pinyin-pro 3.27.0**：MIT License，Copyright (c) 2022-present zh-lx。生产运行时由 Kotlin `KotlinPinyin` 使用构建时从仓库固定 bundle 提取的字符、词组、数词规则和现有 zi 权重数据；生成的 TSV 保留 MIT 声明，不执行 pinyin-pro JavaScript。提取脚本核验 bundle git blob `3e99fe6a2420c10d6fa656790952da4e5bcf5d3d` 与 zi 权重 blob `b0d4d9fcb2851c805cf2af5efe38b1f101d9c5ec`。原始 JS 仅编入 instrumented test oracle，不进入生产 APK。
+- **pinyin-pro 3.27.0**：MIT License，Copyright (c) 2022-present zh-lx。生产正文运行时由 C++ 原生引擎使用构建时从仓库固定 bundle 提取的字符、词组、数词规则和现有 zi 权重数据；Kotlin 实现保留用于头部／列探测和差分参考；生成的 TSV 保留 MIT 声明，不执行 pinyin-pro JavaScript。提取脚本核验 bundle git blob `3e99fe6a2420c10d6fa656790952da4e5bcf5d3d` 与 zi 权重 blob `b0d4d9fcb2851c805cf2af5efe38b1f101d9c5ec`。原始 JS 仅编入 instrumented test oracle，不进入生产 APK。
 - **Kotlinx Coroutines / Kotlinx Serialization**：Apache License 2.0。
 - **JetBrains Annotations**：Apache License 2.0。
 - **Guava ListenableFuture**：Apache License 2.0。
@@ -43,3 +43,48 @@
 - rime-wanxiang：https://github.com/amzxyz/rime-wanxiang/tree/47f0c48787ce08d6c37526a2612163a946de5668
 - 渊默码：https://github.com/yuanz-12/momo
 - kirakira：https://github.com/LikeLucia/kirakira/tree/8746a2bb53355bf1b775fe0874a3ef5993278ec7
+
+## Unicode 标准化与大小写数据
+
+C++ 正文引擎的固化 Unicode 映射由生成时 ECMAScript 的 NFD/NFC、大小写和 Unicode 属性查询提取。原生成工具未提供 Unicode 版本号，不将其表述为特定 Android ICU 版本；运行时不依赖 JavaScript。标准化算法为本项目实现，Unicode 数据随附官方 Unicode License V3 声明。官方来源：https://www.unicode.org/license.txt（读取于 2026-12-09）。
+
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.

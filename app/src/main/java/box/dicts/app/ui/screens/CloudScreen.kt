@@ -368,13 +368,15 @@ fun CloudScreen(
                 onHeaderClick = { syncExpanded = !syncExpanded },
                 trailingAction = {
                 val interaction = remember { MutableInteractionSource() }
-                Box(Modifier.size(32.dp).clickable(
+                // Keep this action above the card's scroll/press layer and expose one
+                // stable semantic hit target for Android accessibility/UI automation.
+                Box(Modifier.size(32.dp).zIndex(2f).clickable(
                     interactionSource = interaction, indication = remember { SinkFeedback(sinkAmount = 0.8f) }, role = Role.Button,
                     onClick = {
                         if (!syncExpanded) { syncExpanded = true; commitIdentityExpanded = true }
                         else commitIdentityExpanded = !commitIdentityExpanded
                     },
-                ).semantics {
+                ).semantics(mergeDescendants = true) {
                     contentDescription = if (syncExpanded && commitIdentityExpanded) "收起提交身份" else "展开提交身份"
                     stateDescription = if (syncExpanded && commitIdentityExpanded) "已展开" else "已收起"
                 }, contentAlignment = Alignment.Center) {
@@ -499,6 +501,7 @@ private fun SyncPanel(state: CloudUiState, expanded: Boolean, onHeaderClick: () 
                                 .semantics {
                                     contentDescription = headerAction
                                     stateDescription = if (operationActive) "处理中" else if (expanded) "已展开" else "已收起"
+                                    if (operationActive && !state.cancellable) disabled()
                                 }, contentAlignment = Alignment.CenterStart) {
                                 Text("Sync", color = p.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                             }

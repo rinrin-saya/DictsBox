@@ -2,6 +2,7 @@ package box.dicts.app.data.cloud
 
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.SideEffect
 import androidx.compose.foundation.layout.Box
@@ -81,7 +82,7 @@ class CloudAndroidTest {
     private fun model(): CloudViewModel {
         lateinit var vm: CloudViewModel
         main { vm = CloudViewModel(context); ViewModelStore().also { it.put("test", vm); owners += it }; models += vm }
-        await("configuration load") { vm.state.value.configurationLoaded && !vm.state.value.busy }
+        await("configuration load") { vm.state.value.let { it.configurationLoaded && !it.loading && !it.busy } }
         return vm
     }
     private fun await(label: String, condition: () -> Boolean) {
@@ -327,7 +328,8 @@ class CloudAndroidTest {
                     device.displayWidth / 2, device.displayHeight * 3 / 10, 20)
                 device.waitForIdle()
             }
-            throw AssertionError("Commit identity UI target missing")
+            dumpUiState("identity target missing: $selector")
+            throw AssertionError("Commit identity UI target missing: $selector")
         }
         fun nodes(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> = sequence {
             yield(node)
@@ -345,24 +347,82 @@ class CloudAndroidTest {
             assertTrue(editor(description).performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments))
             device.waitForIdle()
         }
-        fun iconColor(description: String, expected: Int) {
-            top(); show(By.desc(description))
-            await("commit identity icon color") {
-                val bounds = device.findObject(By.desc(description))?.visibleBounds
-                val bitmap = instrumentation.uiAutomation.takeScreenshot()
-                if (bounds == null || bitmap == null) { bitmap?.recycle(); false } else try {
-                    var matches = 0
-                    for (y in bounds.top.coerceAtLeast(0) until bounds.bottom.coerceAtMost(bitmap.height)) {
-                        for (x in bounds.left.coerceAtLeast(0) until bounds.right.coerceAtMost(bitmap.width)) {
-                            val pixel = bitmap.getPixel(x, y)
-                            if (kotlin.math.abs(Color.red(pixel) - Color.red(expected)) < 16 &&
-                                kotlin.math.abs(Color.green(pixel) - Color.green(expected)) < 16 &&
-                                kotlin.math.abs(Color.blue(pixel) - Color.blue(expected)) < 16) matches++
-                        }
-                    }
-                    matches > 6
-                } finally { bitmap.recycle() }
+        fun clickIdentity(description: String, expectedDescription: String) {
+            top()
+            val selector = By.desc(description)
+            var previous: android.graphics.Rect? = null
+            var stableFrames = 0
+            await("identity action settles: $description") {
+                device.waitForIdle()
+                val current = runCatching { device.findObject(selector)?.visibleBounds }.getOrNull()
+                if (current == null || current.isEmpty) {
+                    previous = null
+                    stableFrames = 0
+                } else if (current == previous) {
+                    stableFrames++
+                } else {
+                    previous = android.graphics.Rect(current)
+                    stableFrames = 0
+                }
+                stableFrames >= 3
             }
+            val button = requireNotNull(device.findObject(selector))
+            assertTrue("Identity action must be clickable: $description", button.isClickable)
+            val clickBounds = button.visibleBounds
+            assertEquals("Identity action moved after settling: $description", previous, clickBounds)
+            assertTrue("Tap was not dispatched: $description",
+                device.click(clickBounds.centerX(), clickBounds.centerY()))
+            device.waitForIdle()
+            val next = device.wait(Until.findObject(By.desc(expectedDescription)), 5_000)
+            if (next == null) dumpUiState("identity action did not transition: $description -> $expectedDescription; clicked=$clickBounds")
+            assertNotNull(next)
+        }
+        fun iconColor(description: String, expected: Int) {
+            top()
+            val selector = By.desc(description)
+            show(selector)
+            var previous: android.graphics.Rect? = null
+            var stableFrames = 0
+            await("commit identity icon layout settles: $description") {
+                device.waitForIdle()
+                val current = runCatching { device.findObject(selector)?.visibleBounds }.getOrNull()
+                if (current == null || current.isEmpty) {
+                    previous = null
+                    stableFrames = 0
+                } else if (current == previous) {
+                    stableFrames++
+                } else {
+                    previous = android.graphics.Rect(current)
+                    stableFrames = 0
+                }
+                stableFrames >= 2
+            }
+            var matches = 0
+            for (attempt in 0 until 3) {
+                device.waitForIdle()
+                val bounds = device.findObject(selector)?.visibleBounds
+                val bitmap = instrumentation.uiAutomation.takeScreenshot()
+                if (bounds != null && bitmap != null) {
+                    try {
+                        matches = 0
+                        for (y in bounds.top.coerceAtLeast(0) until bounds.bottom.coerceAtMost(bitmap.height)) {
+                            for (x in bounds.left.coerceAtLeast(0) until bounds.right.coerceAtMost(bitmap.width)) {
+                                val pixel = bitmap.getPixel(x, y)
+                                if (kotlin.math.abs(Color.red(pixel) - Color.red(expected)) < 16 &&
+                                    kotlin.math.abs(Color.green(pixel) - Color.green(expected)) < 16 &&
+                                    kotlin.math.abs(Color.blue(pixel) - Color.blue(expected)) < 16) matches++
+                            }
+                        }
+                    } finally { bitmap.recycle() }
+                } else {
+                    bitmap?.recycle()
+                    matches = 0
+                }
+                if (matches > 6) break
+                if (attempt < 2) SystemClock.sleep(100)
+            }
+            assertTrue("Expected $description to contain theme color $expected; matching pixels=$matches",
+                matches > 6)
         }
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
@@ -373,10 +433,10 @@ class CloudAndroidTest {
                     }
                 }
             }
-            show(By.text("上传")).click(); device.waitForIdle()
+            tapAction(device, "上传", byText = true)
             assertFalse(device.hasObject(By.desc("提交身份名称")))
             iconColor("展开提交身份", Color.BLACK)
-            show(By.desc("展开提交身份")).click(); device.waitForIdle()
+            clickIdentity("展开提交身份", "收起提交身份")
             iconColor("收起提交身份", Color.rgb(52, 130, 255))
             assertEquals(CommitIdentity.DEFAULT_NAME, editor("提交身份名称").text?.toString())
             assertEquals(CommitIdentity.DEFAULT_EMAIL, editor("提交身份邮箱").text?.toString())
@@ -388,11 +448,11 @@ class CloudAndroidTest {
                     saved().profile.commitIdentity() == CommitIdentity("Fixture Author", "fixture@example.com")
                 }.getOrDefault(false)
             }
-            top(); show(By.desc("收起提交身份")).click(); device.waitForIdle()
+            clickIdentity("收起提交身份", "展开提交身份")
             assertTrue(device.wait(Until.gone(By.desc("提交身份名称")), 5_000))
             main { dark.value = true }; device.waitForIdle()
             iconColor("展开提交身份", Color.WHITE)
-            show(By.desc("展开提交身份")).click(); device.waitForIdle()
+            clickIdentity("展开提交身份", "收起提交身份")
             iconColor("收起提交身份", Color.rgb(39, 122, 247))
             assertEquals("Fixture Author", editor("提交身份名称").text?.toString())
             assertEquals("fixture@example.com", editor("提交身份邮箱").text?.toString())
@@ -672,6 +732,70 @@ class CloudAndroidTest {
         assertTrue(vm.state.value.configurationReady); assertTrue(vm.state.value.downloadConfigurationReady)
     }
 
+    /** Match DictApp's outer Miuix host, including sibling CloudScreen overlays. */
+    @Composable
+    private fun CloudFixtureHost(darkTheme: Boolean = false, content: @Composable () -> Unit) {
+        box.dicts.app.ui.theme.DictTheme(darkTheme = darkTheme) {
+            top.yukonga.miuix.kmp.basic.Scaffold { _ -> content() }
+        }
+    }
+
+    // Compose can expose a generated description/Text node underneath the real
+    // action. Inspect/act on the nearest host, never skip a disabled host or use
+    // its child's glyph bounds as the button bounds.
+    private fun actionNode(label: String, byText: Boolean = false): AccessibilityNodeInfo {
+        var result: AccessibilityNodeInfo? = null
+        await("action node: $label") {
+            val queue = java.util.ArrayDeque<AccessibilityNodeInfo>()
+            instrumentation.uiAutomation.rootInActiveWindow?.let(queue::addLast)
+            var target: AccessibilityNodeInfo? = null
+            while (queue.isNotEmpty() && target == null) {
+                val node = queue.removeFirst()
+                val matches = if (byText) node.text?.toString() == label else node.contentDescription?.toString() == label
+                if (matches && node.isVisibleToUser) target = node
+                else for (index in 0 until node.childCount) node.getChild(index)?.let(queue::addLast)
+            }
+            result = target?.let { node -> generateSequence(node) { it.parent }.firstOrNull {
+                it.isClickable || it.actionList.any { action -> action.id == AccessibilityNodeInfo.ACTION_CLICK }
+            } }
+            result != null
+        }
+        return requireNotNull(result)
+    }
+
+    private fun tapAction(device: UiDevice, label: String, byText: Boolean = false): android.graphics.Rect {
+        val node = actionNode(label, byText)
+        assertTrue("Action must be enabled: $label", node.isEnabled)
+        assertTrue("Action host must be clickable: $label", node.isClickable)
+        val bounds = android.graphics.Rect().also(node::getBoundsInScreen)
+        assertTrue("Action host must be visible: $label ($bounds)", !bounds.isEmpty)
+        // One physical tap on the actual action host, not on a Text/glyph child.
+        // A failed postcondition must never replay the side-effecting action.
+        assertTrue("Tap was not dispatched: $label", device.click(bounds.centerX(), bounds.centerY()))
+        device.waitForIdle()
+        return bounds
+    }
+
+    private fun actionBounds(label: String): android.graphics.Rect = android.graphics.Rect().also {
+        actionNode(label).getBoundsInScreen(it)
+    }
+
+    // CI already retains per-test logcat. Record nodes while the fixture is still
+    // visible; never include editable/password values or credential contents.
+    private fun dumpUiState(label: String) {
+        android.util.Log.i("CloudUiTest", "UI snapshot: $label")
+        val queue = java.util.ArrayDeque<AccessibilityNodeInfo>()
+        instrumentation.uiAutomation.rootInActiveWindow?.let(queue::addLast)
+        var count = 0
+        while (queue.isNotEmpty() && count++ < 250) {
+            val node = queue.removeFirst()
+            val bounds = android.graphics.Rect().also(node::getBoundsInScreen)
+            val text = if (node.isEditable || node.isPassword) "<redacted>" else node.text?.toString().orEmpty().take(120)
+            android.util.Log.i("CloudUiTest", "node class=${node.className} text=$text desc=${node.contentDescription} enabled=${node.isEnabled} clickable=${node.isClickable} visible=${node.isVisibleToUser} bounds=$bounds")
+            for (index in 0 until node.childCount) node.getChild(index)?.let(queue::addLast)
+        }
+    }
+
     private fun captureScreen(device: UiDevice, name: String) {
         require(name.matches(Regex("cloud-[a-z-]+\\.png")))
         val path = "/data/local/tmp/$name"
@@ -703,7 +827,24 @@ class CloudAndroidTest {
             captureScreen(device, "cloud-failure.png")
             throw AssertionError("UI target missing: $selector")
         }
-        fun click(text: String) { show(By.text(text)).click(); device.waitForIdle() }
+        fun click(selector: androidx.test.uiautomator.BySelector) {
+            var stale: Throwable? = null
+            repeat(5) {
+                try {
+                    show(selector).click()
+                    device.waitForIdle()
+                    return
+                } catch (error: androidx.test.uiautomator.StaleObjectException) {
+                    // UiObject2 rejects a detached node before dispatching the click.
+                    // Reacquire after the page transition; do not retry a completed click.
+                    stale = error
+                    device.waitForIdle()
+                }
+            }
+            dumpUiState("stale target: $selector")
+            throw AssertionError("UI target kept changing: $selector", stale)
+        }
+        fun click(text: String) { click(By.text(text)) }
         fun nodes(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> = sequence {
             yield(node)
             for (index in 0 until node.childCount) node.getChild(index)?.let { yieldAll(nodes(it)) }
@@ -738,7 +879,12 @@ class CloudAndroidTest {
             assertFalse("Disabled icon must not receive clicks: $description", button.isClickable)
         }
         fun assertMaskedToken(description: String, expected: String) {
-            val actual = fieldText(description)
+            var actual = ""
+            await("masked field rendered: $description") {
+                actual = runCatching { fieldText(description) }.getOrDefault("")
+                actual.isNotEmpty()
+            }
+            if (actual.isEmpty()) dumpUiState("masked field empty: $description")
             assertTrue("Saved token must populate a nonempty masked field", actual.isNotEmpty())
             assertNotEquals(expected, actual)
         }
@@ -801,13 +947,17 @@ class CloudAndroidTest {
                 }
                 scenario.onActivity { ViewModelProvider(it.application as DictApplication)[MainViewModel::class.java].selectTab(3) }
                 device.waitForIdle()
-                show(By.desc("收起任务:$first")).click()
+                click(By.desc("收起任务:$first"))
                 assertTrue(device.wait(Until.gone(By.desc("任务名称")), 5_000))
-                show(By.desc("展开任务:$first")).click()
+                click(By.desc("展开任务:$first"))
                 assertEquals("界面持久化任务", fieldText("任务名称"))
-                show(By.desc("收起任务:$first")).click()
-                val downloadIcon = show(By.desc("下载任务:$first")).visibleBounds
-                val deleteIcon = show(By.desc("删除任务:$first")).visibleBounds
+                click(By.desc("收起任务:$first"))
+                show(By.desc("下载任务:$first")); show(By.desc("删除任务:$first"))
+                await("download/delete action hosts share one settled row") {
+                    actionBounds("下载任务:$first").centerY() == actionBounds("删除任务:$first").centerY()
+                }
+                val downloadIcon = actionBounds("下载任务:$first")
+                val deleteIcon = actionBounds("删除任务:$first")
                 assertTrue(downloadIcon.centerX() < deleteIcon.centerX())
                 assertEquals(downloadIcon.centerY(), deleteIcon.centerY())
                 val taskDownload = show(By.desc("下载任务:$first"))
@@ -940,6 +1090,8 @@ class CloudAndroidTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 activity.setContent {
+                    // This card has no sibling popup; retain the original local host/layout
+                    // so the strict progress-row geometry checks use the production page bounds.
                     box.dicts.app.ui.theme.DictTheme(darkTheme = false) {
                         box.dicts.app.ui.screens.CloudScreen(state = fixture.value, viewModel = vm,
                             onPickDirectory = {}, onExportPackage = {}, bottomPadding = 0.dp)
@@ -1124,7 +1276,7 @@ class CloudAndroidTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 activity.setContent {
-                    box.dicts.app.ui.theme.DictTheme(darkTheme = false) {
+                    CloudFixtureHost {
                         box.dicts.app.ui.screens.CloudScreen(state = fixture.value, viewModel = vm,
                             onPickDirectory = {}, onExportPackage = {}, bottomPadding = 0.dp)
                     }
@@ -1181,8 +1333,15 @@ class CloudAndroidTest {
             assertTrue(checkingJob.isCancelled)
             assertFalse(device.hasObject(By.desc("展开Sync")))
             main { fixture.value = fixture.value.copy(cancellable = false) }
-            val nonCancellable = requireNotNull(device.wait(Until.findObject(By.desc("上传处理中")), 5_000))
+            assertNotNull(device.wait(Until.findObject(By.desc("上传处理中")), 5_000))
+            val nonCancellable = actionNode("上传处理中")
             assertFalse(nonCancellable.isEnabled)
+            val protectedJob = cancellationJob()
+            val disabledBounds = android.graphics.Rect().also(nonCancellable::getBoundsInScreen)
+            assertTrue("Disabled action host must be visible", !disabledBounds.isEmpty)
+            assertTrue("Disabled action host tap must be dispatched",
+                device.click(disabledBounds.centerX(), disabledBounds.centerY()))
+            assertTrue("Disabled header must not cancel the operation", protectedJob.isActive)
             assertFalse(device.hasObject(By.desc("取消上传")))
             main { fixture.value = fixture.value.copy(busy = false, uploading = false, cancellable = true) }
             assertTrue(device.wait(Until.gone(By.desc("上传进度")), 5_000))
@@ -1218,7 +1377,7 @@ class CloudAndroidTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 activity.setContent {
-                    box.dicts.app.ui.theme.DictTheme(darkTheme = false) {
+                    CloudFixtureHost {
                         box.dicts.app.ui.screens.CloudScreen(state = fixture.value, viewModel = vm,
                             onPickDirectory = { source ->
                                 assertFalse(source); picks.incrementAndGet()
@@ -1229,12 +1388,19 @@ class CloudAndroidTest {
                     }
                 }
             }
-            attachment().click(); device.waitForIdle()
-            assertNotNull(device.wait(Until.findObject(By.text("尚未选择文件夹")), 5_000))
-            requireNotNull(device.findObject(By.text("取消"))).click(); device.waitForIdle()
+            assertTrue("Picker fixture must have no destination", fixture.value.profile.targetTree.isEmpty())
+            assertFalse("Picker fixture must finish loading", fixture.value.loading)
+            assertTrue("Picker fixture download configuration must be ready", fixture.value.downloadConfigurationReady)
+            assertFalse("Picker fixture must not be busy", fixture.value.busy)
+            attachment(); tapAction(device, asset.name, byText = true)
+            val summary = device.wait(Until.findObject(By.text("尚未选择文件夹")), 5_000)
+            if (summary == null) dumpUiState("attachment picker missing")
+            assertNotNull(summary)
+            tapAction(device, "取消", byText = true)
             assertEquals(0, picks.get()); assertEquals(0, requests.get())
-            attachment().click(); device.waitForIdle()
-            requireNotNull(device.wait(Until.findObject(By.text("选择文件夹")), 5_000)).click(); device.waitForIdle()
+            attachment(); tapAction(device, asset.name, byText = true)
+            requireNotNull(device.wait(Until.findObject(By.text("选择文件夹")), 5_000))
+            tapAction(device, "选择文件夹", byText = true)
             assertEquals(1, picks.get()); assertEquals(0, requests.get())
             assertFalse(vm.state.value.busy); assertNull(vm.state.value.error)
             assertTrue(fixture.value.profile.targetTree.isNotEmpty())

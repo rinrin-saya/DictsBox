@@ -1,6 +1,7 @@
 package box.dicts.app.data
 
 import java.io.File
+import java.text.Normalizer
 import org.json.JSONObject
 
 enum class ProcessMode(val title: String, val subtitle: String, val engineValue: String) {
@@ -282,6 +283,102 @@ data class AmbiguousEntry(
     val zipTarget: ZipEntryPatchTarget? = null,
 )
 
+private val PINYIN_TONE_DIGITS = Regex("(?i)([a-züvê]+)[0-5](?=$|[^a-züvê0-9])")
+
+/** Remove pinyin tone marks and numeric tone suffixes for neutral-tone detail display. */
+internal fun neutralTonePinyin(value: String): String {
+    val decomposed = Normalizer.normalize(value, Normalizer.Form.NFD)
+    val unmarked = buildString(decomposed.length) {
+        decomposed.forEach { if (it.code !in PINYIN_TONE_MARKS) append(it) }
+    }
+    val normalized = Normalizer.normalize(unmarked, Normalizer.Form.NFC)
+    return PINYIN_TONE_DIGITS.replace(normalized, "$1")
+}
+
+private val PINYIN_TONE_MARKS = setOf(0x0304, 0x0301, 0x030C, 0x0300)
+
+/** Return unique neutral-tone outputs for available alternatives, excluding the current reading. */
+internal fun AmbiguousReading.neutralToneAlternatives(currentPinyin: String): List<Pair<String, String>> =
+    others.mapNotNull { reading ->
+        if (reading == currentPinyin) return@mapNotNull null
+        val neutral = neutralTonePinyin(replacementValues[reading] ?: reading)
+        neutral.takeIf { it.isNotBlank() && it != currentPinyin }?.let { reading to it }
+    }.distinctBy { it.second }
+
+/** Map token indexes to Han; uncertain mixed-word alignments fail closed. */
+internal fun AmbiguousEntry.pinyinTokenIndicesForHanCharacters(pinyinText: String = pinyin): Set<Int> =
+    pinyinTokenIndicesForHanCharacters(word, pinyinText)
+
+/** Returns indexes only when the encoded word can be aligned without guessing. */
+internal fun pinyinTokenIndicesForHanCharacters(word: String, pinyinText: String): Set<Int> {
+    val tokens = Regex("""[^\s'’]+""").findAll(pinyinText).map { it.value }.toList()
+    if (word.isEmpty() || tokens.isEmpty()) return emptySet()
+    val units = mutableListOf<Pair<Boolean, String>>()
+    val literal = StringBuilder()
+    fun flushLiteral() {
+        if (literal.isNotEmpty()) {
+            units.add(false to literal.toString())
+            literal.setLength(0)
+        }
+    }
+    var offset = 0
+    while (offset < word.length) {
+        val cp = word.codePointAt(offset)
+        offset += Character.charCount(cp)
+        if (isDetailHanCodePoint(cp)) {
+            flushLiteral()
+            units.add(true to String(Character.toChars(cp)))
+        } else if (isDetailPinyinLiteralCodePoint(cp)) {
+            literal.append(String(Character.toChars(cp)))
+        }
+    }
+    flushLiteral()
+    if (units.none { it.first }) return emptySet()
+    if (units.all { it.first }) return if (tokens.size == units.size) tokens.indices.toSet() else emptySet()
+    val mapped = linkedSetOf<Int>()
+    var tokenIndex = 0
+    for ((isHan, text) in units) {
+        if (isHan) {
+            if (tokenIndex >= tokens.size) return emptySet()
+            mapped.add(tokenIndex++)
+            continue
+        }
+        val expected = normalizeDetailLiteral(text)
+        if (expected.isEmpty()) continue
+        val joined = StringBuilder()
+        val matches = mutableListOf<Int>()
+        for (index in tokenIndex until tokens.size) {
+            joined.append(normalizeDetailLiteral(tokens[index]))
+            val current = joined.toString()
+            if (current == expected) matches.add(index + 1)
+            if (!expected.startsWith(current)) break
+        }
+        if (matches.size != 1) return emptySet()
+        tokenIndex = matches.single()
+    }
+    return if (tokenIndex == tokens.size) mapped else emptySet()
+}
+
+private fun isDetailHanCodePoint(cp: Int): Boolean =
+    cp == 0x3007 || cp in 0x3400..0x4DBF || cp in 0x4E00..0x9FFF ||
+        cp in 0x20000..0x2EBEF || cp in 0x30000..0x3134F
+
+private fun isDetailPinyinLiteralCodePoint(cp: Int): Boolean =
+    cp in 'A'.code..'Z'.code || cp in 'a'.code..'z'.code || cp in '0'.code..'9'.code || cp in 0xFF10..0xFF19
+
+private fun normalizeDetailLiteral(value: String): String {
+    val decomposed = Normalizer.normalize(value, Normalizer.Form.NFD)
+    return buildString(decomposed.length) {
+        decomposed.forEach { char ->
+            when {
+                char in 'A'..'Z' -> append(char.lowercaseChar())
+                char in 'a'..'z' || char in '0'..'9' -> append(char)
+                char in '０'..'９' -> append((char.code - 0xFEE0).toChar())
+            }
+        }
+    }
+}
+
 /** Remove only valid auxiliary-code suffixes from whitespace-separated detail pinyin tokens. */
 internal fun stripAuxiliaryCodesFromPinyin(pinyin: String, auxiliarySeparator: String): String {
     if (pinyin.isEmpty() || auxiliarySeparator.isEmpty()) return pinyin
@@ -301,17 +398,26 @@ internal fun List<AmbiguousEntry>.withReadingOverrides(
     return map { entry ->
         val pinyinParts = entry.pinyin.split(' ').toMutableList()
         var pinyinChanged = false
+        pinyinParts.indices.forEach { index ->
+            val selected = overrides["${entry.line}:$index"] ?: return@forEach
+            val reading = entry.readings.firstOrNull { it.index == index }
+            if (reading?.used == selected) return@forEach
+            val actual = if (alignFlypy) selected else reading?.replacementValues?.get(selected) ?: selected
+            if (pinyinParts[index] != actual) {
+                pinyinParts[index] = actual
+                pinyinChanged = true
+            }
+        }
         val readings = entry.readings.map readingLoop@{ reading ->
             val selected = overrides["${entry.line}:${reading.index}"] ?: return@readingLoop reading
             if (selected == reading.used) return@readingLoop reading
-            if (reading.index in pinyinParts.indices) {
-                pinyinParts[reading.index] = if (alignFlypy) selected else reading.replacementValues[selected] ?: selected
-                pinyinChanged = true
-            }
             val alternatives = (reading.others + reading.used)
                 .filter { it.isNotBlank() && it != selected }
                 .distinct()
-            reading.copy(used = selected, others = alternatives, replacedWith = selected, replacedFrom = reading.used)
+            val actual = reading.replacementValues[selected] ?: selected
+            reading.copy(used = selected, others = alternatives,
+                replacementValues = reading.replacementValues + (selected to actual),
+                replacedWith = selected, replacedFrom = reading.used)
         }
         entry.copy(readings = readings, pinyin = if (pinyinChanged) pinyinParts.joinToString(" ") else entry.pinyin)
     }

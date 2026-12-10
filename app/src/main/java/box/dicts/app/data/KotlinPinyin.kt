@@ -33,12 +33,15 @@ import java.util.Locale
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-internal class KotlinPinyin private constructor(private val source: Source) {
+internal class KotlinPinyin private constructor(
+    private val source: Source,
+    private val nativeBridge: NativePinyinBridge? = null,
+) {
     private fun interface Source { fun load(checkActive: () -> Unit): Tables }
 
     constructor(context: Context) : this(Source { checkActive ->
         context.applicationContext.assets.open(DATA_ASSET).use { readTables(it, checkActive) }
-    })
+    }, NativePinyinBridge(context.applicationContext.assets))
 
     /** Pure JVM seam: no Android assets or Android method calls are required. */
     internal constructor(
@@ -54,6 +57,13 @@ internal class KotlinPinyin private constructor(private val source: Source) {
     internal constructor(openAsset: () -> InputStream) : this(Source { checkActive ->
         openAsset().use { readTables(it, checkActive) }
     })
+
+    private constructor(sharedTables: Tables, nativeBridge: NativePinyinBridge? = null) : this(Source { sharedTables }, nativeBridge) {
+        loadedTables = sharedTables
+    }
+
+    /** Shares only immutable source tables; LRU caches are new for each worker instance. */
+    internal fun newWorkerCopy(): KotlinPinyin = KotlinPinyin(loadTables(), nativeBridge)
 
     @Volatile private var loadedTables: Tables? = null
     private val loadLock = Any()
@@ -91,9 +101,14 @@ internal class KotlinPinyin private constructor(private val source: Source) {
         val cacheable = word.length <= MAX_CACHED_WORD_CHARS
         val cached = if (cacheable) synchronized(words) { words[word] } else null
         val syllables = if (cached != null) cached.syllables else {
-            generateCanonical(word, checkActive).also { result ->
-                if (cacheable) synchronized(words) { words[word] = CachedWord(result) }
+            val nativeResult = nativeBridge?.generateCanonical(word)
+            val result = if (nativeResult != null && nativeResult.size == word.codePointCount(0, word.length) && nativeResult.all(::validSyllable)) {
+                nativeResult
+            } else {
+                generateCanonical(word, checkActive)
             }
+            if (cacheable) synchronized(words) { words[word] = CachedWord(result) }
+            result
         }
         return syllables?.mapIndexed { index, reading ->
             if (index % 128 == 0) checkActive()

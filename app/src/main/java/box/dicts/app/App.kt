@@ -556,7 +556,7 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                 auxiliarySeparator = state.files.firstOrNull { it.id == group.fileId }?.specialFormat?.auxiliarySeparator ?: state.auxSeparator,
                                                 onBack = { detailFileId = null },
                                                 onLoadPage = viewModel::readAmbiguousPage,
-                                                onReplaceReading = { line, index, reading, replacementValue, expectedValue, expectedWord ->
+                                                onReplaceReading = { line, index, reading, replacementValue, expectedValue, expectedWord, toneChange ->
                                                     viewModel.replaceAmbiguousReading(
                                                         fileId = group.fileId,
                                                         line = line,
@@ -565,6 +565,7 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                         replacementValue = replacementValue,
                                                         expectedValue = expectedValue,
                                                         expectedWord = expectedWord,
+                                                        toneChange = toneChange,
                                                     )
                                                 },
                                             )

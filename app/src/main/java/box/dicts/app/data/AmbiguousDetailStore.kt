@@ -190,6 +190,7 @@ internal object OutputLinePatcher {
         replacementValue: String? = null,
         expectedValue: String? = null,
         expectedWord: String? = null,
+        toneChange: Boolean = false,
         checkActive: () -> Unit = {},
     ): Boolean {
         if (line < 1 || pinyinColumn < 1 || wordColumn < 1 || syllableIndex < 0 || reading.isEmpty()) return false
@@ -211,7 +212,7 @@ internal object OutputLinePatcher {
                         val original = currentLine.toString()
                         val replacement = if (lineNumber == line) {
                             replaceLine(original, pinyinColumn, wordColumn, syllableIndex, reading,
-                                auxSeparator, tokenSeparator, alignFlypy, replacementValue, expectedValue, expectedWord)
+                                auxSeparator, tokenSeparator, alignFlypy, replacementValue, expectedValue, expectedWord, toneChange)
                         } else null
                         if (replacement != null && replacement != original) {
                             writer.write(replacement)
@@ -260,6 +261,7 @@ internal object OutputLinePatcher {
         expectedValue: String,
         expectedWord: String,
         commitIfCurrent: suspend (() -> Unit) -> Boolean,
+        toneChange: Boolean = false,
         checkActive: () -> Unit = {},
     ): Boolean {
         if (!output.isFile || entryNumber !in 1..10_000 || expectedValue.isBlank() || expectedWord.isBlank()) return false
@@ -302,7 +304,7 @@ internal object OutputLinePatcher {
                         syllableIndex = syllableIndex, reading = reading,
                         auxSeparator = target.auxSeparator,
                         replacementValue = replacementValue, expectedValue = expectedValue,
-                        expectedWord = expectedWord, checkActive = checkActive,
+                        expectedWord = expectedWord, toneChange = toneChange, checkActive = checkActive,
                     )) return false
                 checkActive()
                 val archive = File.createTempFile("dict-zip-patch-", ".tmp", parent)
@@ -378,13 +380,24 @@ internal object OutputLinePatcher {
     private fun replaceLine(
         raw: String, pinyinColumn: Int, wordColumn: Int, syllableIndex: Int, reading: String,
         auxSeparator: String, tokenSeparator: String?, alignFlypy: Boolean,
-        replacementValue: String?, expectedValue: String?, expectedWord: String?,
+        replacementValue: String?, expectedValue: String?, expectedWord: String?, toneChange: Boolean,
     ): String? {
         val wordSpan = fieldSpan(raw, wordColumn - 1) ?: return null
         val codeSpan = fieldSpan(raw, pinyinColumn - 1) ?: return null
         val word = raw.substring(wordSpan.start, wordSpan.end).removePrefix("\uFEFF")
         if (expectedWord != null && word != expectedWord) return null
         val code = raw.substring(codeSpan.start, codeSpan.end)
+        if (toneChange) {
+            val neutralValue = replacementValue ?: reading
+            if (alignFlypy || expectedWord.isNullOrBlank() || expectedValue.isNullOrBlank() ||
+                neutralValue.isBlank() || neutralValue != neutralTonePinyin(neutralValue) || neutralValue == expectedValue) return null
+            val pinyinTokens = tokenSpans(code, tokenSeparator).map { span ->
+                val token = code.substring(span.start, span.end)
+                val auxAt = if (auxSeparator.isEmpty()) -1 else token.indexOf(auxSeparator)
+                if (auxAt >= 0) token.substring(0, auxAt) else token
+            }
+            if (syllableIndex !in pinyinTokenIndicesForHanCharacters(word, pinyinTokens.joinToString(" "))) return null
+        }
         val updated = if (alignFlypy) {
             val targetCode = replacementValue?.takeIf { it.matches(Regex("[a-z]{2}")) } ?: return null
             val expectedCode = expectedValue?.takeIf { it.matches(Regex("[a-z]{2}")) } ?: return null
