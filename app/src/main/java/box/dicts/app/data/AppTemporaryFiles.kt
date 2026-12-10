@@ -35,7 +35,7 @@ internal object AppTemporaryFiles {
         inputName.matches(path.fileName.toString()) && remove(root, path)
     }.getOrDefault(false)
 
-    /** Valid-session restoration only, before any import/processing begins. */
+    /** Startup only: no live import may still own an input file. */
     fun pruneInputs(directory: File, keepIds: Set<String>): Boolean = runCatching {
         val root = root(directory) ?: return@runCatching true
         var complete = true

@@ -14,6 +14,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -196,9 +197,13 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                 val message = if (error is CloudException || error is IllegalArgumentException) error.message else null
                 _state.update { it.copy(error = message ?: "云端操作失败，请检查网络、目录授权和剩余空间", errorTitle = if (download) "下载失败" else "操作失败") }
             } finally {
-                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { pruneStages() }
-                worker = null
-                _state.update { it.copy(busy = false, uploading = false, cancellable = true, backups = backups.listFiles()?.count { file -> File(file, "READY").isFile && File(file, "restore.json").isFile } ?: 0) }
+                // A dispatcher-changing cleanup must not resume into the cancelled job
+                // before terminal state is published. Keep cleanup and publication together.
+                withContext(NonCancellable) {
+                    withContext(Dispatchers.IO) { pruneStages() }
+                    worker = null
+                    _state.update { it.copy(busy = false, uploading = false, cancellable = true, backups = backups.listFiles()?.count { file -> File(file, "READY").isFile && File(file, "restore.json").isFile } ?: 0) }
+                }
             }
             }
         } catch (_: Exception) {

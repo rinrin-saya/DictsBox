@@ -17,6 +17,56 @@ class DetailUiStateTest {
         readings = listOf(AmbiguousReading("啊", "ā", listOf("á", "ǎ", "à"), index = 0)),
     )
 
+    @Test fun neutralToneDisplayRemovesToneMarksAndNumericSuffixes() {
+        assertEquals("ha lü ê→lü lu", neutralTonePinyin("hā lǚ ê→lǚ lu4"))
+        assertEquals("windows10", neutralTonePinyin("windows10"))
+    }
+
+    @Test fun neutralToneAlternativesShowUniqueLightTonePinyinAndExcludeCurrent() {
+        val reading = AmbiguousReading(
+            character = "啊",
+            used = "ā",
+            others = listOf("á", "ǎ", "à"),
+            index = 0,
+            replacementValues = mapOf("á" to "á", "ǎ" to "ǎ", "à" to "à"),
+        )
+        assertEquals(listOf("á" to "a"), reading.neutralToneAlternatives("ā"))
+        assertEquals(emptyList<Pair<String, String>>(), reading.neutralToneAlternatives("a"))
+    }
+
+    @Test fun neutralToneProjectionUpdatesNonPolyphonicSyllables() {
+        val source = entry().copy(
+            pinyin = "ā mā hā",
+            word = "啊妈哈",
+            readings = listOf(AmbiguousReading("啊", "ā", listOf("á"), index = 0)),
+        )
+        val changed = listOf(source).withReadingOverrides(
+            mapOf("12:0" to "a", "12:1" to "ma", "12:2" to "ha"),
+        ).single()
+        assertEquals("a ma ha", changed.pinyin)
+        assertEquals("ā→a", changed.readings.single().replacementLabel)
+    }
+
+    @Test fun tonePinyinIndicesExcludeDigitLiteralsInMixedWords() {
+        val source = entry().copy(
+            word = "A4windows10哈",
+            pinyin = "A4 windows10 hā",
+            readings = listOf(AmbiguousReading("哈", "hā", listOf("há"), index = 2)),
+        )
+        assertEquals(setOf(2), source.pinyinTokenIndicesForHanCharacters())
+        assertEquals(emptySet<Int>(), pinyinTokenIndicesForHanCharacters("A4哈", "hā"))
+        assertEquals(emptySet<Int>(), pinyinTokenIndicesForHanCharacters("windows10哈", "windows0 hā"))
+    }
+
+    @Test fun tonePinyinIndicesCoverEverySyllableInAllHanWords() {
+        val source = entry().copy(
+            word = "啊妈哈",
+            pinyin = "ā mā hā",
+            readings = listOf(AmbiguousReading("啊", "ā", listOf("á"), index = 0)),
+        )
+        assertEquals(setOf(0, 1, 2), source.pinyinTokenIndicesForHanCharacters())
+    }
+
     @Test fun cancellationUsesItsOwnTimestamp() {
         val file = DictFile("sample", "", FileStatus.CANCELLED, processedAt = 100L, cancelledAt = 200L)
         assertEquals(200L, requireNotNull(file.displayTimeMillis))

@@ -529,7 +529,11 @@ class CloudOverwriteAndroidTest {
         assertEquals(0, provider.deleteCalls)
     }
 
-    private class TestDocuments(private val root: File) : ContentProvider() {
+    private class TestDocuments(root: File) : ContentProvider() {
+        // Android may expose cache paths through an aliased /data/user/0 or /data/data
+        // prefix. Document IDs and relative bookkeeping must use the same canonical root
+        // as resolve(), otherwise the fixture manufactures ../ paths that SafePackage must reject.
+        private val root = root.canonicalFile
         var failAfterTruncate: String? = null
         var afterOpen: (() -> Unit)? = null
         var beforeRead: (() -> Unit)? = null

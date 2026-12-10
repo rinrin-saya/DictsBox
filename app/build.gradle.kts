@@ -26,6 +26,14 @@ if (buildsApk && !isCiBuild) {
 
 android {
     namespace = "box.dicts.app"
+    ndkVersion = "27.2.12479018"
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
     compileSdk {
         version = release(37) {
             minorApiLevel = 2
@@ -34,6 +42,11 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++20", "-O3", "-fvisibility=hidden")
+            }
+        }
         applicationId = if (cloudPreviewBuild) "box.dicts.app.cloudpreview" else "box.dicts.app"
         manifestPlaceholders["appLabel"] = if (cloudPreviewBuild) "DictsBox 云端预览" else "DictsBox"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -123,7 +136,7 @@ dependencies {
     testImplementation("androidx.navigationevent:navigationevent-compose:1.2.0")
 }
 // Reproducibly derive native data from the pinned, locally bundled MIT pinyin-pro data.
-// Node is a BUILD-TIME tool only; the installed app executes Kotlin, never JavaScript.
+// Node is BUILD-TIME only; production body processing is C++/JNI, never JavaScript.
 val generatedPinyinAssets = layout.buildDirectory.dir("generated/pinyin-assets")
 val generatedPinyinGolden = layout.buildDirectory.file("generated/pinyin-golden.tsv")
 val generateKotlinPinyin by tasks.registering(Exec::class) {

@@ -168,11 +168,11 @@ class SourceDirectoryAndroidTest {
         val file = DictFile("input.yaml", "fixture", FileStatus.PINYIN_DONE, id = id,
             uri = Uri.fromFile(source).toString(), hasOutput = true)
         instrumentation.runOnMainSync {
-            outputs[id] = listOf(ProcessOutput("processed.yaml", output, result = emptyProcessResult()))
+            outputs[id] = listOf(ProcessOutput("processed.yaml", output, result = emptyProcessResult(), outputId = "$id:0"))
             flow.value = flow.value.copy(files = listOf(file), exportPathMode = ExportPathMode.SOURCE,
                 exportToSourceDirectory = true, message = null)
-            assertTrue(vm.exportPayloadToConfiguredPath(ExportPayload("processed.yaml",
-                listOf(ExportEntry("processed.yaml", output)), fileId = id)))
+            val payload = requireNotNull(vm.requestExportFiles(setOf(id)))
+            assertTrue(vm.exportPayloadToConfiguredPath(payload))
         }
         val end = SystemClock.elapsedRealtime() + 15_000
         while (vm.state.value.message == null && SystemClock.elapsedRealtime() < end) SystemClock.sleep(25)

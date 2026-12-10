@@ -1,14 +1,15 @@
 package box.dicts.app.data
 
 import android.content.Context
+import android.content.res.AssetManager
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.zip.Inflater
 import java.util.zip.InflaterInputStream
 
-class AuxTables(context: Context) {
-    private val appContext = context.applicationContext
+class AuxTables internal constructor(private val assets: AssetManager) {
+    constructor(context: Context) : this(context.applicationContext.assets)
     private var cachedType: AuxType? = null
     private var cachedTable: Map<String, String> = emptyMap()
     private var cachedJson: String? = null
@@ -58,7 +59,7 @@ class AuxTables(context: Context) {
             AuxType.KIRAKIRA -> 5
         }
         val result = HashMap<String, String>(100_000)
-        appContext.assets.open("aux_tables.tsv.deflate").use { raw ->
+        assets.open("aux_tables.tsv.deflate").use { raw ->
             val inflater = Inflater(true)
             try {
                 InflaterInputStream(raw, inflater).use { input ->

@@ -6,6 +6,12 @@ import java.text.Normalizer
 import java.util.ArrayDeque
 import java.util.Locale
 
+internal sealed interface KotlinSessionEvent
+internal data class KotlinSessionCountEvent(val line: Int, val reason: String) : KotlinSessionEvent
+internal data class KotlinSessionSampleEvent(val line: Int, val sample: String) : KotlinSessionEvent
+internal data class KotlinSessionMissingEvent(val line: Int, val character: String) : KotlinSessionEvent
+internal data class KotlinSessionSpecialFailureEvent(val line: Int, val raw: String, val missingSensitive: Boolean) : KotlinSessionEvent
+
 /**
  * Stateful, streaming port of dict_engine.js at d882a137 (including bc4afcb's weight fixes).
  * Input/output ownership, byte/ZIP budgets and decoding belong to KotlinProcessingEngine.
@@ -40,6 +46,10 @@ internal class KotlinDictionarySession(
     private data class Step(val unit: Int? = null, val token: Int? = null, val digit: Boolean = false)
     private data class Path(val score: Int, val steps: List<Step>)
     private data class FlypyData(val code: String, val units: List<UnitPart>, val codesByUnit: List<String>)
+    private data class ProcessingPlan(
+        val layout: Layout?, val sortOriginal: Boolean, val phase: String,
+        val autoPhase: String?, val specialPhase: String?,
+    )
 
     private val wordColumn = options.wordColumn - 1
     private val pinyinColumn = options.pinyinColumn - 1
@@ -67,6 +77,9 @@ internal class KotlinDictionarySession(
     private val strictCache = HashMap<String, Boolean>()
     private val flypyCodeCache = HashMap<String, List<String>>()
     private val canonicalCache = HashMap<String, String>()
+    private val deferredEvents = ArrayList<KotlinSessionEvent>()
+    private var frozenPlan: ProcessingPlan? = null
+    private var deferSpecialDiagnostics = false
     var zipOutputCoordinates: Boolean = false
     private var zipOutputLines = 0
     /** Avoid allocating an empty JSONArray on every ordinary line; callers drain only when non-zero. */
@@ -77,6 +90,89 @@ internal class KotlinDictionarySession(
             throw ProcessingException("列号必须是不同的 1–128 正整数")
         }
     }
+
+    private constructor(
+        options: ProcessOptions,
+        table: Map<String, String>,
+        pinyin: KotlinPinyin,
+        checkActive: () -> Unit,
+        plan: ProcessingPlan,
+        firstLineNumber: Int,
+        deferSpecialDiagnostics: Boolean,
+    ) : this(options, table, pinyin, checkActive) {
+        if (firstLineNumber < 1) throw IllegalArgumentException("行号必须从 1 开始")
+        layout = plan.layout
+        sortOriginal = plan.sortOriginal
+        phase = plan.phase
+        autoPhase = plan.autoPhase
+        specialPhase = plan.specialPhase
+        no = firstLineNumber - 1
+        this.deferSpecialDiagnostics = deferSpecialDiagnostics
+    }
+
+    /** True when this physical line is the first data line after any one-time header prelude. */
+    internal fun isBodyCandidate(raw: String): Boolean {
+        checkActive()
+        val trimmed = jsTrim(withoutBom(raw))
+        val currentPhase = if (options.specialFormat != null) specialPhase else autoPhase
+        if (currentPhase == "body") return true
+        if (currentPhase == "header") return false
+        if (trimmed.isEmpty() || trimmed.startsWith('#')) return false
+        return trimmed != "---" && !YAML_DIRECTIVE.containsMatchIn(trimmed)
+    }
+
+    /** Freeze only header-derived state. Plain/default layouts remain inferred independently per row. */
+    internal fun prepareForChunks() {
+        checkActive()
+        if (frozenPlan != null) return
+        if (options.specialFormat != null) {
+            if (specialPhase == null) specialPhase = "body"
+        } else if (autoPhase == null) {
+            autoPhase = "body"
+        }
+        frozenPlan = ProcessingPlan(layout, sortOriginal, phase, autoPhase, specialPhase)
+    }
+
+    internal fun newWorkerSession(
+        firstLineNumber: Int,
+        workerPinyin: KotlinPinyin,
+        workerCheckActive: () -> Unit,
+        deferSpecialFailureClassification: Boolean,
+    ): KotlinDictionarySession {
+        checkActive()
+        val plan = frozenPlan ?: throw IllegalStateException("并行处理计划尚未冻结")
+        return KotlinDictionarySession(options, table, workerPinyin, workerCheckActive, plan,
+            firstLineNumber, deferSpecialFailureClassification)
+    }
+
+    /** One-time header boundary for the native body engine; no row computation crosses JNI. */
+    internal fun nativeBodyConfig(firstLine: Int, deferred: Boolean): Array<String> {
+        prepareForChunks()
+        val plan = requireNotNull(frozenPlan)
+        val format = options.specialFormat
+        val active = plan.layout
+        return arrayOf(
+            options.mode.engineValue, options.auxSeparator, options.replaceAux.toString(),
+            options.replacePinyin.toString(), options.tone.engineValue, options.outputDelimiter.engineValue,
+            wordColumn.toString(), pinyinColumn.toString(), options.weight.toString(),
+            (format != null).toString(), format?.pinyinSeparator.orEmpty(), format?.auxiliarySeparator.orEmpty(),
+            format?.weight.orEmpty(), (format?.alignFlypy == true).toString(),
+            ((format?.wordColumn ?: 1) - 1).toString(), ((format?.codeColumn ?: 2) - 1).toString(),
+            (active != null).toString(), (active?.standard == true).toString(), (active?.w ?: 0).toString(),
+            (active?.p ?: -1).toString(), (active?.has == true).toString(), (active?.insertAt == true).toString(),
+            (active?.rimeDefault == true).toString(), plan.sortOriginal.toString(), plan.phase,
+            plan.autoPhase.orEmpty(), plan.specialPhase.orEmpty(), firstLine.toString(),
+            deferred.toString(), zipOutputCoordinates.toString(),
+        )
+    }
+
+    internal fun nativeInputColumns(): Array<String> = frozenPlan?.layout?.input.orEmpty().toTypedArray()
+    internal fun nativeOutputColumns(): Array<String>? = frozenPlan?.layout?.output?.toTypedArray()
+
+    internal val outputLineCount: Int get() = zipOutputLines
+
+    internal fun takeDeferredEvents(): List<KotlinSessionEvent> =
+        deferredEvents.toList().also { deferredEvents.clear() }
 
     fun convertLine(raw: String, delimiter: String = ""): String? {
         checkActive()
@@ -122,7 +218,12 @@ internal class KotlinDictionarySession(
 
     private fun note(reason: String, raw: String): String {
         counts[reason] = (counts[reason] ?: 0) + 1
-        if (samples.size < 60) samples.add("第 $no 行 $reason：" + raw.take(180))
+        if (deferSpecialDiagnostics) deferredEvents.add(KotlinSessionCountEvent(no, reason))
+        if (samples.size < 60) {
+            val sample = "第 $no 行 $reason：" + raw.take(180)
+            samples.add(sample)
+            if (deferSpecialDiagnostics) deferredEvents.add(KotlinSessionSampleEvent(no, sample))
+        }
         return raw
     }
 
@@ -212,9 +313,9 @@ internal class KotlinDictionarySession(
         if (options.mode == ProcessMode.AUX_ONLY || options.mode == ProcessMode.AUX_STRIP) return weighted(note("无 code", raw))
         val addAux = effectiveMode == ProcessMode.PINYIN_AND_AUX
         val py: String
-        if (characters(word).all(::isHan)) {
-            val syllables = generateSyllables(word) ?: return weighted(note("未识别读音", raw))
+        if (isAllHan(word)) {
             val chars = characters(word)
+            val syllables = generateSyllables(word, chars) ?: return weighted(note("未识别读音", raw))
             if (addAux && !requireAux(chars)) return weighted(note("缺辅助码", raw))
             py = syllables.mapIndexed { index, reading -> if (addAux) reading + options.auxSeparator + table.getValue(chars[index]) else reading }.joinToString(" ")
         } else {
@@ -398,9 +499,10 @@ internal class KotlinDictionarySession(
         if (word.isEmpty()) return note("缺少词语列", raw)
         val py = row.fields.getOrElse(p) { "" }
         if (jsTrim(py).isEmpty()) return note("无 code", raw)
-        val chars = characters(word)
+        val allHan = isAllHan(word)
+        val chars = if (allHan) characters(word) else emptyList()
         val out: String
-        if (!chars.all(::isHan)) {
+        if (!allHan) {
             if (!isValidWord(word) && !isDigitWord(word, py, options.auxSeparator)) return note("混合非汉字", raw)
             val mixed = analyzeMixedCode(word, py, options.auxSeparator) ?: return note("混合非汉字", raw)
             val cells = mixed.tokenToUnit.filter { it >= 0 }.map { mixed.units[it].text }
@@ -443,9 +545,10 @@ internal class KotlinDictionarySession(
     private fun replacePinyinInRow(raw: String, row: Row, w: Int, p: Int, addAux: Boolean, replaceAux: Boolean): String {
         val span = row.spans.getOrNull(p) ?: return raw
         val word = withoutBom(row.fields.getOrElse(w) { "" })
-        val chars = characters(word)
+        val allHan = isAllHan(word)
+        val chars = if (allHan) characters(word) else emptyList()
         val py = raw.substring(span.start, span.end)
-        val mixed = if (!chars.all(::isHan)) analyzeMixedCode(word, py, options.auxSeparator) ?: return note("字音数量不匹配", raw) else null
+        val mixed = if (!allHan) analyzeMixedCode(word, py, options.auxSeparator) ?: return note("字音数量不匹配", raw) else null
         val syllables: List<String>
         if (mixed == null) {
             syllables = generateSyllables(word) ?: return note("未识别读音", raw)
@@ -485,10 +588,10 @@ internal class KotlinDictionarySession(
         return replaceField(raw, row, p, out)
     }
 
-    private fun generateSyllables(word: String): List<String>? {
+    private fun generateSyllables(word: String, charUnits: List<String>? = null): List<String>? {
         checkActive()
         val generated = pinyin.generate(word, options.tone, checkActive) ?: return null
-        val chars = characters(word)
+        val chars = charUnits ?: characters(word)
         if (generated.size != chars.size || generated.any { !validSyllable(it) }) return null
         return generated.mapIndexed { index, reading ->
             checkActive()
@@ -521,7 +624,10 @@ internal class KotlinDictionarySession(
         var complete = true
         for (char in chars) {
             checkActive()
-            if (!validAux(table[char])) { missing.add(char); complete = false }
+            if (!validAux(table[char])) {
+                if (missing.add(char) && deferSpecialDiagnostics) deferredEvents.add(KotlinSessionMissingEvent(no, char))
+                complete = false
+            }
         }
         return complete
     }
@@ -546,7 +652,7 @@ internal class KotlinDictionarySession(
         val fields = splitFields(raw).toMutableList()
         val word = withoutBom(fields.getOrElse(wordColumn) { "" })
         if (word.isEmpty()) return note("缺少词语列", raw)
-        if (!characters(word).any(::isHan)) return note("无汉字可刷拼音", raw)
+        if (!isValidWord(word)) return note("无汉字可刷拼音", raw)
         val current = fields.getOrElse(pinyinColumn) { "" }
         val mode = if (aux.isNotEmpty()) options.mode else ProcessMode.PINYIN_ONLY
         val addAux = mode == ProcessMode.PINYIN_AND_AUX || mode == ProcessMode.AUX_ONLY
@@ -569,7 +675,13 @@ internal class KotlinDictionarySession(
             if (mode == ProcessMode.AUX_ONLY || mode == ProcessMode.AUX_STRIP) return note("无 code", finishSpecialFields(fields, format))
             val data = if (flypy) generateFlypy(word) else null
             val generated = if (flypy) data?.code else generateMixedCode(word, addAux, separator, aux)
-            if (generated == null) return note(if (addAux && missing.isNotEmpty()) "缺辅助码" else "未识别读音", raw)
+            if (generated == null) {
+                if (deferSpecialDiagnostics && addAux) {
+                    deferredEvents.add(KotlinSessionSpecialFailureEvent(no, raw, missingSensitive = true))
+                    return raw
+                }
+                return note(if (addAux && missing.isNotEmpty()) "缺辅助码" else "未识别读音", raw)
+            }
             while (fields.size <= pinyinColumn) fields.add("")
             fields[pinyinColumn] = generated
             coded++; pyAdded++; if (addAux) auxAdded++
@@ -635,8 +747,9 @@ internal class KotlinDictionarySession(
     }
 
     private fun notePolyphonic(word: String, output: String, target: Layout, generated: Boolean) {
+        if (!generated) return
         val chars = characters(word)
-        if (!generated || chars.size < 2) return
+        if (chars.size < 2) return
         val unique = chars.filter { pinyin.isPolyphonic(it) }.distinct()
         if (unique.isEmpty()) return
         val p = target.p ?: (target.w + 1)
@@ -833,10 +946,10 @@ internal class KotlinDictionarySession(
     }
 
     private fun matchesCode(code: String, word: String, aux: String, allowApostrophe: Boolean = false): Boolean {
-        val chars = characters(word)
-        if (chars.isEmpty()) return false
+        if (word.isEmpty()) return false
         val text = jsTrim(code)
-        if (chars.all(::isHan)) {
+        if (isAllHan(word)) {
+            val chars = characters(word)
             val tokens = (if (allowApostrophe) STRIP_DELIMITER else SPACE_RUN).split(text).filter { it.isNotEmpty() }
             return tokens.size == chars.size && tokens.all { strictSyllable(auxBase(it, aux)) }
         }
@@ -918,7 +1031,7 @@ internal class KotlinDictionarySession(
     }
 
     private fun isDigitWord(word: String, code: String, aux: String): Boolean =
-        characters(word).none(::isHan) && analyzeMixedCode(word, code, aux)?.digitPinyin == true
+        !isValidWord(word) && analyzeMixedCode(word, code, aux)?.digitPinyin == true
 
     private fun validSyllable(value: String): Boolean {
         validCache[value]?.let { return it }
@@ -1064,13 +1177,28 @@ internal class KotlinDictionarySession(
             while (index < value.length) { val cp = value.codePointAt(index); out.add(String(Character.toChars(cp))); index += Character.charCount(cp) }
             return out
         }
-        private fun isHan(value: String): Boolean {
-            if (value.isEmpty()) return false
-            val cp = value.codePointAt(0)
-            return cp == 0x3007 || cp in 0x3400..0x4dbf || cp in 0x4e00..0x9fff || cp in 0x20000..0x2ebef || cp in 0x30000..0x3134f
+        private fun isHan(value: String): Boolean = value.isNotEmpty() && isHanCodePoint(value.codePointAt(0))
+        private fun isHanCodePoint(cp: Int): Boolean =
+            cp == 0x3007 || cp in 0x3400..0x4dbf || cp in 0x4e00..0x9fff || cp in 0x20000..0x2ebef || cp in 0x30000..0x3134f
+        private fun isAllHan(value: String): Boolean {
+            var index = 0
+            while (index < value.length) {
+                val cp = value.codePointAt(index)
+                if (!isHanCodePoint(cp)) return false
+                index += Character.charCount(cp)
+            }
+            return true
         }
         // This intentionally mirrors the JS's permissive any-Han predicate, not a new whitelist.
-        private fun isValidWord(word: String): Boolean = characters(word).any(::isHan)
+        private fun isValidWord(word: String): Boolean {
+            var index = 0
+            while (index < word.length) {
+                val cp = word.codePointAt(index)
+                if (isHanCodePoint(cp)) return true
+                index += Character.charCount(cp)
+            }
+            return false
+        }
         private fun isJsWhitespace(char: Char): Boolean = char in "\t\n\u000b\u000c\r \u00a0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff" || char in '\u2000'..'\u200a'
         private fun jsTrim(value: String): String = value.trim(::isJsWhitespace)
         private fun withoutBom(value: String): String = value.removePrefix("\uFEFF")
