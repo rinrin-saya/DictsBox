@@ -276,6 +276,7 @@ val PageBottomSpacing: Dp = 15.dp
 fun FixedTopScrollPage(
     modifier: Modifier = Modifier,
     bottomPadding: Dp = 150.dp,
+    bottomSpacing: Dp = PageBottomSpacing,
     topBar: @Composable () -> Unit,
     listState: androidx.compose.foundation.lazy.LazyListState = androidx.compose.foundation.lazy.rememberLazyListState(),
     content: @Composable ColumnScope.() -> Unit,
@@ -294,7 +295,7 @@ fun FixedTopScrollPage(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     content()
-                    Spacer(Modifier.height(PageBottomSpacing))
+                    Spacer(Modifier.height(bottomSpacing))
                 }
             }
         }

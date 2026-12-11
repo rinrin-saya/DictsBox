@@ -6,6 +6,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DownloadTasksTest {
+    @Test fun newProfileModelPresetIsStableAndTargetsTheExactReleaseAssetAtTheRoot() {
+        val expected = DownloadTask("builtin-model", "模型",
+            "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram")
+        val tasks = DownloadTasks.initialTasks()
+        assertEquals(listOf(expected), tasks)
+        assertEquals(tasks, DownloadTasks.initialTasks())
+        assertEquals(expected, DownloadTasks.checked(expected))
+        assertEquals(DownloadLink.Release("amzxyz/rime-wanxiang-data", "LTS", false, "wanxiang-lts-zh-hans.gram"),
+            DownloadLinks.parse(expected.url))
+        assertEquals("wanxiang-lts-zh-hans.gram", DownloadTasks.targetPath(expected, "wanxiang-lts-zh-hans.gram"))
+        assertEquals(tasks, DownloadTasks.read(JSONObject().put("downloadTasks", DownloadTasks.json(tasks))))
+    }
+
+    @Test fun savedListsAndLegacyProfilesNeverMergeTheNewProfilePreset() {
+        assertTrue(DownloadTasks.read(JSONObject()).isEmpty())
+        assertTrue(DownloadTasks.read(JSONObject().put("downloadTasks", JSONArray())).isEmpty())
+        val kept = listOf(DownloadTask("kept", "自定义任务", "https://example.com/kept.yaml"))
+        assertEquals(kept, DownloadTasks.read(JSONObject().put("downloadTasks", DownloadTasks.json(kept))))
+        assertEquals(listOf(DownloadTask("imported-download", "下载任务", "https://example.com/legacy.yaml")),
+            DownloadTasks.read(JSONObject(), "https://example.com/legacy.yaml"))
+    }
+
     @Test fun dictsAnywhereInTheOriginalUrlRoutesToALowercaseDirectoryIgnoringCase() {
         val urls = listOf(
             "https://example.com/dicts/words.zip",
@@ -191,6 +213,18 @@ class DownloadTasksTest {
         assertSame(tasks, DownloadTasks.move(tasks, "a", -1))
         assertSame(tasks, DownloadTasks.move(tasks, "a", tasks.size))
         assertSame(tasks, DownloadTasks.move(tasks, "a", 0))
+    }
+
+    @Test fun onlyFoldedEnabledDownloadCardsAllowLongPressDragging() {
+        for (enabled in listOf(false, true)) {
+            for (expanded in listOf(false, true)) {
+                assertEquals(enabled && !expanded,
+                    box.dicts.app.ui.screens.downloadTaskDragEnabled(enabled, expanded))
+            }
+        }
+        // An expanded task must not disable reordering of a different, folded task.
+        assertFalse(box.dicts.app.ui.screens.downloadTaskDragEnabled(true, expanded = true))
+        assertTrue(box.dicts.app.ui.screens.downloadTaskDragEnabled(true, expanded = false))
     }
 
 }

@@ -28,6 +28,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -57,6 +58,15 @@ import com.aritxonly.teak.common.material.TeakMaterialSpec
 import com.aritxonly.teak.common.navigation.TeakBatchAction
 import com.aritxonly.teak.common.navigation.TeakBatchActionBar
 import box.dicts.app.data.AuxType
+import box.dicts.app.data.importCustomAuxiliaryCsv
+import box.dicts.app.data.importCustomAuxiliaryCsvFromUrl
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import box.dicts.app.data.ambiguityGroups
 import box.dicts.app.data.DictUiState
 import box.dicts.app.data.ExportConflictMode
@@ -96,6 +106,14 @@ import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.math.sqrt
 import java.util.UUID
+
+/** Retain the outgoing file identity until the detail host actually finishes its exit. */
+internal data class AmbiguityDetailNavigation(val fileId: String? = null, val isOpen: Boolean = false) {
+    fun show(fileId: String) = AmbiguityDetailNavigation(fileId, isOpen = true)
+    fun dismiss() = copy(isOpen = false)
+    // A completed/obsolete exit must not clear a detail that has just been reopened.
+    fun finishDismissal() = if (isOpen) this else AmbiguityDetailNavigation()
+}
 
 private const val MIUIX_DETAIL_DURATION = 500
 
@@ -161,14 +179,54 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
         var showExportZipDialog by remember { mutableStateOf(false) }
         var pendingExportPathMode by remember { mutableStateOf<ExportPathMode?>(null) }
         var pendingBatchExport by remember { mutableStateOf<ExportPayload?>(null) }
-        var detailFileId by remember { mutableStateOf<String?>(null) }
+        var detailNavigation by remember { mutableStateOf(AmbiguityDetailNavigation()) }
         var aboutOpen by remember { mutableStateOf(false) }
         var themeSettingsOpen by remember { mutableStateOf(false) }
         var specialFormatsOpen by remember { mutableStateOf(false) }
+        // Keep the outgoing page identity until its host finishes the exit animation.
+        var settingsDetailIsSpecial by remember { mutableStateOf(false) }
+        var specialFormatEditOpen by remember { mutableStateOf(false) }
         var specialFormatEdit by remember { mutableStateOf<SpecialDictionaryFormat?>(null) }
         var sourceLicensesOpen by remember { mutableStateOf(false) }
         val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             viewModel.importFiles(context.contentResolver, uris)
+        }
+        val auxiliaryImportScope = rememberCoroutineScope()
+        val auxiliaryImportMutex = remember { Mutex() }
+        val auxiliaryTableLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) auxiliaryImportScope.launch {
+                auxiliaryImportMutex.withLock {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val activeContext = coroutineContext
+                            importCustomAuxiliaryCsv(context.applicationContext, uri) { activeContext.ensureActive() }
+                        }
+                        Toast.makeText(context, "辅助码表已导入", Toast.LENGTH_SHORT).show()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        Toast.makeText(context, error.message ?: "辅助码表导入失败", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        val importAuxiliaryUrl: (String) -> Unit = { url ->
+            auxiliaryImportScope.launch {
+                auxiliaryImportMutex.withLock {
+                    try {
+                        Toast.makeText(context, "正在读取辅助码表…", Toast.LENGTH_SHORT).show()
+                        withContext(Dispatchers.IO) {
+                            val activeContext = coroutineContext
+                            importCustomAuxiliaryCsvFromUrl(context.applicationContext, url) { activeContext.ensureActive() }
+                        }
+                        Toast.makeText(context, "辅助码表已导入", Toast.LENGTH_SHORT).show()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        Toast.makeText(context, error.message ?: "辅助码表导入失败", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
         }
         val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
             if (uri != null) viewModel.exportTo(uri)
@@ -247,13 +305,14 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
             }
         }
         LaunchedEffect(state.selectedTab) {
-            if (state.selectedTab != 2) detailFileId = null
+            if (state.selectedTab != 2) detailNavigation = AmbiguityDetailNavigation()
             if (state.selectedTab != 3) cloudViewModel.flushConfigurationNow()
             if (state.selectedTab != 4) {
                 aboutOpen = false
                 sourceLicensesOpen = false
                 themeSettingsOpen = false
                 specialFormatsOpen = false
+                specialFormatEditOpen = false
                 specialFormatEdit = null
             }
         }
@@ -261,16 +320,16 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
             if (aboutOpen) sourceLicensesOpen = false
         }
         val reportGroups = viewModel.reportAmbiguityGroups()
-        val detailGroup = detailFileId?.let { id ->
+        val detailGroup = detailNavigation.fileId?.let { id ->
             reportGroups.firstOrNull { it.fileId == id }
         }
-        val detailVisible = detailGroup != null && state.selectedTab == 2
+        val detailVisible = detailNavigation.isOpen && detailGroup != null && state.selectedTab == 2
 
         BackHandler(enabled = state.selectionMode) { viewModel.clearSelection() }
         BackHandler(enabled = !state.selectionMode && state.selectedTab != 0) { viewModel.selectTab(0) }
-        BackHandler(enabled = detailVisible) { detailFileId = null }
-        BackHandler(enabled = specialFormatEdit != null) { specialFormatEdit = null }
-        BackHandler(enabled = specialFormatEdit == null && specialFormatsOpen) { specialFormatsOpen = false }
+        BackHandler(enabled = detailVisible) { detailNavigation = detailNavigation.dismiss() }
+        BackHandler(enabled = specialFormatEditOpen) { specialFormatEditOpen = false }
+        BackHandler(enabled = !specialFormatEditOpen && specialFormatsOpen) { specialFormatsOpen = false }
         BackHandler(enabled = themeSettingsOpen && !specialFormatsOpen) { themeSettingsOpen = false }
         BackHandler(enabled = sourceLicensesOpen) { sourceLicensesOpen = false }
         BackHandler(enabled = !sourceLicensesOpen && aboutOpen) { aboutOpen = false }
@@ -278,6 +337,12 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
         // 页面级玻璃采样层：顶栏、轨道共用；底栏另用挂在 pager 静止根节点上的视口级层。
         // Pager 预组合的相邻页靠 LocalPageActive 控制，只有前台页往页面级层里录。
         val barBackdrop = rememberBarBackdrop(state.blurBars)
+        // layerBackdrop records AND draws its GraphicsLayer. Detail must never overwrite
+        // the retained report body's layer, or Back leaves detail pixels until a scroll redraw.
+        val ambiguityBackdrop = rememberBarBackdrop(state.blurBars)
+        // Nested settings pages must not overwrite either the root settings layer or each other.
+        val specialFormatsBackdrop = rememberBarBackdrop(state.blurBars)
+        val specialFormatEditBackdrop = rememberBarBackdrop(state.blurBars)
         val bottomBarBackdrop = rememberBarBackdrop(state.blurBars)
         val teakMaterialSpec = remember(state.blurBars) {
             TeakMaterialSpec(
@@ -305,6 +370,7 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                             MiuixDetailHost(
                                 visible = detailVisible,
                                 dismissImmediately = state.selectedTab != 2,
+                                onDismissed = { detailNavigation = detailNavigation.finishDismissal() },
                                 base = {
                                     Box(Modifier.fillMaxSize()) {
                                       MiuixDetailHost(
@@ -404,7 +470,7 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                         files = state.files,
                                                         sortMode = state.reportSortMode,
                                                         sortDescending = state.reportSortDescending,
-                                                        onOpenFile = { group -> detailFileId = group.fileId },
+                                                        onOpenFile = { group -> detailNavigation = detailNavigation.show(group.fileId) },
                                                         onSortDescending = viewModel::setReportSortDescending,
                                                         onSortMode = viewModel::setReportSortMode,
                                                         bottomPadding = bottomPadding,
@@ -423,6 +489,11 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                         state = state,
                                                         onSelectMode = viewModel::setProcessMode,
                                                         onSelectAux = viewModel::setAuxType,
+                                                        onPickAuxiliaryTable = {
+                                                            runCatching { auxiliaryTableLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "application/csv", "application/vnd.ms-excel", "text/plain", "application/octet-stream")) }
+                                                                .onFailure { Toast.makeText(context, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show() }
+                                                        },
+                                                        onImportAuxiliaryUrl = importAuxiliaryUrl,
                                                         onSetTone = viewModel::setTone,
                                                         onSetInputEncoding = viewModel::setInputEncoding,
                                                         onSetExportConflictMode = viewModel::setExportConflictMode,
@@ -459,8 +530,8 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                             }
                                                         },
                                                         onAbout = { aboutOpen = true },
-                                                        onOpenThemeSettings = { themeSettingsOpen = true },
-                                                        onOpenSpecialFormats = { specialFormatsOpen = true },
+                                                        onOpenThemeSettings = { settingsDetailIsSpecial = false; specialFormatsOpen = false; themeSettingsOpen = true },
+                                                        onOpenSpecialFormats = { settingsDetailIsSpecial = true; themeSettingsOpen = false; specialFormatsOpen = true },
                                                         bottomPadding = bottomPadding,
                                                     )
                                                 }
@@ -500,22 +571,25 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                         detail = {
                                             FullScreenContentPage {
                                                 MiuixDetailHost(
-                                                    visible = specialFormatEdit != null,
+                                                    visible = specialFormatEditOpen,
                                                     dismissImmediately = !specialFormatsOpen,
                                                     base = {
-                                                        if (specialFormatsOpen) {
+                                                        if (settingsDetailIsSpecial) {
+                                                            CompositionLocalProvider(LocalBarBackdrop provides specialFormatsBackdrop) {
                                                             SpecialFormatsScreen(
                                                                 state = state,
                                                                 onBack = { specialFormatsOpen = false },
                                                                 onAdd = {
+                                                                    specialFormatEditOpen = true
                                                                     specialFormatEdit = SpecialDictionaryFormat(
                                                                         id = UUID.randomUUID().toString(), name = "", fileNameMatch = "", headerName = "",
                                                                         wordColumn = state.wordColumn, codeColumn = state.pinyinColumn, pinyinSeparator = " ", auxiliarySeparator = "", weight = "",
                                                                     )
                                                                 },
-                                                                onEdit = { specialFormatEdit = it },
+                                                                onEdit = { specialFormatEdit = it; specialFormatEditOpen = true },
                                                                 onDelete = viewModel::removeSpecialFormat,
                                                             )
+                                                            }
                                                         } else {
                                                             ThemeSettingsScreen(
                                                                 state = state,
@@ -526,18 +600,20 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                         }
                                                     },
                                                     detail = {
+                                                        CompositionLocalProvider(LocalBarBackdrop provides specialFormatEditBackdrop) {
                                                         specialFormatEdit?.let { format ->
                                                             SpecialFormatEditScreen(
                                                                 format = format,
                                                                 onDetectColumns = viewModel::detectSpecialFormatColumns,
                                                                 wordColumn = state.wordColumn,
                                                                 codeColumn = state.pinyinColumn,
-                                                                onBack = { specialFormatEdit = null },
+                                                                onBack = { specialFormatEditOpen = false },
                                                                 onSave = { updated ->
                                                                     viewModel.saveSpecialFormat(updated)
-                                                                    specialFormatEdit = null
+                                                                    specialFormatEditOpen = false
                                                                 },
                                                             )
+                                                        }
                                                         }
                                                     },
                                                 )
@@ -548,13 +624,14 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                 },
                                 detail = {
                                     detailGroup?.let { group ->
+                                        CompositionLocalProvider(LocalBarBackdrop provides ambiguityBackdrop) {
                                         FullScreenContentPage {
                                             AmbiguityDetailScreen(
                                                 group = group,
                                                 isActive = detailVisible,
                                                 alignFlypy = state.files.firstOrNull { it.id == group.fileId }?.specialFormat?.alignFlypy == true,
                                                 auxiliarySeparator = state.files.firstOrNull { it.id == group.fileId }?.specialFormat?.auxiliarySeparator ?: state.auxSeparator,
-                                                onBack = { detailFileId = null },
+                                                onBack = { detailNavigation = detailNavigation.dismiss() },
                                                 onLoadPage = viewModel::readAmbiguousPage,
                                                 onReplaceReading = { line, index, reading, replacementValue, expectedValue, expectedWord, toneChange ->
                                                     viewModel.replaceAmbiguousReading(
@@ -569,6 +646,7 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                     )
                                                 },
                                             )
+                                        }
                                         }
                                     }
                                 },
@@ -647,12 +725,14 @@ private fun FullScreenContentPage(content: @Composable BoxScope.() -> Unit) {
 private fun MiuixDetailHost(
     visible: Boolean,
     dismissImmediately: Boolean,
+    onDismissed: () -> Unit = {},
     base: @Composable () -> Unit,
     detail: @Composable () -> Unit,
 ) {
     val palette = DictTheme.palette
     var mounted by remember { mutableStateOf(visible) }
     val visibleState = rememberUpdatedState(visible)
+    val onDismissedState = rememberUpdatedState(onDismissed)
     val immediateDismissState = rememberUpdatedState(dismissImmediately)
     val progress = remember { Animatable(if (visible) 1f else 0f) }
     val screenCornerRadius = rememberScreenCornerRadius()
@@ -669,9 +749,11 @@ private fun MiuixDetailHost(
 
     LaunchedEffect(visible, dismissImmediately) {
         if (dismissImmediately) {
+            val wasMounted = mounted
             progress.stop()
             progress.snapTo(0f)
             mounted = false
+            if (wasMounted) onDismissedState.value()
             return@LaunchedEffect
         }
         if (visible) {
@@ -689,7 +771,10 @@ private fun MiuixDetailHost(
                 targetValue = 0f,
                 animationSpec = tween(MIUIX_DETAIL_DURATION, easing = MiuixPageMotionEasing),
             )
-            if (!visibleState.value && progress.value == 0f) mounted = false
+            if (!visibleState.value && progress.value == 0f) {
+                mounted = false
+                onDismissedState.value()
+            }
         }
     }
 

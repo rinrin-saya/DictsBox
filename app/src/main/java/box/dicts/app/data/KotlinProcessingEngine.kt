@@ -245,9 +245,13 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                         runInterruptible {
                             val activePinyin = ensureLoaded(checkActive)
                             checkActive()
+                            // One immutable table snapshot for the whole input, including every ZIP entry.
+                            val auxiliaryTable = if (options.mode == ProcessMode.PINYIN_ONLY || options.mode == ProcessMode.AUX_STRIP) {
+                                emptyMap()
+                            } else auxTables.map(options.auxType, checkActive)
                             val outcome = if (file.name.endsWith(".zip", ignoreCase = true)) {
-                                processZip(activePinyin, file, options, started, onProgress, checkActive)
-                            } else processText(activePinyin, file, options, started, onProgress, checkActive)
+                                processZip(activePinyin, file, options, auxiliaryTable, started, onProgress, checkActive)
+                            } else processText(activePinyin, file, options, auxiliaryTable, started, onProgress, checkActive)
                             completedOutcome = outcome
                             outcome
                         }
@@ -336,6 +340,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         pinyin: KotlinPinyin,
         file: InputFile,
         options: ProcessOptions,
+        auxiliaryTable: Map<String, String>,
         started: Long,
         onProgress: (Float) -> Unit,
         checkActive: () -> Unit,
@@ -368,7 +373,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                 val report = processLines(
                     pinyin, lineInput, options, out, checkActive, closeInput = true,
                     fileName = file.name, fileId = file.id,
-                    fileModifiedAt = file.file.lastModified(), detailWriter = writer,
+                    fileModifiedAt = file.file.lastModified(), detailWriter = writer, auxiliaryTable = auxiliaryTable,
                 ) { reportProgress() }
                 out.flush()
                 out.close()
@@ -398,6 +403,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         pinyin: KotlinPinyin,
         file: InputFile,
         options: ProcessOptions,
+        auxiliaryTable: Map<String, String>,
         started: Long,
         onProgress: (Float) -> Unit,
         checkActive: () -> Unit,
@@ -484,7 +490,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                             processLines(
                                 pinyin, stagedInput, options, activeZipOut, checkActive, closeInput = true,
                                 fileName = file.name + " / " + name, fileId = file.id + "/" + entries,
-                                fileModifiedAt = file.file.lastModified(), detailWriter = writer, zipEntryName = name,
+                                fileModifiedAt = file.file.lastModified(), detailWriter = writer, auxiliaryTable = auxiliaryTable, zipEntryName = name,
                             ) { reportProgress() }
                         }
                         activeZipOut.closeEntry()
@@ -722,13 +728,11 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         fileId: String,
         fileModifiedAt: Long,
         detailWriter: AmbiguousDetailWriter,
+        auxiliaryTable: Map<String, String>,
         zipEntryName: String? = null,
         onProgress: () -> Unit,
     ): JSONObject {
-        val table = if (options.mode == ProcessMode.PINYIN_ONLY || options.mode == ProcessMode.AUX_STRIP) {
-            emptyMap()
-        } else auxTables.map(options.auxType, checkActive)
-        val session = NativeDictionarySession(appContext.assets, options, pinyin, checkActive, table)
+        val session = NativeDictionarySession(appContext.assets, options, pinyin, checkActive, auxiliaryTable)
         session.zipOutputCoordinates = zipEntryName != null
         val decoder = Charset.forName(options.inputEncoding.engineValue).newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)

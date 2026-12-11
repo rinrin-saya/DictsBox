@@ -117,10 +117,10 @@ dependencies {
     // Legacy engine is an Android test oracle only; production has no QuickJS runtime.
     androidTestImplementation(group = "", name = "quickjs-android-0.9.2-16kb", ext = "aar")
 
-    implementation("top.yukonga.miuix.kmp:miuix-ui:0.9.5-rc04")
-    implementation("top.yukonga.miuix.kmp:miuix-glass:0.9.5-rc04")
-    implementation("top.yukonga.miuix.kmp:miuix-preference:0.9.5-rc04")
-    implementation("top.yukonga.miuix.kmp:miuix-icons-symbol:0.9.5-rc04")
+    implementation("top.yukonga.miuix.kmp:miuix-ui:0.9.5-rc06")
+    implementation("top.yukonga.miuix.kmp:miuix-glass:0.9.5-rc06")
+    implementation("top.yukonga.miuix.kmp:miuix-preference:0.9.5-rc06")
+    implementation("top.yukonga.miuix.kmp:miuix-icons-symbol:0.9.5-rc06")
     implementation("androidx.compose.material3:material3:1.5.0-alpha22")
     implementation("io.github.kyant0:shapes:1.2.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")

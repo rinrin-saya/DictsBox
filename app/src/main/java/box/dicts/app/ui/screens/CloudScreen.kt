@@ -94,6 +94,9 @@ import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.utils.SinkFeedback
 import top.yukonga.miuix.kmp.utils.pressable
 
+/** Only the expanded task is protected from long-press reordering while its fields are edited. */
+internal fun downloadTaskDragEnabled(enabled: Boolean, expanded: Boolean): Boolean = enabled && !expanded
+
 private data class DownloadDrag(val id: String, val originTop: Float, val height: Float,
     val pointerY: Float, val distance: Float = 0f)
 
@@ -289,6 +292,8 @@ fun CloudScreen(
             }
             state.profile.downloadTasks.forEach { task ->
                 key(task.id) {
+                    val expanded = expandedTaskId == task.id
+                    val dragEnabled = downloadTaskDragEnabled(enabled, expanded)
                     val dragging = draggedTask?.id == task.id
                     val dragFeedback = remember { DownloadCardDragFeedback() }
                     DisposableEffect(dragFeedback, dragging) {
@@ -309,7 +314,7 @@ fun CloudScreen(
                                     if (index >= 0 && index < currentTasks.lastIndex) { viewModel.moveDownloadTask(task.id, index + 1); true } else false
                                 },
                             ) else emptyList()
-                        }.then(if (enabled) Modifier.pointerInput(task.id) {
+                        }.then(if (dragEnabled) Modifier.pointerInput(task.id) {
                             val finishDrag: () -> Unit = {
                                 dragFeedback.stop()
                                 draggedTask = null
@@ -333,7 +338,7 @@ fun CloudScreen(
                         } else Modifier)) {
                         DownloadTaskCard(
                             task = task, state = state, viewModel = viewModel,
-                            expanded = expandedTaskId == task.id, enabled = enabled && !dragging,
+                            expanded = expanded, enabled = enabled && !dragging,
                             isHolding = { draggedTask != null },
                             cardInteractionSource = dragFeedback.source,
                             modifier = Modifier.graphicsLayer {
@@ -476,8 +481,7 @@ private fun SyncPanel(state: CloudUiState, expanded: Boolean, onHeaderClick: () 
     val cardPress = remember { MutableInteractionSource() }
     Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp)
         .indication(cardPress, remember { SinkFeedback(sinkAmount = 0.85f) })) {
-        DictCard(Modifier.fillMaxWidth()
-            .pressable(interactionSource = cardPress, indication = null, delay = null)) {
+        DictCard(Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                 val operationActive = state.busy && !state.loading
                 val headerAction = when {
@@ -492,7 +496,10 @@ private fun SyncPanel(state: CloudUiState, expanded: Boolean, onHeaderClick: () 
                     verticalAlignment = if (state.uploading) Alignment.Top else Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(end = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(if (state.uploading) 3.dp else 6.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        // Only this title row emits card feedback; the form and progress do not.
+                        Row(Modifier.fillMaxWidth()
+                            .pressable(interactionSource = cardPress, indication = null, delay = null),
+                            verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.weight(1f).heightIn(min = 32.dp)
                                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null,
                                     enabled = !operationActive || state.cancellable,
@@ -563,9 +570,11 @@ private fun DownloadTaskCard(
     LaunchedEffect(expanded) {
         if (expanded) { withFrameNanos { }; requester.bringIntoView() }
     }
+    // Remove both the emitter and its indication while editing, including drag-held feedback.
     DictCard(Modifier.fillMaxWidth().padding(horizontal = 24.dp).then(modifier)
-        .pressable(interactionSource = cardInteractionSource, indication = remember { SinkFeedback(sinkAmount = 0.85f) },
-            enabled = enabled || isHolding(), delay = null)) {
+        .then(if (!expanded) Modifier.pressable(interactionSource = cardInteractionSource,
+            indication = remember { SinkFeedback(sinkAmount = 0.85f) },
+            enabled = enabled || isHolding(), delay = null) else Modifier)) {
         Column(Modifier.fillMaxWidth().animateContentSize().bringIntoViewRequester(requester).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

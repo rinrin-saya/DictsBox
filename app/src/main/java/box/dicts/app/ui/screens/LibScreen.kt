@@ -404,13 +404,19 @@ private fun SearchBar(
 }
 
 /** 词库页的一个筛选标签：文案 + 命中条件。 */
-private class LibraryFilter(val label: String, val matches: (DictFile) -> Boolean)
+internal class LibraryFilter(val label: String, val matches: (DictFile) -> Boolean)
+
+/** Also shorten the exact legacy missing-table hint in already-persisted file records. */
+internal fun libraryFileDescription(meta: String): String = meta.replace(
+    "请先导入辅助码表 · 请重新导入后重试",
+    box.dicts.app.data.MISSING_CUSTOM_AUX_TABLE_MESSAGE,
+)
 
 /** 文件沿用导入时的配置关联，但标记条件读取当前管理列表。 */
 private fun DictFile.hasSpecialMarker(specialFormatIds: Set<String>): Boolean =
     specialFormat?.let { it.id in specialFormatIds } == true
 
-private fun buildLibraryFilters(specialFormatIds: Set<String>) = listOf(
+internal fun buildLibraryFilters(specialFormatIds: Set<String>) = listOf(
     LibraryFilter("全部") { true },
     LibraryFilter("YAML") { it.name.endsWith(".yaml", true) || it.name.endsWith(".yml", true) },
     LibraryFilter("TXT") { it.name.endsWith(".txt", true) },
@@ -423,6 +429,7 @@ private fun buildLibraryFilters(specialFormatIds: Set<String>) = listOf(
     LibraryFilter("特殊") { it.hasSpecialMarker(specialFormatIds) },
     LibraryFilter("删辅") { it.status == FileStatus.AUX_STRIPPED },
     LibraryFilter("取消") { it.status == FileStatus.CANCELLED },
+    LibraryFilter("失败") { it.status == FileStatus.FAILED },
 )
 
 /** 分类标签轨道：本地移植的 GlassSegmentedTabRow，自绘指示器并保留 miuix 按压动画。 */
@@ -544,7 +551,7 @@ private fun LibRow(
                 val processedTime = file.displayTimeMillis
                 val processed = remember(processedTime) { processedTime?.let { formatModified(it) } }
                 Text(
-                    if (processed != null) processed + " · " + file.meta else file.meta,
+                    if (processed != null) processed + " · " + libraryFileDescription(file.meta) else libraryFileDescription(file.meta),
                     fontSize = 11.sp,
                     color = p.text2,
                     maxLines = 1,

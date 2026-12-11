@@ -56,7 +56,7 @@ internal class CloudPreferences(context: Context) {
     }
 
     private fun loadLocked(): Saved {
-        if (!file.baseFile.exists()) return Saved(CloudProfile(), "")
+        if (!file.baseFile.exists()) return Saved(CloudProfile(downloadTasks = DownloadTasks.initialTasks()), "")
         val json = file.openRead().bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
         val download = DownloadProfileMigration.read(json)
         val tasks = DownloadTasks.read(json, download.url, download.fileName)

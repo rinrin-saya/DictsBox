@@ -1,10 +1,18 @@
 package box.dicts.app.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import box.dicts.app.ui.screens.otherReadingHeaderLabel
+import box.dicts.app.ui.screens.detailPageMenuEntries
+import box.dicts.app.ui.screens.detailPageMenuVisible
+import box.dicts.app.ui.screens.detailEntriesWithPreviewOverrides
+import box.dicts.app.ui.screens.otherReadingHeaderText
+import box.dicts.app.ui.theme.DarkPalette
+import box.dicts.app.ui.theme.LightPalette
 
 class DetailUiStateTest {
     private fun entry(line: Int = 12): AmbiguousEntry = AmbiguousEntry(
@@ -186,4 +194,134 @@ class DetailUiStateTest {
         assertEquals("á", rows.single().readings.single().replacedWith)
         assertEquals("ā", group.entries.single().pinyin)
     }
+
+    @Test fun replacementMarkerIsAppendedToEachOtherReadingHeader() {
+        val reading = AmbiguousReading(
+            character = "哈",
+            used = "hā",
+            others = listOf("há"),
+            index = 0,
+            replacedFrom = "hā",
+            replacedWith = "há",
+        )
+        assertEquals("哈 · 其他读音 · hā→há", otherReadingHeaderLabel(reading, alignFlypy = false))
+        assertEquals("哈 · 其他编码", otherReadingHeaderLabel(reading, alignFlypy = true))
+    }
+    @Test fun replacementMarkerColorsOnlyTheSuffixBlueInBothThemes() {
+        val reading = AmbiguousReading(
+            character = "哈",
+            used = "hā",
+            others = listOf("há"),
+            index = 0,
+            replacedFrom = "hā",
+            replacedWith = "há",
+        )
+        val prefix = "哈 · 其他读音 · "
+        for (blue in listOf(LightPalette.accent, DarkPalette.accent)) {
+            val label = otherReadingHeaderText(reading, alignFlypy = false, replacementColor = blue)
+            assertEquals(prefix + "hā→há", label.text)
+            val marker = label.spanStyles.single()
+            assertEquals(prefix.length, marker.start)
+            assertEquals(label.length, marker.end)
+            assertEquals(blue, marker.item.color)
+        }
+    }
+
+    @Test fun unchangedAndFlypyHeadersHaveNoReplacementColorSpan() {
+        val reading = AmbiguousReading("哈", "hā", listOf("há"), index = 0)
+        val unchanged = otherReadingHeaderText(reading, alignFlypy = false, replacementColor = LightPalette.accent)
+        assertEquals("哈 · 其他读音", unchanged.text)
+        assertTrue(unchanged.spanStyles.isEmpty())
+        val flypy = otherReadingHeaderText(
+            reading.copy(replacedFrom = "hā", replacedWith = "há"),
+            alignFlypy = true,
+            replacementColor = LightPalette.accent,
+        )
+        assertEquals("哈 · 其他编码", flypy.text)
+        assertTrue(flypy.spanStyles.isEmpty())
+    }
+
+    @Test fun detailPagingMenuOnlyShowsForMultiplePages() {
+        assertFalse(detailPageMenuVisible(200))
+        assertTrue(detailPageMenuVisible(201))
+    }
+
+    @Test fun immediateDetailProjectionUsesConfirmedOverride() {
+        val projected = detailEntriesWithPreviewOverrides(entry().let(::listOf), mapOf("12:0" to "á"), false)
+        assertEquals("á", projected.single().pinyin)
+        assertEquals("á", projected.single().readings.single().replacedWith)
+    }
+
+    @Test fun detailPagingMenuSeparatesTheInertPageLabelFromActions() {
+        val groups = detailPageMenuEntries(2, loading = false, hasNextPage = true,
+            onPrevious = {}, onNext = {})
+        assertEquals(2, groups.size)
+        val header = groups.first().items.single()
+        assertEquals("第 3 页", header.text)
+        assertTrue(header.enabled)
+        assertNull(header.onClick)
+        assertEquals(listOf("上一页", "下一页"), groups.last().items.map { it.text })
+    }
+
+    @Test fun detailPagingMenuRespectsPageBoundsAndLoading() {
+        for (page in listOf(0, 2)) {
+            for (hasNext in listOf(false, true)) {
+                for (loading in listOf(false, true)) {
+                    val actions = detailPageMenuEntries(page, loading, hasNext, {}, {}).last().items
+                    assertEquals(!loading && page > 0, actions[0].enabled)
+                    assertEquals(!loading && hasNext, actions[1].enabled)
+                }
+            }
+        }
+    }
+
+    @Test fun detailPagingMenuKeepsPreviousAndNextCallbacksDistinct() {
+        var previousCalls = 0
+        var nextCalls = 0
+        val actions = detailPageMenuEntries(1, loading = false, hasNextPage = true,
+            onPrevious = { previousCalls++ }, onNext = { nextCalls++ }).last().items
+        requireNotNull(actions[0].onClick).invoke()
+        assertEquals(1, previousCalls)
+        assertEquals(0, nextCalls)
+        requireNotNull(actions[1].onClick).invoke()
+        assertEquals(1, previousCalls)
+        assertEquals(1, nextCalls)
+    }
+
+    @Test fun failedLibraryFilterImmediatelyFollowsCancelledAndMatchesOnlyFailures() {
+        val filters = box.dicts.app.ui.screens.buildLibraryFilters(emptySet())
+        assertEquals(listOf("取消", "失败"), filters.takeLast(2).map { it.label })
+        assertEquals("失败", FileStatus.FAILED.label)
+        for (status in FileStatus.entries) {
+            assertEquals(status == FileStatus.FAILED,
+                filters.last().matches(DictFile("sample.yaml", "", status)))
+        }
+    }
+
+    @Test fun legacyMissingTableHintIsShortenedWithoutChangingOtherFailureDetails() {
+        val old = "10 KB · 请先导入辅助码表 · 请重新导入后重试"
+        assertEquals("10 KB · 请导入其他辅助码表", box.dicts.app.ui.screens.libraryFileDescription(old))
+        val other = "10 KB · 磁盘空间不足 · 请重新导入后重试"
+        assertEquals(other, box.dicts.app.ui.screens.libraryFileDescription(other))
+    }
+
+    @Test fun detailDismissalKeepsFileIdentityUntilTheExitAnimationFinishes() {
+        val opened = box.dicts.app.AmbiguityDetailNavigation().show("sample")
+        val closing = opened.dismiss()
+        assertFalse(closing.isOpen)
+        assertEquals("sample", closing.fileId)
+        assertNull(closing.finishDismissal().fileId)
+        assertFalse(closing.finishDismissal().isOpen)
+    }
+
+    @Test fun completedOldExitCannotClearAReopenedDetail() {
+        val closing = box.dicts.app.AmbiguityDetailNavigation().show("first").dismiss()
+        for (fileId in listOf("first", "second")) {
+            val reopened = closing.show(fileId)
+            assertSame(reopened, reopened.finishDismissal())
+            assertEquals(fileId, reopened.finishDismissal().fileId)
+            assertTrue(reopened.finishDismissal().isOpen)
+        }
+    }
+
 }
