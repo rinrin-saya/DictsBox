@@ -102,8 +102,7 @@ class ThemeStore(private val context: Context) {
     private fun Preferences.toSavedSettings(): SavedSettings = SavedSettings(
         processMode = ProcessMode.entries.firstOrNull { it.name == this[processModeKey] }
             ?: ProcessMode.PINYIN_AND_AUX,
-        auxType = AuxType.entries.firstOrNull { it.name == this[auxTypeKey] }
-            ?: AuxType.KIRAKIRA,
+        auxType = persistedAuxType(this[auxTypeKey]),
         tone = ToneMode.entries.firstOrNull { it.name == this[toneKey] }
             ?: ToneMode.TONED,
         outputDelimiter = OutputDelimiter.entries.firstOrNull { it.name == this[outputDelimiterKey] }

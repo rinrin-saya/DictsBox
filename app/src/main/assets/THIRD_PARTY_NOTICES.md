@@ -9,7 +9,7 @@
 ## 应用依赖与处理引擎
 
 - **Compose Multiplatform 与 AndroidX**：Compose Runtime、Compose Foundation、Compose UI、Compose Components Resources，以及 AndroidX Activity Compose、Core KTX、Lifecycle ViewModel Compose、DataStore Preferences、Graphics Path，均采用 Apache License 2.0。Graphics Path 使用的本地原生库包含 16 KB RELRO 对齐补丁。
-- **Miuix 0.9.5-rc03**：`miuix-ui`、`miuix-glass`、`miuix-preference`、`miuix-icons-symbol` 及其 `miuix-blur` 等配套依赖，采用 Apache License 2.0。
+- **Miuix 0.9.5-rc06**：`miuix-ui`、`miuix-glass`、`miuix-preference`、`miuix-icons-symbol` 及其 `miuix-blur` 等配套依赖，采用 Apache License 2.0。
 - **QuickJS（测试 oracle）**：QuickJS 2021-03-27 引擎采用 MIT License；`app.cash/quickjs-java` 包装采用 Apache License 2.0。本项目保留基于 app.cash 0.9.2 包装重新编译、用于 16 KB 页面兼容的本地 AAR（`app/libs/quickjs-android-0.9.2-16kb.aar`），仅供迁移差分的 Android 仪器测试使用，不作为生产处理引擎依赖。
 - **pinyin-pro 3.27.0**：MIT License，Copyright (c) 2022-present zh-lx。生产正文运行时由 C++ 原生引擎使用构建时从仓库固定 bundle 提取的字符、词组、数词规则和现有 zi 权重数据；Kotlin 实现保留用于头部／列探测和差分参考；生成的 TSV 保留 MIT 声明，不执行 pinyin-pro JavaScript。提取脚本核验 bundle git blob `3e99fe6a2420c10d6fa656790952da4e5bcf5d3d` 与 zi 权重 blob `b0d4d9fcb2851c805cf2af5efe38b1f101d9c5ec`。原始 JS 仅编入 instrumented test oracle，不进入生产 APK。
 - **Kotlinx Coroutines / Kotlinx Serialization**：Apache License 2.0。
@@ -19,7 +19,7 @@
 ## 移植的界面代码
 
 - **c001apk**（[KiritoXDone/c001apk](https://github.com/KiritoXDone/c001apk)，参考提交 `8cfc1c099c5b473614e02f68de3fd1091cd571dc`）：GNU Affero General Public License v3.0（AGPL-3.0）。`Api33BarBackdrop.kt`、`BarBackdrop.kt` 的模糊栏管线，以及顶栏、底栏、词库分类轨道的玻璃布局与交互，参考/移植自该项目的 `app/src/main/java/com/example/c001apk/compose/ui/component/Api33BarBackdrop.kt`、`BlurredBar.kt`、`MiuixScaffold.kt`、`MiuixNavigationScaffold.kt`、`MiuixTabs.kt`；关于页的居中图标、版本信息与项目列表布局参考该项目的 `ui/settings/AboutScreen.kt`；`FlowLightBackground.kt` 的流光渐变背景移植自该项目的 `ui/component/FlowLightBackground.kt`。
-- **云端页胶囊分层材质**：参考 c001apk 提交 [`dbde3bab396f99ed4de4dd7ec1a56f18f7f022e6`](https://github.com/KiritoXDone/c001apk/blob/dbde3bab396f99ed4de4dd7ec1a56f18f7f022e6/app/src/main/java/com/example/c001apk/compose/ui/component/MiuixTabs.kt) 的 `Os4TabRow`：外层独立绘制玻璃材质、内层官方页签关闭重复材质。本项目复用已有 `Api33BarBackdrop.glassTabModifier`，保留其 c001apk AGPL-3.0 和 BoxProxy GPL-3.0 来源；官方页签继续使用 Miuix 0.9.5-rc04（Apache-2.0）。
+- **云端页胶囊分层材质**：参考 c001apk 提交 [`dbde3bab396f99ed4de4dd7ec1a56f18f7f022e6`](https://github.com/KiritoXDone/c001apk/blob/dbde3bab396f99ed4de4dd7ec1a56f18f7f022e6/app/src/main/java/com/example/c001apk/compose/ui/component/MiuixTabs.kt) 的 `Os4TabRow`：外层独立绘制玻璃材质、内层官方页签关闭重复材质。本项目复用已有 `Api33BarBackdrop.glassTabModifier`，保留其 c001apk AGPL-3.0 和 BoxProxy GPL-3.0 来源；官方页签继续使用 Miuix 0.9.5-rc06（Apache-2.0）。
 - **BoxProxy**（[boxproxy/boxproxy](https://github.com/boxproxy/boxproxy)，提交 `bf0b1d5`）：GNU General Public License v3.0（GPL-3.0）。c001apk 的渐进模糊与标签材质实现注明参考该项目，本次移植一并保留该来源说明。
 - **Mishka**（[YuKongA/Mishka](https://github.com/YuKongA/Mishka)）：GNU General Public License v3.0（GPL-3.0）。固定顶栏滚动页与玻璃底栏参数参考该项目。
 - **bdFun**（[QxTeak/bdFun](https://github.com/QxTeak/bdFun)，来源提交 `ba8f58107bdc0b8c7cee1a3ee192de11b32ff064`）：GNU General Public License v3.0 only（GPL-3.0-only）。词库多选操作条及配套玻璃材质组件移植自该项目，保留原包名与实现，集成在 `app/src/main/java/com/aritxonly/teak/common/`，不再依赖独立本地 Gradle 模块。
@@ -33,7 +33,6 @@
 ## 辅助码数据与多音字数据
 
 - **墨奇、自然码及万象野鹤扩展码表**：来源于 [rime-wanxiang](https://github.com/amzxyz/rime-wanxiang/tree/47f0c48787ce08d6c37526a2612163a946de5668) 固定提交 `47f0c48787ce08d6c37526a2612163a946de5668`。原页面保留 CC BY 4.0 与相关墨奇 MIT 声明；万象野鹤扩展并非未经修改的官方小鹤码表。逐字选择来源顺序中的首个完整两字母码。
-- **渊默辅助码表**：来源于 [https://github.com/yuanz-12/momo](https://github.com/yuanz-12/momo) 的 `aux_code.csv`。数据含 30 个字的兼容码（如 丰 `sl,af,al`、甩 `kv,ov,yv`），按上游顺序以逗号连接后内置。来源当前标记为 NOASSERTION；本工程未另行指定其许可证。
 - **kirakira 辅助码表**：来源于 [LikeLucia/kirakira](https://github.com/LikeLucia/kirakira/tree/8746a2bb53355bf1b775fe0874a3ef5993278ec7) 的 `aux_code.csv`（提交 `8746a2bb53355bf1b775fe0874a3ef5993278ec7`）。该码表基于墨奇码魔改（字根与单字拆分改动见其 README），共 43216 字，其中 7 个字保留兼容码。来源未声明许可证；本工程未另行指定其许可证。
 - **多音字权重**：由用户提供的 `zi.dict.yaml` 提取，仅内置于应用中用于本地多音字排序；提供的数据未附独立许可声明。
 
@@ -41,7 +40,6 @@
 
 - pinyin-pro：https://github.com/zh-lx/pinyin-pro
 - rime-wanxiang：https://github.com/amzxyz/rime-wanxiang/tree/47f0c48787ce08d6c37526a2612163a946de5668
-- 渊默码：https://github.com/yuanz-12/momo
 - kirakira：https://github.com/LikeLucia/kirakira/tree/8746a2bb53355bf1b775fe0874a3ef5993278ec7
 
 ## Unicode 标准化与大小写数据

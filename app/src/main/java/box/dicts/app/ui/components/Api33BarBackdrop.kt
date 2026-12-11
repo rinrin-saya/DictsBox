@@ -31,10 +31,7 @@ internal fun rememberApi33BarBackdrop(): BarBackdrop {
     // 采样层：与 c001apk 的 Api33BarBackdrop 一致——
     // 先铺一层 surface，再把内容区画进来，玻璃后面不会出现透明空洞。
     val surface = MiuixTheme.colorScheme.surface
-    val layer = rememberLayerBackdrop {
-        drawRect(surface)
-        drawContent()
-    }
+    val layer = rememberLayerBackdrop(backgroundColor = surface)
     return remember(layer) { Api33BarBackdrop(layer) }
 }
 

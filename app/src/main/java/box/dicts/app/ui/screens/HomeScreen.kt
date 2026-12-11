@@ -29,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -44,6 +45,7 @@ import box.dicts.app.data.QueueFile
 import box.dicts.app.ui.components.DictCard
 import box.dicts.app.ui.components.DictTopBar
 import box.dicts.app.ui.components.FixedTopScrollPage
+import box.dicts.app.ui.components.LocalBarBackdrop
 import box.dicts.app.ui.components.SectionHeader
 import box.dicts.app.ui.components.SegmentSlider
 import box.dicts.app.ui.components.StatusBadge
@@ -51,6 +53,8 @@ import box.dicts.app.ui.components.dashedBorder
 import box.dicts.app.ui.components.rememberMiuixIndication
 import box.dicts.app.ui.theme.DictTheme
 import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.DropdownEntry
+import top.yukonga.miuix.kmp.basic.DropdownItem
 import top.yukonga.miuix.kmp.basic.LinearProgressIndicator
 import top.yukonga.miuix.kmp.basic.ProgressIndicatorDefaults
 import top.yukonga.miuix.kmp.basic.Text
@@ -59,7 +63,12 @@ import top.yukonga.miuix.kmp.icon.symbol.Add
 import top.yukonga.miuix.kmp.icon.symbol.ChevronForward
 import top.yukonga.miuix.kmp.icon.symbol.File
 import top.yukonga.miuix.kmp.icon.symbol.Starred
+import top.yukonga.miuix.kmp.icon.symbol.More
 import top.yukonga.miuix.kmp.symbol.SymbolWeights
+import top.yukonga.miuix.kmp.glass.GlassIconDropdownMenu
+import top.yukonga.miuix.kmp.glass.glassPopupAnchor
+import top.yukonga.miuix.kmp.glass.glassPopupAnchorContent
+import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
 import top.yukonga.miuix.kmp.symbol.toImageVector
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -77,58 +86,139 @@ fun HomeScreen(
     bottomPadding: Dp = 190.dp,
 ) {
     var showAllQueue by rememberSaveable { mutableStateOf(false) }
-    FixedTopScrollPage(modifier = modifier, bottomPadding = bottomPadding, topBar = { HomeHeader() }) {
-        Spacer(Modifier.height(12.dp))
-        HomeStats(state)
-        Spacer(Modifier.height(14.dp))
-        ImportCard(onImport)
-        Spacer(Modifier.height(14.dp))
-        HomeStatusCard(state)
-        val showQueueBlock = state.showQueue && state.queueFiles.isNotEmpty()
-        AnimatedVisibility(
-            visible = showQueueBlock,
-            enter = fadeIn(tween(180)) + expandVertically(
-                animationSpec = tween(220),
-                expandFrom = Alignment.Top,
+    var queueMenuOpen by remember { mutableStateOf(false) }
+    // 每次打开时记录展开状态，关闭动画期间不随队列展开而切换菜单文案。
+    var queueMenuExpandedSnapshot by remember { mutableStateOf(false) }
+    val queueMenuAnchor = rememberGlassPopupAnchor()
+    val queueMenuInteraction = remember { MutableInteractionSource() }
+    val showQueueBlock = state.showQueue && state.queueFiles.isNotEmpty()
+    LaunchedEffect(state.selectedTab, showQueueBlock) {
+        if (state.selectedTab != 0 || !showQueueBlock) queueMenuOpen = false
+    }
+    val queueMenuEntries = remember(state.queueFiles.size, queueMenuExpandedSnapshot, onCancel) {
+        listOf(
+            homeQueueMenuEntry(
+                queueSize = state.queueFiles.size,
+                showAll = queueMenuExpandedSnapshot,
+                onShowAllChange = {
+                    showAllQueue = it
+                    queueMenuOpen = false
+                },
+                onCancel = onCancel,
             ),
-            exit = fadeOut(tween(120)) + shrinkVertically(
-                animationSpec = tween(180),
-                shrinkTowards = Alignment.Top,
-            ),
-        ) {
-            Column {
-                val queueAction = when {
-                    state.queueFiles.size <= 3 -> null
-                    showAllQueue -> "收起"
-                    else -> "显示全部"
+        )
+    }
+    Box(modifier = modifier.fillMaxSize()) {
+        FixedTopScrollPage(modifier = Modifier.fillMaxSize(), bottomPadding = bottomPadding, topBar = { HomeHeader() }) {
+            Spacer(Modifier.height(12.dp))
+            HomeStats(state)
+            Spacer(Modifier.height(14.dp))
+            ImportCard(onImport)
+            Spacer(Modifier.height(14.dp))
+            HomeStatusCard(state)
+            AnimatedVisibility(
+                visible = showQueueBlock,
+                enter = fadeIn(tween(180)) + expandVertically(
+                    animationSpec = tween(220),
+                    expandFrom = Alignment.Top,
+                ),
+                exit = fadeOut(tween(120)) + shrinkVertically(
+                    animationSpec = tween(180),
+                    shrinkTowards = Alignment.Top,
+                ),
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 34.dp, end = 34.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("排队中", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = DictTheme.palette.text2)
+                        Spacer(Modifier.weight(1f))
+                        // 只保留点击目标和弹窗锚点，不绘制按压/保持按下时的灰色遮罩。
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .glassPopupAnchor(queueMenuAnchor, cornerRadius = 22.dp)
+                                .clickable(
+                                    interactionSource = queueMenuInteraction,
+                                    indication = null,
+                                    role = Role.Button,
+                                ) {
+                                    if (queueMenuOpen) {
+                                        queueMenuOpen = false
+                                    } else {
+                                        queueMenuExpandedSnapshot = showAllQueue
+                                        queueMenuOpen = true
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                MiuixIcons.Symbol.More.toImageVector(),
+                                contentDescription = "队列操作",
+                                modifier = Modifier.size(22.dp).glassPopupAnchorContent(queueMenuAnchor),
+                                tint = DictTheme.palette.text2,
+                            )
+                        }
+                    }
+                    QueueCard(
+                        queue = state.queueFiles,
+                        showAll = showAllQueue,
+                    )
                 }
-                SectionHeader(
-                    "排队中",
-                    action = "取消处理",
-                    onAction = onCancel,
-                    showActionIndication = false,
-                    secondaryAction = queueAction,
-                    onSecondaryAction = if (queueAction == null) null else ({ showAllQueue = !showAllQueue }),
-                    endPadding = 34.dp,
-                )
-                QueueCard(
-                    queue = state.queueFiles,
-                    showAll = showAllQueue,
-                )
             }
-        }
-        SectionHeader("处理方式")
-        ModeSegments(state.processMode, onSelectMode)
-        Spacer(Modifier.height(16.dp))
-        AuxQuickRow(state.auxType.label)
+            SectionHeader("处理方式")
+            ModeSegments(state.processMode, onSelectMode)
+            Spacer(Modifier.height(16.dp))
+            AuxQuickRow(state.auxType.label)
 
-        SectionHeader("最近使用")
-        val recent = remember(state.files) {
-            state.files.asSequence().filter { it.status != FileStatus.PENDING }.take(3).toList()
+            SectionHeader("最近使用")
+            val recent = remember(state.files) {
+                state.files.asSequence().filter { it.status != FileStatus.PENDING }.take(3).toList()
+            }
+            RecentCard(recent, onOpenFile)
         }
-        RecentCard(recent, onOpenFile)
+        // 在正文录制层之外显示菜单，玻璃只采样页面，不采样弹窗自身。
+        Box(Modifier.fillMaxSize().padding(bottom = bottomPadding)) {
+            GlassIconDropdownMenu(
+                show = queueMenuOpen && showQueueBlock && state.selectedTab == 0,
+                onDismissRequest = { queueMenuOpen = false },
+                anchor = queueMenuAnchor,
+                anchorContent = {
+                    Icon(
+                        MiuixIcons.Symbol.More.toImageVector(),
+                        contentDescription = null,
+                        modifier = Modifier.size(22.dp),
+                        tint = DictTheme.palette.text2,
+                    )
+                },
+                entries = queueMenuEntries,
+                backdrop = LocalBarBackdrop.current?.rawBackdrop,
+                collapseOnSelection = true,
+            )
+        }
     }
 }
+
+/** 菜单文案使用本次打开时的快照；点击只改变队列，下次打开才更新文案。 */
+internal fun homeQueueMenuEntry(
+    queueSize: Int,
+    showAll: Boolean,
+    onShowAllChange: (Boolean) -> Unit,
+    onCancel: () -> Unit,
+): DropdownEntry = DropdownEntry(
+    items = buildList {
+        if (queueSize > 3) {
+            add(
+                DropdownItem(
+                    text = if (showAll) "收起" else "显示全部",
+                    onClick = { onShowAllChange(!showAll) },
+                ),
+            )
+        }
+        add(DropdownItem(text = "取消处理", onClick = onCancel))
+    },
+)
 
 @Composable
 private fun HomeHeader() {

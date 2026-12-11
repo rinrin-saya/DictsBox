@@ -12,6 +12,12 @@ data class DownloadTask(val id: String, val name: String = "", val url: String =
 internal object DownloadTasks {
     const val MAX_TASKS = 200
 
+    /** New profiles only; never merge presets into a saved task list or restore deleted tasks. */
+    fun initialTasks(): List<DownloadTask> = listOf(
+        DownloadTask("builtin-model", "模型",
+            "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram"),
+    )
+
     /** Route by the original task URL, not a temporary or redirected download address. */
     fun targetPath(task: DownloadTask, path: String): String =
         SafePackage.safeRelativePath(if (task.url.contains("dicts", ignoreCase = true)) "dicts/$path" else path)

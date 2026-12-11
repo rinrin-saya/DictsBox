@@ -9,7 +9,6 @@ import java.io.BufferedOutputStream
 import java.io.FileInputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
-import java.io.PushbackReader
 import java.io.BufferedWriter
 import java.io.InputStream
 import java.io.DataOutputStream
@@ -192,62 +191,88 @@ internal object OutputLinePatcher {
         expectedWord: String? = null,
         toneChange: Boolean = false,
         checkActive: () -> Unit = {},
+        source: File? = null,
     ): Boolean {
         if (line < 1 || pinyinColumn < 1 || wordColumn < 1 || syllableIndex < 0 || reading.isEmpty()) return false
-        if (!output.isFile) return false
+        val inputFile = source ?: output
+        if (!inputFile.isFile) return false
         val parent = output.parentFile ?: return false
-        val temp = File.createTempFile("dict-patch-", ".tmp", parent)
+        // Only a fresh revision can use the direct path; the old output remains immutable.
+        val directAtomicWrite = source != null
+        if (directAtomicWrite && inputFile.canonicalFile == output.canonicalFile) return false
+        if (directAtomicWrite && (output.exists() || File(output.path + ".bak").exists() || File(output.path + ".new").exists())) {
+            throw java.io.IOException("新结果文件路径已占用")
+        }
+        checkActive()
+        val temp = if (directAtomicWrite) null else File.createTempFile("dict-patch-", ".tmp", parent)
+        val atomic = if (directAtomicWrite) AtomicFile(output) else null
+        var atomicStream: FileOutputStream? = null
+        var temporaryStream: FileOutputStream? = null
         var changed = false
         try {
-            PushbackReader(InputStreamReader(FileInputStream(output), StandardCharsets.UTF_8), 1).use { reader ->
-                BufferedWriter(
-                    OutputStreamWriter(SpaceCheckingOutputStream(FileOutputStream(temp), parent), StandardCharsets.UTF_8),
-                    64 * 1024,
-                ).use { writer ->
-                    val currentLine = StringBuilder()
+            val sink = if (directAtomicWrite) {
+                requireNotNull(atomic).startWrite().also { atomicStream = it }
+            } else FileOutputStream(requireNotNull(temp)).also { temporaryStream = it }
+            val writer = BufferedWriter(
+                OutputStreamWriter(
+                    BufferedOutputStream(SpaceCheckingOutputStream(sink, parent), 64 * 1024),
+                    StandardCharsets.UTF_8,
+                ),
+                64 * 1024,
+            )
+            fun patchLines(destination: BufferedWriter) {
+                FileInputStream(inputFile).use { input ->
                     var lineNumber = 0
-                    var charsSinceCheck = 0
-                    fun emit(delimiter: String) {
+                    // Reuse the engine's bounded block reader, including its mixed-newline and cancellation handling.
+                    BufferedLineReader(
+                        InputStreamReader(input, StandardCharsets.UTF_8), checkActive, maxLineChars = MAX_PATCH_LINE_CHARS,
+                    ).forEachLine { original, delimiter ->
                         lineNumber++
-                        val original = currentLine.toString()
                         val replacement = if (lineNumber == line) {
                             replaceLine(original, pinyinColumn, wordColumn, syllableIndex, reading,
                                 auxSeparator, tokenSeparator, alignFlypy, replacementValue, expectedValue, expectedWord, toneChange)
                         } else null
                         if (replacement != null && replacement != original) {
-                            writer.write(replacement)
+                            destination.write(replacement)
                             changed = true
-                        } else writer.write(original)
-                        writer.write(delimiter)
-                        currentLine.setLength(0)
+                        } else destination.write(original)
+                        destination.write(delimiter)
                     }
-                    while (true) {
-                        if (++charsSinceCheck >= 4096) { checkActive(); charsSinceCheck = 0 }
-                        val value = reader.read()
-                        if (value < 0) break
-                        when (value.toChar()) {
-                            '\r' -> {
-                                val next = reader.read()
-                                if (next == '\n'.code) emit("\r\n") else {
-                                    emit("\r")
-                                    if (next >= 0) reader.unread(next)
-                                }
-                            }
-                            '\n' -> emit("\n")
-                            else -> {
-                                if (currentLine.length >= MAX_PATCH_LINE_CHARS) throw java.io.IOException("目标行超过 256 KiB，未写入")
-                                currentLine.append(value.toChar())
-                            }
-                        }
-                    }
-                    if (currentLine.isNotEmpty()) emit("")
                 }
             }
-            if (!changed) return false
-            commitAtomically(output, temp, parent, checkActive)
+            if (directAtomicWrite) {
+                patchLines(writer)
+                writer.flush()
+            } else {
+                writer.use { patchLines(it) }
+                temporaryStream = null
+            }
+            if (!changed) {
+                atomicStream?.let { requireNotNull(atomic).failWrite(it); atomicStream = null }
+                return false
+            }
+            if (directAtomicWrite) {
+                val writeStream = requireNotNull(atomicStream)
+                val expectedBytes = writeStream.channel.position()
+                checkActive()
+                writeStream.fd.sync()
+                checkActive()
+                requireNotNull(atomic).finishWrite(writeStream)
+                atomicStream = null
+                // AtomicFile can log a failed rename without throwing; never publish a missing revision.
+                if (!output.isFile || output.length() != expectedBytes) {
+                    throw java.io.IOException("无法确认读音替换结果已保存")
+                }
+            } else {
+                commitAtomically(output, requireNotNull(temp), parent, checkActive)
+            }
             return true
+        } catch (error: Throwable) {
+            atomicStream?.let { failed -> runCatching { requireNotNull(atomic).failWrite(failed) } }
+            throw error
         } finally {
-            if (temp.exists()) temp.delete()
+            temporaryStream?.let { runCatching { it.close() } }
+            temp?.let { if (it.exists()) it.delete() }
         }
     }
 

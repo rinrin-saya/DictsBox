@@ -34,7 +34,6 @@ private const val PINYIN_PRO_URL = "https://github.com/zh-lx/pinyin-pro"
 private const val JETBRAINS_ANNOTATIONS_URL = "https://github.com/JetBrains/java-annotations"
 private const val GUAVA_URL = "https://github.com/google/guava"
 private const val RIME_WANXIANG_URL = "https://github.com/amzxyz/rime-wanxiang/tree/47f0c48787ce08d6c37526a2612163a946de5668"
-private const val MOMO_URL = "https://github.com/yuanz-12/momo"
 
 internal data class SourceLicenseItem(
     val name: String,
@@ -69,7 +68,6 @@ internal val SourceLicenseItems = listOf(
     SourceLicenseItem("JetBrains Annotations", "JetBrains", JETBRAINS_ANNOTATIONS_URL, "Apache License 2.0"),
     SourceLicenseItem("Guava ListenableFuture", "Google", GUAVA_URL, "Apache License 2.0"),
     SourceLicenseItem("Rime Wanxiang 码表", "amzxyz", RIME_WANXIANG_URL, "CC BY 4.0 / MIT License"),
-    SourceLicenseItem("渊默辅助码表", "yuanz-12", MOMO_URL, "未单独指定许可证"),
 )
 
 /** 列表式开放源代码许可页，卡片格式与 c001apk 的 LicenseScreen 一致。 */
@@ -81,11 +79,13 @@ fun SourceLicenseScreen(
     val context = LocalContext.current
     FixedTopScrollPage(
         modifier = modifier,
+        bottomPadding = 10.dp,
+        bottomSpacing = 0.dp,
         topBar = { DictTopBar(title = "开放源代码许可", onBack = onBack) },
     ) {
         Spacer(Modifier.height(10.dp))
-        SourceLicenseItems.forEach { item ->
-            LicenseCard(item = item, context = context)
+        SourceLicenseItems.forEachIndexed { index, item ->
+            LicenseCard(item = item, context = context, last = index == SourceLicenseItems.lastIndex)
         }
     }
 }
@@ -94,12 +94,13 @@ fun SourceLicenseScreen(
 private fun LicenseCard(
     item: SourceLicenseItem,
     context: Context,
+    last: Boolean,
 ) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
-            .padding(bottom = 10.dp),
+            .padding(bottom = if (last) 0.dp else 10.dp),
         colors = CardDefaults.defaultColors(DictTheme.palette.card),
     ) {
         ArrowPreference(

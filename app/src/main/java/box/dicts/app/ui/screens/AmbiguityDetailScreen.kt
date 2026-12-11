@@ -48,11 +48,14 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.coroutineScope
@@ -60,17 +63,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import box.dicts.app.data.AmbiguousEntry
+import box.dicts.app.data.AmbiguousReading
 import box.dicts.app.data.AmbiguousFileGroup
 import box.dicts.app.data.AmbiguousDetailPage
 import box.dicts.app.data.withReadingOverrides
 import box.dicts.app.data.replacementLabel
 import box.dicts.app.data.stripAuxiliaryCodesFromPinyin
-import box.dicts.app.data.neutralTonePinyin
-import box.dicts.app.data.neutralToneAlternatives
-import box.dicts.app.data.pinyinTokenIndicesForHanCharacters
 import kotlinx.coroutines.CancellationException
 import box.dicts.app.ui.components.DictTopBar
+import box.dicts.app.ui.components.LocalBarBackdrop
 import box.dicts.app.ui.components.LocalDictTopBarScrollBehavior
 import box.dicts.app.ui.theme.DictTheme
 import box.dicts.app.ui.components.FixedTopPage
@@ -78,7 +82,10 @@ import box.dicts.app.ui.components.rememberMiuixIndication
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.FloatingActionButton
+import top.yukonga.miuix.kmp.basic.DropdownEntry
+import top.yukonga.miuix.kmp.basic.DropdownItem
 import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Surface
 import top.yukonga.miuix.kmp.basic.Text
@@ -89,10 +96,21 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.ChevronForward
 import top.yukonga.miuix.kmp.icon.symbol.Close2
 import top.yukonga.miuix.kmp.icon.symbol.File
+import top.yukonga.miuix.kmp.icon.symbol.FlipRight
 import top.yukonga.miuix.kmp.icon.symbol.Search
 import top.yukonga.miuix.kmp.symbol.SymbolWeights
 import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.glass.GlassMotion
+import top.yukonga.miuix.kmp.glass.GlassIconButton
+import top.yukonga.miuix.kmp.glass.GlassPopupDefaults
+import top.yukonga.miuix.kmp.glass.GlassPopupItem
+import top.yukonga.miuix.kmp.glass.GlassTransformPopup
+import top.yukonga.miuix.kmp.glass.glassPopupAnchor
+import top.yukonga.miuix.kmp.glass.glassPopupAnchorContent
+import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
+import top.yukonga.miuix.kmp.material.GlassColorBlendMode
+import top.yukonga.miuix.kmp.material.GlassColorLayer
+import top.yukonga.miuix.kmp.material.GlassMaterial
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val DETAIL_PAGE_SIZE = 200
@@ -109,9 +127,6 @@ fun AmbiguityDetailScreen(
     auxiliarySeparator: String = "",
     modifier: Modifier = Modifier,
 ) {
-    // 普通多音字页替换常驻；长按进入变调模式。
-    var toneMode by remember(group.fileId) { mutableStateOf(false) }
-    var toneModeSourcePinyin by remember(group.fileId) { mutableStateOf(emptyMap<Int, String>()) }
     var flypyReplaceMode by remember(group.fileId) { mutableStateOf(false) }
     val replaceMode = !alignFlypy || flypyReplaceMode
     var query by remember { mutableStateOf("") }
@@ -148,15 +163,25 @@ fun AmbiguityDetailScreen(
         }
     }
     val q = query.trim()
+    val pageMenuAnchor = rememberGlassPopupAnchor()
+    var pageMenuOpen by remember(group.fileId, q) { mutableStateOf(false) }
+    var pageMenuWasOpened by remember(group.fileId, q) { mutableStateOf(false) }
+    val backdrop = LocalBarBackdrop.current?.rawBackdrop
+    LaunchedEffect(isActive) {
+        if (!isActive) pageMenuOpen = false
+    }
     var pageIndex by remember(group.fileId, q) { mutableIntStateOf(0) }
     var shown by remember(group.fileId, q, pageIndex) { mutableStateOf(emptyList<AmbiguousEntry>()) }
     val offsets = remember(group.fileId, q) { mutableStateListOf(0) }
     var nextOffset by remember(group.fileId, q, pageIndex) { mutableStateOf<Int?>(null) }
     var loading by remember(group.fileId, q, pageIndex) { mutableStateOf(true) }
     var loadError by remember(group.fileId, q, pageIndex) { mutableStateOf<String?>(null) }
-    var refreshVersion by remember(group.fileId, q) { mutableIntStateOf(0) }
     var previewOverrides by remember(group.fileId) { mutableStateOf(emptyMap<String, String>()) }
-    LaunchedEffect(group, q, pageIndex, refreshVersion) {
+    var confirmedPreviewOverrides by remember(group.fileId) { mutableStateOf(emptyMap<String, String>()) }
+    var previewOverrideRequests by remember(group.fileId) { mutableStateOf(emptyMap<String, Int>()) }
+    var previewOverrideRequestId by remember(group.fileId) { mutableIntStateOf(0) }
+    val replacementMutex = remember(group.fileId) { Mutex() }
+    LaunchedEffect(group, q, pageIndex) {
         loading = true
         loadError = null
         try {
@@ -186,13 +211,8 @@ fun AmbiguityDetailScreen(
             loading = false
         }
     }
-    LaunchedEffect(shown, toneMode) {
-        if (toneMode) {
-            val missing = shown.asSequence()
-                .filterNot { toneModeSourcePinyin.containsKey(it.line) }
-                .associate { it.line to it.pinyin }
-            if (missing.isNotEmpty()) toneModeSourcePinyin = toneModeSourcePinyin + missing
-        }
+    val displayedEntries = remember(shown, previewOverrides, alignFlypy) {
+        detailEntriesWithPreviewOverrides(shown, previewOverrides, alignFlypy)
     }
     val listState = rememberLazyListState()
     LaunchedEffect(q, pageIndex) {
@@ -216,234 +236,332 @@ fun AmbiguityDetailScreen(
         }
     }
 
-    FixedTopPage(
-        modifier = modifier,
-        topBar = {
-            DictTopBar(
-                title = if (alignFlypy) "小鹤双拼详情" else "多音字详情",
-                onBack = onBack,
-                badge = null,
-                searchActive = searchVisible,
-                onSearchClick = { toggleSearch() },
-                bottomContent = {
-                    Column {
-                        AnimatedVisibility(
-                            visible = searchVisible,
-                            enter = fadeIn(tween(120)) + expandVertically(tween(170)),
-                            exit = fadeOut(tween(90)) + shrinkVertically(tween(130)),
-                        ) {
-                            Column {
-                                Spacer(Modifier.height(16.dp))
-                                SearchField(query, { query = it }, focusRequester, alignFlypy)
-                            }
-                        }
-                        if (shown.isNotEmpty() && (pageIndex > 0 || nextOffset != null)) {
-                        // 左右两侧各占一半剩余宽度，中间的页码才会真正居中。
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                                if (pageIndex > 0) {
-                                    Text(
-                                        "上一页",
-                                        modifier = Modifier.clickable(enabled = !loading) { pageIndex-- },
-                                        color = MiuixTheme.colorScheme.primary,
-                                    )
+    Box(modifier = modifier.fillMaxSize()) {
+        FixedTopPage(
+            modifier = Modifier.fillMaxSize(),
+            topBar = {
+                DictTopBar(
+                    title = if (alignFlypy) "小鹤双拼详情" else "多音字详情",
+                    onBack = onBack,
+                    badge = null,
+                    searchActive = searchVisible,
+                    onSearchClick = { toggleSearch() },
+                    trailingAction = {
+                        if (detailPageMenuVisible(group.entryCount)) GlassIconButton(
+                            onClick = {
+                                if (isActive) {
+                                    pageMenuWasOpened = true
+                                    pageMenuOpen = !pageMenuOpen
                                 }
-                            }
-                            Text(
-                                "第 " + (pageIndex + 1) + " 页",
-                                fontSize = 11.sp,
-                                color = MiuixTheme.colorScheme.onBackgroundVariant,
-                                textAlign = TextAlign.Center,
+                            },
+                            modifier = Modifier.glassPopupAnchor(pageMenuAnchor, cornerRadius = 22.dp),
+                            size = 44.dp,
+                        ) {
+                            Icon(
+                                MiuixIcons.Symbol.FlipRight.toImageVector(),
+                                contentDescription = "翻页",
+                                modifier = Modifier.size(28.dp).glassPopupAnchorContent(pageMenuAnchor),
+                                tint = DictTheme.palette.text,
                             )
-                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                                val next = nextOffset
-                                if (next != null) {
-                                    Text("下一页", modifier = Modifier.clickable(enabled = !loading) {
-                                        if (pageIndex + 1 == offsets.size) offsets.add(next)
-                                        pageIndex++
-                                    }, color = MiuixTheme.colorScheme.primary)
-                                }
-                            }
                         }
-                        }
-                    }
-                },
-            )
-        },
-    ) { contentPadding ->
-        // 必须在 FixedTopPage 的 content 内读取：ScrollBehavior 由 FixedTopPage 内部的
-        // CompositionLocalProvider 提供，在函数开头读只会拿到默认值 null。
-        val topBarScrollBehavior = LocalDictTopBarScrollBehavior.current
-        Column(Modifier.weight(1f).fillMaxWidth()) {
-            Box(
-                Modifier.weight(1f).fillMaxWidth(),
-            ) {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize().clipToBounds(),
-                    contentPadding = PaddingValues(
-                        top = contentPadding.calculateTopPadding(),
-                        bottom = 24.dp,
-                    ),
-                    overscrollEffect = null,
-                ) {
-                    item(key = "top-spacing", contentType = "top-spacing") {
-                        Spacer(Modifier.height(16.dp))
-                    }
-                    if (shown.isEmpty()) {
-                        item(key = "empty", contentType = "empty-state") {
-                            Card(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(72.dp),
-                                insideMargin = PaddingValues(0.dp),
-                            ) {
-                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    Text(if (loading) "读取中…" else loadError ?: "没有匹配的行", fontSize = 12.5.sp, color = MiuixTheme.colorScheme.onBackgroundVariant)
-                                }
-                            }
-                        }
-                    } else {
-                        item(key = "file:${group.fileId}", contentType = "file-header") {
-                            Surface(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
-                                shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 0.dp, bottomEnd = 0.dp),
-                                color = MiuixTheme.colorScheme.surfaceContainer,
-                                contentColor = MiuixTheme.colorScheme.onSurfaceContainer,
+                    },
+                    bottomContent = {
+                        Column {
+                            AnimatedVisibility(
+                                visible = searchVisible,
+                                enter = fadeIn(tween(120)) + expandVertically(tween(170)),
+                                exit = fadeOut(tween(90)) + shrinkVertically(tween(130)),
                             ) {
                                 Column {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Card(
-                                            modifier = Modifier.size(30.dp),
-                                            cornerRadius = 9.dp,
-                                            insideMargin = PaddingValues(0.dp),
-                                            colors = CardDefaults.defaultColors(
-                                                color = MiuixTheme.colorScheme.tertiaryContainer,
-                                                contentColor = MiuixTheme.colorScheme.onTertiaryContainer,
-                                            ),
+                                    Spacer(Modifier.height(16.dp))
+                                    SearchField(query, { query = it }, focusRequester, alignFlypy)
+                                }
+                            }
+                        }
+                    },
+                )
+            },
+        ) { contentPadding ->
+            // 必须在 FixedTopPage 的 content 内读取：ScrollBehavior 由 FixedTopPage 内部的
+            // CompositionLocalProvider 提供，在函数开头读只会拿到默认值 null。
+            val topBarScrollBehavior = LocalDictTopBarScrollBehavior.current
+            Column(Modifier.weight(1f).fillMaxWidth()) {
+                Box(
+                    Modifier.weight(1f).fillMaxWidth(),
+                ) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize().clipToBounds(),
+                        contentPadding = PaddingValues(
+                            top = contentPadding.calculateTopPadding(),
+                            bottom = 24.dp,
+                        ),
+                        overscrollEffect = null,
+                    ) {
+                        item(key = "top-spacing", contentType = "top-spacing") {
+                            Spacer(Modifier.height(16.dp))
+                        }
+                        if (displayedEntries.isEmpty()) {
+                            item(key = "empty", contentType = "empty-state") {
+                                Card(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(72.dp),
+                                    insideMargin = PaddingValues(0.dp),
+                                ) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        Text(if (loading) "读取中…" else loadError ?: "没有匹配的行", fontSize = 12.5.sp, color = MiuixTheme.colorScheme.onBackgroundVariant)
+                                    }
+                                }
+                            }
+                        } else {
+                            item(key = "file:${group.fileId}", contentType = "file-header") {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                                    shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 0.dp, bottomEnd = 0.dp),
+                                    color = MiuixTheme.colorScheme.surfaceContainer,
+                                    contentColor = MiuixTheme.colorScheme.onSurfaceContainer,
+                                ) {
+                                    Column {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                                Icon(MiuixIcons.Symbol.File.toImageVector(), null, Modifier.size(16.dp), tint = MiuixTheme.colorScheme.onTertiaryContainer)
+                                            Card(
+                                                modifier = Modifier.size(30.dp),
+                                                cornerRadius = 9.dp,
+                                                insideMargin = PaddingValues(0.dp),
+                                                colors = CardDefaults.defaultColors(
+                                                    color = MiuixTheme.colorScheme.tertiaryContainer,
+                                                    contentColor = MiuixTheme.colorScheme.onTertiaryContainer,
+                                                ),
+                                            ) {
+                                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                    Icon(MiuixIcons.Symbol.File.toImageVector(), null, Modifier.size(16.dp), tint = MiuixTheme.colorScheme.onTertiaryContainer)
+                                                }
+                                            }
+                                            Spacer(Modifier.width(10.dp))
+                                            Text(
+                                                text = group.fileName,
+                                                modifier = Modifier.weight(1f),
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MiuixTheme.colorScheme.onBackground,
+                                                maxLines = 1,
+                                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(MiuixTheme.colorScheme.tertiaryContainer)
+                                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = group.entryCount.toString() + " 行",
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MiuixTheme.colorScheme.onTertiaryContainer,
+                                                    maxLines = 1,
+                                                )
                                             }
                                         }
-                                        Spacer(Modifier.width(10.dp))
-                                        Text(
-                                            text = group.fileName,
-                                            modifier = Modifier.weight(1f),
-                                            fontSize = 13.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MiuixTheme.colorScheme.onBackground,
-                                            maxLines = 1,
-                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(MiuixTheme.colorScheme.tertiaryContainer)
-                                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Text(
-                                                text = group.entryCount.toString() + " 行",
-                                                fontSize = 11.5.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = MiuixTheme.colorScheme.onTertiaryContainer,
-                                                maxLines = 1,
-                                            )
-                                        }
                                     }
                                 }
                             }
-                        }
-                        itemsIndexed(
-                            items = shown,
-                            key = { _, entry -> "line:${group.fileId}:${entry.line}" },
-                            contentType = { _, _ -> "polyphonic-line" },
-                        ) { index, entry ->
-                            DetailEntryRow(
-                                entry,
-                                last = index == shown.lastIndex,
-                                replaceMode = replaceMode,
-                                toneMode = toneMode,
-                                toneModeSourcePinyin = toneModeSourcePinyin[entry.line] ?: entry.pinyin,
-                                alignFlypy = alignFlypy,
-                                auxiliarySeparator = auxiliarySeparator,
-                                onLongPress = {
-                                    if (alignFlypy) {
-                                        flypyReplaceMode = true
-                                    } else if (!toneMode) {
-                                        toneModeSourcePinyin = shown.associate { it.line to it.pinyin }
-                                        toneMode = true
-                                    }
-                                },
-                                onReplaceReading = { line, index, reading, replacementValue, expectedValue, expectedWord, toneChange ->
-                                    val updated = onReplaceReading(line, index, reading, replacementValue, expectedValue, expectedWord, toneChange)
-                                    if (updated) {
-                                        if (group.summary == null) {
-                                            previewOverrides = previewOverrides + ("$line:$index" to reading)
+                            itemsIndexed(
+                                items = displayedEntries,
+                                key = { _, entry -> "line:${group.fileId}:${entry.line}" },
+                                contentType = { _, _ -> "polyphonic-line" },
+                            ) { index, entry ->
+                                DetailEntryRow(
+                                    entry,
+                                    last = index == displayedEntries.lastIndex,
+                                    replaceMode = replaceMode,
+                                    alignFlypy = alignFlypy,
+                                    auxiliarySeparator = auxiliarySeparator,
+                                    onLongPress = { if (alignFlypy) flypyReplaceMode = true },
+                                    onPreviewReading = { line, index, reading ->
+                                        // Update the visible row in the click event before any suspend/file I/O.
+                                        previewOverrides = previewOverrides + ("$line:$index" to reading)
+                                    },
+                                    onReplaceReading = { line, index, reading, replacementValue, expectedValue, expectedWord, toneChange ->
+                                        // Show the replacement immediately; the file patch and session save continue on the IO dispatcher.
+                                        val key = "$line:$index"
+                                        val requestId = previewOverrideRequestId + 1
+                                        previewOverrideRequestId = requestId
+                                        previewOverrideRequests = previewOverrideRequests + (key to requestId)
+                                        // Reassert the optimistic value when the queued patch starts; this also covers rapid consecutive taps.
+                                        previewOverrides = previewOverrides + (key to reading)
+                                        val updated = replacementMutex.withLock {
+                                            onReplaceReading(line, index, reading, replacementValue, expectedValue, expectedWord, toneChange)
                                         }
-                                        refreshVersion++
-                                    }
-                                    updated
-                                },
-                                modifier = Modifier.padding(horizontal = 24.dp),
-                            )
+                                        if (updated) {
+                                            confirmedPreviewOverrides = confirmedPreviewOverrides + (key to reading)
+                                            if (previewOverrideRequests[key] == requestId) {
+                                                previewOverrideRequests = previewOverrideRequests - key
+                                            }
+
+                                        } else if (previewOverrideRequests[key] == requestId) {
+                                            previewOverrideRequests = previewOverrideRequests - key
+                                            val committed = confirmedPreviewOverrides[key]
+                                            previewOverrides = if (committed == null) previewOverrides - key
+                                            else previewOverrides + (key to committed)
+                                        }
+                                        updated
+                                    },
+                                    modifier = Modifier.padding(horizontal = 24.dp),
+                                )
+                            }
                         }
                     }
-                }
-                DetailJumpButtons(
-                    listState = listState,
-                    notAtTop = notAtTop,
-                    notAtBottom = notAtBottom,
-                    modeButtonVisible = if (alignFlypy) flypyReplaceMode else toneMode,
-                    modeButtonDescription = if (alignFlypy) "退出替换模式" else "退出变调模式",
-                    onExitMode = {
-                        if (alignFlypy) {
-                            flypyReplaceMode = false
-                        } else {
-                            toneMode = false
-                            toneModeSourcePinyin = emptyMap()
-                        }
-                    },
-                    onJumpTop = {
-                        scope.launch {
-                            // 上滚期间保持顶栏折叠，避免标题跟着程序化滚动提前展开；
-                            // 滚到顶部（上箭头消失的位置）后再恢复展开标题。
-                            holdTopBar(topBarScrollBehavior?.state, collapse = true) {
-                                listState.animateScrollToItem(0)
-                            }
-                            syncTopBar(topBarScrollBehavior?.state, collapse = false)
-                        }
-                    },
-                    onJumpBottom = {
-                        // 只滚到本页底部，不自动翻页：翻页交给顶栏「下一页」，避免滚动完立刻跳页。
-                        scope.launch {
-                            val lastIndex = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                            val scrollable = listState.canScrollBackward || listState.canScrollForward
-                            if (scrollable) {
+                    DetailJumpButtons(
+                        listState = listState,
+                        notAtTop = notAtTop,
+                        notAtBottom = notAtBottom,
+                        modeButtonVisible = alignFlypy && flypyReplaceMode,
+                        modeButtonDescription = "退出替换模式",
+                        onExitMode = { flypyReplaceMode = false },
+                        onJumpTop = {
+                            scope.launch {
+                                // 上滚期间保持顶栏折叠，避免标题跟着程序化滚动提前展开；
+                                // 滚到顶部（上箭头消失的位置）后再恢复展开标题。
                                 holdTopBar(topBarScrollBehavior?.state, collapse = true) {
+                                    listState.animateScrollToItem(0)
+                                }
+                                syncTopBar(topBarScrollBehavior?.state, collapse = false)
+                            }
+                        },
+                        onJumpBottom = {
+                            // 只滚到本页底部，不自动翻页：翻页交给顶栏「下一页」，避免滚动完立刻跳页。
+                            scope.launch {
+                                val lastIndex = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                val scrollable = listState.canScrollBackward || listState.canScrollForward
+                                if (scrollable) {
+                                    holdTopBar(topBarScrollBehavior?.state, collapse = true) {
+                                        listState.animateScrollToItem(lastIndex)
+                                    }
+                                } else {
                                     listState.animateScrollToItem(lastIndex)
                                 }
-                            } else {
-                                listState.animateScrollToItem(lastIndex)
                             }
-                        }
-                    },
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        // 保留原有右侧悬浮位置，不随分页行移到顶栏而改变。
-                        // 额外 6dp 是 FAB 阴影绘制边距，抵消后保持圆形按钮的视觉位置不变。
-                        .padding(end = 42.dp, bottom = 61.dp),
-                )
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            // 保留原有右侧悬浮位置，不随分页行移到顶栏而改变。
+                            // 额外 6dp 是 FAB 阴影绘制边距，抵消后保持圆形按钮的视觉位置不变。
+                            .padding(end = 42.dp, bottom = 61.dp),
+                    )
+                }
             }
+        }
+        if (pageMenuWasOpened) {
+        // Keep the menu outside the body capture and composed through its exit animation.
+        val pageMenuColor = DictTheme.palette.popup
+        val pageMenuFill = remember(pageMenuColor) {
+            GlassMaterial(blurRadius = 0.dp, first = GlassColorLayer(pageMenuColor, GlassColorBlendMode.SrcOver))
+        }
+        val menuEntries = detailPageMenuEntries(
+            pageIndex = pageIndex,
+            loading = loading,
+            hasNextPage = nextOffset != null,
+            onPrevious = {
+                if (isActive && !loading && pageIndex > 0) pageIndex--
+            },
+            onNext = {
+                val next = nextOffset
+                if (isActive && !loading && next != null) {
+                    if (pageIndex + 1 == offsets.size) offsets.add(next)
+                    pageIndex++
+                }
+            },
+        )
+        GlassTransformPopup(
+            show = pageMenuOpen && isActive,
+            onDismissRequest = { pageMenuOpen = false },
+            anchor = pageMenuAnchor,
+            backdrop = backdrop,
+            anchorContent = {
+                Icon(
+                    MiuixIcons.Symbol.FlipRight.toImageVector(),
+                    contentDescription = null,
+                    modifier = Modifier.size(28.dp),
+                    tint = DictTheme.palette.text,
+                )
+            },
+            visuals = GlassPopupDefaults.visuals(containerColor = pageMenuColor, material = pageMenuFill),
+        ) {
+            menuEntries.forEachIndexed { groupIndex, entry ->
+                entry.items.forEach { item ->
+                    if (groupIndex == 0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                .heightIn(min = GlassPopupDefaults.ItemMinHeight)
+                                .padding(
+                                    horizontal = GlassPopupDefaults.ItemPaddingHorizontal,
+                                    vertical = GlassPopupDefaults.ItemPaddingVertical,
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = item.text,
+                                fontSize = MiuixTheme.textStyles.body1.fontSize,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.Black,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        GlassPopupItem(
+                            text = item.text,
+                            enabled = entry.enabled && item.enabled,
+                            contentColor = MiuixTheme.colorScheme.onSurfaceContainer,
+                            onClick = {
+                                item.onClick?.invoke()
+                                pageMenuOpen = false
+                            },
+                        )
+                    }
+                }
+                if (groupIndex < menuEntries.lastIndex) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(
+                            horizontal = GlassPopupDefaults.DividerPaddingHorizontal,
+                            vertical = GlassPopupDefaults.DividerPaddingVertical,
+                        ),
+                        thickness = GlassPopupDefaults.DividerThickness,
+                    )
+                }
+            }
+        }
         }
     }
 }
+
+internal fun detailEntriesWithPreviewOverrides(
+    entries: List<AmbiguousEntry>,
+    overrides: Map<String, String>,
+    alignFlypy: Boolean,
+): List<AmbiguousEntry> = entries.withReadingOverrides(overrides, alignFlypy)
+
+internal fun detailPageMenuVisible(entryCount: Int): Boolean =
+    entryCount > DETAIL_PAGE_SIZE
+
+/** Separate entries give the inert page indicator its own group and Miuix divider. */
+internal fun detailPageMenuEntries(
+    pageIndex: Int,
+    loading: Boolean,
+    hasNextPage: Boolean,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+): List<DropdownEntry> = listOf(
+    DropdownEntry(items = listOf(DropdownItem(text = "第 " + (pageIndex + 1) + " 页", enabled = true))),
+    DropdownEntry(items = listOf(
+        DropdownItem(text = "上一页", enabled = !loading && pageIndex > 0, onClick = onPrevious),
+        DropdownItem(text = "下一页", enabled = !loading && hasNextPage, onClick = onNext),
+    )),
+)
+
 /**
  * 在 [block]（通常是滚动动画）执行期间，每帧把顶栏压到目标折叠态。
  *
@@ -624,11 +742,10 @@ private fun DetailEntryRow(
     entry: AmbiguousEntry,
     last: Boolean,
     replaceMode: Boolean,
-    toneMode: Boolean,
-    toneModeSourcePinyin: String,
     alignFlypy: Boolean,
     auxiliarySeparator: String,
     onLongPress: () -> Unit,
+    onPreviewReading: (line: Int, syllableIndex: Int, reading: String) -> Unit,
     onReplaceReading: suspend (line: Int, syllableIndex: Int, reading: String, replacementValue: String?, expectedValue: String?, expectedWord: String?, toneChange: Boolean) -> Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -639,14 +756,7 @@ private fun DetailEntryRow(
     val colors = MiuixTheme.colorScheme
     val scope = rememberCoroutineScope()
     val currentPinyin = stripAuxiliaryCodesFromPinyin(entry.pinyin, auxiliarySeparator)
-    val toneDisplayPinyin = stripAuxiliaryCodesFromPinyin(
-        if (toneMode) toneModeSourcePinyin else entry.pinyin,
-        auxiliarySeparator,
-    )
     val currentPinyinTokens = Regex("""[^\s'’]+""").findAll(currentPinyin).map { it.value }.toList()
-    val tonePinyinIndices = remember(entry.word, currentPinyin, entry.readings) {
-        entry.pinyinTokenIndicesForHanCharacters(currentPinyin)
-    }
     val shape = remember(last) {
         RoundedCornerShape(
             topStart = 0.dp,
@@ -662,6 +772,8 @@ private fun DetailEntryRow(
             copyDetailText(context, displayValue)
             return
         }
+        // The preview callback is synchronous; only the durable patch is launched.
+        onPreviewReading(entry.line, syllableIndex, reading)
         scope.launch {
             val ok = onReplaceReading(entry.line, syllableIndex, reading, replacementValue, expectedValue, expectedWord, toneChange)
             Toast.makeText(
@@ -671,12 +783,19 @@ private fun DetailEntryRow(
             ).show()
         }
     }
-    Column(modifier.fillMaxWidth().clip(shape).background(colors.surfaceContainer).combinedClickable(
-        interactionSource = interaction,
-        indication = indication,
-        onClick = {},
-        onLongClick = onLongPress,
-    )) {
+    val rowModifier = modifier.fillMaxWidth().clip(shape).background(colors.surfaceContainer).then(
+        if (alignFlypy) {
+            Modifier.combinedClickable(
+                interactionSource = interaction,
+                indication = indication,
+                onClick = {},
+                onLongClick = onLongPress,
+            )
+        } else {
+            Modifier
+        },
+    )
+    Column(rowModifier) {
         Row(
             // 左右留白各 16dp。
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
@@ -702,7 +821,7 @@ private fun DetailEntryRow(
                 ) {
                     Text(
                         text = "L${entry.line}",
-                        fontSize = 10.sp,
+                        fontSize = if (alignFlypy) 10.sp else 14.sp,
                         fontWeight = FontWeight.Bold,
                         color = colors.onTertiaryContainer,
                         maxLines = 1,
@@ -714,91 +833,27 @@ private fun DetailEntryRow(
             Text(
                 text = if (alignFlypy) entry.message.replaceFirst("多音字：", "小鹤双拼：") else entry.message,
                 modifier = Modifier.weight(1f),
-                fontSize = 12.sp,
+                fontSize = if (alignFlypy) 12.sp else 14.sp,
                 color = colors.onBackground,
                 maxLines = 3,
                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             )
         }
         if (!alignFlypy) {
-            val displayPinyin = toneDisplayPinyin
+            val displayPinyin = currentPinyin
             if (displayPinyin.isNotBlank()) {
-                val replaced = entry.readings.filter { it.replacementLabel != null }
-                val replacementSuffix = if (replaced.isEmpty()) "" else " · " +
-                    replaced.joinToString("、") { reading ->
-                        if (replaced.size == 1) reading.replacementLabel.orEmpty()
-                        else reading.character + "[" + (reading.index + 1) + "] " + reading.replacementLabel.orEmpty()
-                    }
-                if (toneMode) {
-                    val displayTokens = Regex("""[^\s'’]+""").findAll(displayPinyin).toList()
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth().padding(start = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(0.dp),
-                    ) {
-                        Text(
-                            "当前读音：",
-                            fontSize = 11.5.sp,
-                            color = colors.primary,
-                            modifier = Modifier.padding(vertical = 8.dp),
-                        )
-                        var cursor = 0
-                        displayTokens.forEachIndexed { syllableIndex, match ->
-                            if (match.range.first > cursor) {
-                                Text(
-                                    displayPinyin.substring(cursor, match.range.first),
-                                    fontSize = 11.5.sp,
-                                    color = colors.primary,
-                                    modifier = Modifier.padding(vertical = 8.dp),
-                                )
-                            }
-                            val actualReading = currentPinyinTokens.getOrNull(syllableIndex) ?: match.value
-                            val neutralReading = neutralTonePinyin(actualReading)
-                            val toneEligible = syllableIndex in tonePinyinIndices
-                            CopyableReading(
-                                value = match.value,
-                                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 8.dp),
-                                onClick = if (toneEligible && neutralReading != actualReading && entry.word.isNotBlank()) ({
-                                    handleReading(
-                                        neutralReading,
-                                        syllableIndex,
-                                        neutralReading,
-                                        actualReading,
-                                        entry.word,
-                                        toneChange = true,
-                                    )
-                                }) else null,
-                            )
-                            cursor = match.range.last + 1
-                        }
-                        if (cursor < displayPinyin.length) {
-                            Text(
-                                displayPinyin.substring(cursor),
-                                fontSize = 11.5.sp,
-                                color = colors.primary,
-                                modifier = Modifier.padding(vertical = 8.dp),
-                            )
-                        }
-                        if (replacementSuffix.isNotEmpty()) {
-                            Text(
-                                replacementSuffix,
-                                fontSize = 11.5.sp,
-                                color = colors.primary,
-                                modifier = Modifier.padding(vertical = 8.dp),
-                            )
-                        }
-                    }
-                } else {
-                    CopyableReading(
-                        value = displayPinyin,
-                        label = "当前读音：" + displayPinyin + replacementSuffix,
-                        modifier = Modifier.padding(start = 16.dp),
-                    )
-                }
+                CopyableReading(
+                    value = displayPinyin,
+                    label = "当前读音：" + displayPinyin,
+                    modifier = Modifier.padding(start = 16.dp),
+                    fontSize = 12.sp,
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                )
             } else {
                 Text(
                     text = "当前行未记录有效读音",
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                    fontSize = 10.5.sp,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                    fontSize = 12.sp,
                     color = colors.onBackgroundVariant,
                 )
             }
@@ -820,14 +875,9 @@ private fun DetailEntryRow(
             }
             if (alignFlypy && choices.isEmpty()) return@readingLoop
             Text(
-                text = reading.character + when {
-                    alignFlypy -> " · 其他编码"
-                    reading.used.isBlank() -> " · 可选读音"
-                    reading.toneUnspecified -> " · 可选读音（原行未标声调）"
-                    else -> " · 其他读音"
-                },
-                modifier = Modifier.fillMaxWidth().padding(start = 20.dp, top = 4.dp),
-                fontSize = 10.5.sp,
+                text = otherReadingHeaderText(reading, alignFlypy, colors.primary),
+                modifier = Modifier.fillMaxWidth().padding(start = 20.dp, top = if (alignFlypy) 4.dp else 6.dp),
+                fontSize = if (alignFlypy) 10.5.sp else 12.sp,
                 color = colors.onBackgroundVariant,
                 maxLines = 1,
                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
@@ -835,37 +885,24 @@ private fun DetailEntryRow(
             val currentReading = currentPinyinTokens.getOrNull(reading.index)
                 ?: reading.replacementValues[reading.used]
                 ?: reading.used
-            val displayedChoices = if (toneMode && !alignFlypy) {
-                reading.neutralToneAlternatives(currentReading).map { it.first to it.second }
-            } else choices
             FlowRow(
                 modifier = Modifier.fillMaxWidth().padding(start = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                displayedChoices.forEach { (other, displayed) ->
+                choices.forEach { (other, displayed) ->
                     val expectedCurrent = reading.replacementValues[reading.used] ?: currentReading
                     CopyableReading(
                         value = displayed,
-                        contentPadding = PaddingValues(horizontal = 5.dp, vertical = 8.dp),
+                        fontSize = if (alignFlypy) 11.5.sp else 12.sp,
+                        contentPadding = PaddingValues(horizontal = 5.dp, vertical = if (alignFlypy) 8.dp else 10.dp),
                         onClick = if (replaceMode) ({
-                            if (toneMode && !alignFlypy) {
-                                handleReading(
-                                    displayed,
-                                    reading.index,
-                                    displayed,
-                                    expectedCurrent,
-                                    entry.word.takeIf { it.isNotBlank() },
-                                    toneChange = true,
-                                )
-                            } else {
-                                handleReading(
-                                    other,
-                                    reading.index,
-                                    reading.replacementValues[other],
-                                    reading.replacementValues[reading.used],
-                                    entry.word.takeIf { it.isNotBlank() },
-                                )
-                            }
+                            handleReading(
+                                other,
+                                reading.index,
+                                reading.replacementValues[other],
+                                reading.replacementValues[reading.used],
+                                entry.word.takeIf { it.isNotBlank() },
+                            )
                         }) else null,
                     )
                 }
@@ -873,11 +910,38 @@ private fun DetailEntryRow(
             if (!alignFlypy && reading.unavailableOthers.isNotEmpty()) {
                 Text(
                     text = "原编码无法区分：" + reading.unavailableOthers.joinToString("、"),
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 4.dp),
-                    fontSize = 10.5.sp,
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 6.dp),
+                    fontSize = 12.sp,
                     color = colors.onBackgroundVariant,
                 )
             }
+        }
+    }
+}
+
+internal fun otherReadingHeaderLabel(reading: AmbiguousReading, alignFlypy: Boolean): String {
+    val title = reading.character + when {
+        alignFlypy -> " · 其他编码"
+        reading.used.isBlank() -> " · 可选读音"
+        reading.toneUnspecified -> " · 可选读音（原行未标声调）"
+        else -> " · 其他读音"
+    }
+    val replacement = if (alignFlypy) null else reading.replacementLabel
+    return replacement?.let { "$title · $it" } ?: title
+}
+
+internal fun otherReadingHeaderText(
+    reading: AmbiguousReading,
+    alignFlypy: Boolean,
+    replacementColor: Color,
+): AnnotatedString {
+    val label = otherReadingHeaderLabel(reading, alignFlypy)
+    val replacement = if (alignFlypy) null else reading.replacementLabel
+    return buildAnnotatedString {
+        append(label)
+        if (!replacement.isNullOrEmpty()) {
+            // 描述和分隔符继承 Text 的灰色，仅末尾的拼音替换标记使用主题蓝色。
+            addStyle(SpanStyle(color = replacementColor), label.length - replacement.length, label.length)
         }
     }
 }
@@ -891,12 +955,13 @@ private fun CopyableReading(
     onClick: (() -> Unit)? = null,
     /** 文字内边距；卡片内传 0 水平内边距，使文字与左侧行号徽章对齐。 */
     contentPadding: PaddingValues = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+    fontSize: TextUnit = 11.5.sp,
 ) {
     val context = LocalContext.current
     val interaction = remember { MutableInteractionSource() }
     val indication = rememberMiuixIndication()
     Text(
-        label, fontSize = 11.5.sp, color = MiuixTheme.colorScheme.primary,
+        label, fontSize = fontSize, color = MiuixTheme.colorScheme.primary,
         modifier = modifier.clip(RoundedCornerShape(7.dp))
             .clickable(interactionSource = interaction, indication = indication) {
                 onClick?.invoke() ?: copyDetailText(context, value)

@@ -1338,7 +1338,7 @@ class MainViewModel(
                                 specialFormat = it.specialFormat?.takeIf { format ->
                                     _state.value.specialProfiles.any { profile -> profile.id == format.id }
                                 },
-                                meta = formatSize(it.sizeBytes) + " · " + (e.message ?: "处理失败") + " · 请重新导入后重试",
+                                meta = formatSize(it.sizeBytes) + " · " + processingFailureDescription(e.message),
                             )
                         }
                         if (persistSession()) disposableInput = inputFiles.remove(item.fileId)?.file
@@ -1940,11 +1940,19 @@ class MainViewModel(
      * 多音字详情页替换拼音：只改写已处理的输出，不碰原始导入文件。
      * 替换成功后把文件标记为已处理多音字并持久化会话。
      */
-    private fun materializeForEdit(owner: String, index: Int, output: ProcessOutput, checkActive: () -> Unit): Pair<File, Long> {
+    private fun createEditCandidate(owner: String, index: Int, output: ProcessOutput): Pair<File, Long> {
         val nextRevision = Math.addExact(output.revision, 1L)
         if (!sessionOutputDirectory.isDirectory && !sessionOutputDirectory.mkdirs()) throw ProcessingException("无法创建结果目录")
-        val candidate = File(sessionOutputDirectory, "$owner-$index-v$nextRevision-${UUID.randomUUID()}.bin")
-        val temporary = File.createTempFile("$owner-$index-edit-", ".tmp", sessionOutputDirectory)
+        val candidate = File(sessionOutputDirectory, owner + "-" + index + "-v" + nextRevision + "-" + UUID.randomUUID() + ".bin")
+        if (candidate.exists() || File(candidate.path + ".bak").exists() || File(candidate.path + ".new").exists()) {
+            throw ProcessingException("新结果文件路径已占用")
+        }
+        return candidate to nextRevision
+    }
+
+    private fun materializeForEdit(owner: String, index: Int, output: ProcessOutput, checkActive: () -> Unit): Pair<File, Long> {
+        val (candidate, nextRevision) = createEditCandidate(owner, index, output)
+        val temporary = File.createTempFile(owner + "-" + index + "-edit-", ".tmp", sessionOutputDirectory)
         try {
             FileOutputStream(temporary).use { sink ->
                 val guarded = SpaceCheckingOutputStream(sink, sessionOutputDirectory)
@@ -1962,7 +1970,6 @@ class MainViewModel(
             return candidate to nextRevision
         } finally { runCatching { temporary.delete() } }
     }
-
     private suspend fun publishOutputEdit(
         owner: String, detailId: String, line: Int, syllableIndex: Int, reading: String,
         previous: ProcessOutput, outputIndex: Int, candidate: File, revision: Long,
@@ -2060,8 +2067,10 @@ class MainViewModel(
                 if (replacementValue != null && replacementValue != replacement) return@withLock false
                 Triple(target, replacement, expected)
             } else null
+            val patchManagedOutput = zipDetail == null && OutputReceiptAccess.isManagedOutput(sessionOutputDirectory, output)
             val (candidate, revision) = try {
-                materializeForEdit(owner, outputIndex, output, checkActive)
+                if (patchManagedOutput) createEditCandidate(owner, outputIndex, output)
+                else materializeForEdit(owner, outputIndex, output, checkActive)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -2093,7 +2102,8 @@ class MainViewModel(
                     )
                 } else {
                     val patched = OutputLinePatcher.replaceReading(
-                        output = candidate, line = line, pinyinColumn = format?.codeColumn ?: current.pinyinColumn,
+                        output = candidate, source = output.file.takeIf { patchManagedOutput },
+                        line = line, pinyinColumn = format?.codeColumn ?: current.pinyinColumn,
                         wordColumn = format?.wordColumn ?: current.wordColumn, syllableIndex = syllableIndex, reading = reading,
                         auxSeparator = format?.auxiliarySeparator ?: current.auxSeparator, tokenSeparator = format?.pinyinSeparator,
                         alignFlypy = format?.alignFlypy == true, replacementValue = replacementValue, expectedValue = expectedValue,

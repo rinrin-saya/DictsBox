@@ -1,6 +1,7 @@
 package box.dicts.app.data
 
 import android.content.Context
+import android.content.ContextWrapper
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
@@ -77,15 +78,22 @@ class KotlinEngineMigrationAndroidTest {
         else -> value.toString()
     }
 
-    @Test fun fourModesFiveTablesAndToneSettingsMatchBaseline() = runBlocking {
+    @Test fun fourModesBuiltInAndCustomTablesAndToneSettingsMatchBaseline() = runBlocking {
         val source = File.createTempFile("dict-migration-", ".yaml", context.cacheDir)
         val text = "\uFEFF---\r\nname: migration\ncolumns: [text, code, weight]\r...\n" +
             "# 保留注释\n你好\tni;old hao;old\t5\r\n银行\t\t9\r" +
             "A你好1\ta ni;old hao;old 1\t6\n1\tyi\t\n\n"
         source.writeText(text, Charsets.UTF_8)
-        val native = KotlinProcessingEngine(context)
-        val legacy = LegacyJsProcessingEngine(context)
+        val customRoot = File(context.cacheDir, "migration-aux-" + java.util.UUID.randomUUID())
+        check(customRoot.mkdir())
+        val customContext = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = customRoot
+        }
+        val native = KotlinProcessingEngine(customContext)
+        val legacy = LegacyJsProcessingEngine(customContext)
         try {
+            CustomAuxTableStore(customContext).replaceCsv("test.csv", "字,辅码\n你,aa\n好,bb\n银,cc\n行,dd\n".byteInputStream())
             for (table in AuxType.entries) for (mode in ProcessMode.entries) for (tone in ToneMode.entries) {
                 compare(source, ProcessOptions(mode = mode, auxType = table, tone = tone), native, legacy)
             }
@@ -100,7 +108,7 @@ class KotlinEngineMigrationAndroidTest {
                 compare(source, ProcessOptions(mode = mode, replaceAux = replaceAux, replacePinyin = replacePinyin),
                     native, legacy, expectedPinyinByWord = expectedPinyin)
             }
-        } finally { native.close(); legacy.close(); source.delete() }
+        } finally { native.close(); legacy.close(); source.delete(); customRoot.deleteRecursively() }
     }
 
     @Test fun headerWeightAndSpecialFormatRegressionsMatchBaseline() = runBlocking {

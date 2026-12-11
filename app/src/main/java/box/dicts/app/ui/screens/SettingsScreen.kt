@@ -76,6 +76,7 @@ import top.yukonga.miuix.kmp.icon.symbol.Sort1
 import top.yukonga.miuix.kmp.symbol.SymbolWeights
 import top.yukonga.miuix.kmp.symbol.toImageVector
 import box.dicts.app.ui.components.DictOverlayDialog as OverlayDialog
+import box.dicts.app.ui.components.DictWindowDialog as WindowDialog
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import box.dicts.app.ui.components.DictGlassIconDropdownMenu as GlassIconDropdownMenu
 import top.yukonga.miuix.kmp.glass.GlassPopupAnchor
@@ -102,6 +103,8 @@ fun SettingsScreen(
     onAbout: () -> Unit,
     onOpenThemeSettings: () -> Unit,
     onOpenSpecialFormats: () -> Unit,
+    onPickAuxiliaryTable: () -> Unit = {},
+    onImportAuxiliaryUrl: (String) -> Unit = {},
     modifier: Modifier = Modifier,
     bottomPadding: Dp = 150.dp,
 ) {
@@ -119,6 +122,8 @@ fun SettingsScreen(
     val hapticFeedback = LocalHapticFeedback.current
     var columnsDialog by remember { mutableStateOf(false) }
     var weightDialog by remember { mutableStateOf(false) }
+    var auxiliaryImportDialog by remember { mutableStateOf(false) }
+    val auxiliaryUrlState = rememberTextFieldState()
 
     Box(Modifier.fillMaxSize()) {
     FixedTopScrollPage(modifier = modifier, bottomPadding = bottomPadding, topBar = { DictTopBar("设置") }) {
@@ -167,7 +172,7 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 24.dp)
-                .height(260.dp),
+                .height(if (state.auxType == AuxType.OTHER) 312.dp else 260.dp),
         ) {
             Column(Modifier.fillMaxSize()) {
                 SettingsRow(
@@ -179,6 +184,14 @@ fun SettingsScreen(
                     dropdownAnchor = auxAnchor,
                     onClick = { openedMenu = SettingsMenu.AUX_TYPE },
                 )
+                if (state.auxType == AuxType.OTHER) {
+                    SettingsRow(
+                        title = "导入辅助码表",
+                        value = "",
+                        upDownArrow = false,
+                        onClick = { auxiliaryImportDialog = true },
+                    )
+                }
                 SettingsRow(
                     title = "辅助码分隔符",
                     value = ";",
@@ -347,6 +360,48 @@ fun SettingsScreen(
                 onSetColumns(w, py)
             },
         )
+    }
+
+    if (auxiliaryImportDialog) {
+        WindowDialog(
+            show = true,
+            title = "导入辅助码表",
+            onDismissRequest = { auxiliaryImportDialog = false },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                TextField(
+                    state = auxiliaryUrlState,
+                    label = "CSV 链接",
+                    useLabelAsPlaceholder = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                    lineLimits = TextFieldLineLimits.SingleLine,
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "辅助码表链接" },
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    DictDialogCancelButton(
+                        text = "本地导入",
+                        onClick = {
+                            auxiliaryImportDialog = false
+                            onPickAuxiliaryTable()
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        text = "从链接导入",
+                        onClick = {
+                            val url = auxiliaryUrlState.text.toString().trim()
+                            if (url.isNotEmpty()) {
+                                auxiliaryImportDialog = false
+                                onImportAuxiliaryUrl(url)
+                            }
+                        },
+                        enabled = auxiliaryUrlState.text.isNotBlank(),
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.textButtonColorsPrimary(),
+                    )
+                }
+            }
+        }
     }
 
     Box(

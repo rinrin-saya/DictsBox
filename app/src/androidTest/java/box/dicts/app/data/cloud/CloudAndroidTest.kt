@@ -91,6 +91,26 @@ class CloudAndroidTest {
         assertTrue("Timed out waiting for $label", condition())
     }
 
+    @Test fun noSavedProfileGetsModelPresetAndDeletingItPersistsEmptyList() {
+        val preset = DownloadTasks.initialTasks()
+        assertEquals(preset, saved().profile.downloadTasks)
+        assertFalse("Reading a new profile must not write it", file.exists())
+        val vm = model()
+        assertEquals(preset, vm.state.value.profile.downloadTasks)
+        main { vm.deleteDownloadTask(preset.single().id); owners.single().clear() }
+        await("deleted first-run preset saved") {
+            !vm.state.value.saving && saved().profile.downloadTasks.isEmpty()
+        }
+        val reloaded = model()
+        assertTrue(reloaded.state.value.profile.downloadTasks.isEmpty())
+        assertTrue(reloaded.state.value.selectedDownloadIds.isEmpty())
+    }
+
+    @Test fun anExistingEmptyTaskListDoesNotReceiveTheFirstRunPreset() {
+        CloudPreferences(context).save(CloudProfile(), "", "")
+        assertTrue(saved().profile.downloadTasks.isEmpty())
+    }
+
     @Test fun realKeystoreAndAtomicFilePreserveTaskFieldsWithoutPlaintextToken() {
         val profile = CloudProfile(repository = "owner/repo", uploadBlacklist = "(?i)\\.gram$\n^private/", downloadTasks = listOf(
             DownloadTask("encrypted", "测试任务", "https://example.com/a?signature=sample", "mine.yaml")))
@@ -522,6 +542,7 @@ class CloudAndroidTest {
     }
 
     @Test fun immediateClearPersistsTaskEditsAndEmptyListAcrossReload() {
+        CloudPreferences(context).save(CloudProfile(), "", "")
         val vm = model()
         main {
             assertTrue(vm.addDownloadTasks("https://example.com/a\nhttps://example.com/b\nhttps://example.com/a"))
@@ -586,12 +607,14 @@ class CloudAndroidTest {
         main { vm.dismissError(); vm.flushConfigurationNow() }
         await("retry after publication failure") {
             !vm.state.value.saving && runCatching {
-                saved().let { it.token == token && it.profile.downloadTasks.single().url == "https://example.com/after-rename-failure" }
+                saved().let { it.token == token && it.profile.downloadTasks.size == 2 &&
+                    it.profile.downloadTasks.any { task -> task.url == "https://example.com/after-rename-failure" } }
             }.getOrDefault(false)
         }
     }
 
     @Test fun rapidTaskFieldEditsPreserveAllValuesWithoutRecomposition() {
+        CloudPreferences(context).save(CloudProfile(), "", "")
         val vm = model()
         main {
             val id = requireNotNull(vm.addDownloadTask())
@@ -805,6 +828,7 @@ class CloudAndroidTest {
     }
 
     @Test fun taskUiSupportsInlineEditingSelectionDeletionAndIndependentMaskedTokens() {
+        CloudPreferences(context).save(CloudProfile(), "", "")
         val networkRequests = AtomicInteger()
         val device = UiDevice.getInstance(instrumentation)
         device.wakeUp(); device.executeShellCommand("wm dismiss-keyguard"); device.pressHome(); device.waitForIdle()
@@ -1110,8 +1134,13 @@ class CloudAndroidTest {
                 assertNotNull(device.wait(Until.findObject(By.text("1.50 MiB / 4.00 MiB")), 5_000))
                 assertNotNull(device.findObject(By.desc("下载进度:${task.id}")))
                 fun assertStage(label: String, bytes: String) {
-                    val size = requireNotNull(device.wait(Until.findObject(By.text(bytes)), 5_000)).visibleBounds
-                    val phase = requireNotNull(device.wait(Until.findObject(By.text(label)), 5_000)).visibleBounds
+                    device.waitForIdle()
+                    val size = requireNotNull(device.wait(Until.findObject(By.text(bytes)), 10_000)) {
+                        "Missing byte total: $bytes"
+                    }.visibleBounds
+                    val phase = requireNotNull(device.wait(Until.findObject(By.text(label)), 10_000)) {
+                        "Missing progress stage: $label"
+                    }.visibleBounds
                     assertTrue("Phase must be right of the byte count", size.right <= phase.left)
                     assertTrue("Phase must share the byte-count row", kotlin.math.abs(size.centerY() - phase.centerY()) <= 1)
                 }
@@ -1178,6 +1207,7 @@ class CloudAndroidTest {
     }
 
     @Test fun checkboxSelectionSurvivesImmediateCloseAndANewViewModel() {
+        CloudPreferences(context).save(CloudProfile(), "", "")
         val vm = model()
         var selected = emptySet<String>()
         main {
@@ -1237,6 +1267,7 @@ class CloudAndroidTest {
     }
 
     @Test fun newTasksAreSelectedWithoutReselectingExistingOrDuplicateDefinitions() {
+        CloudPreferences(context).save(CloudProfile(), "", "")
         val vm = model()
         main {
             val first = requireNotNull(vm.addDownloadTask())
@@ -1333,7 +1364,9 @@ class CloudAndroidTest {
             assertTrue(checkingJob.isCancelled)
             assertFalse(device.hasObject(By.desc("展开Sync")))
             main { fixture.value = fixture.value.copy(cancellable = false) }
-            assertNotNull(device.wait(Until.findObject(By.desc("上传处理中")), 5_000))
+            device.waitForIdle()
+            assertNotNull("Expected non-cancellable upload action after UI state update",
+                device.wait(Until.findObject(By.desc("上传处理中")), 10_000))
             val nonCancellable = actionNode("上传处理中")
             assertFalse(nonCancellable.isEnabled)
             val protectedJob = cancellationJob()

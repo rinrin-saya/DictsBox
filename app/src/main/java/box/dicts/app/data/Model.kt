@@ -63,12 +63,15 @@ data class SpecialDictionaryFormat(
 }
 
 enum class AuxType(val label: String, val key: String) {
-    YUANMO("渊默码", "yuanmo"),
     ZIRAN("自然码", "ziranma"),
-    XIAOHE("小鹤（万象野鹤扩展）", "xiaohe"),
+    XIAOHE("小鹤", "xiaohe"),
     MOQI("墨奇", "moqi"),
     KIRAKIRA("kirakira", "kirakira"),
+    OTHER("其他辅助", "other"),
 }
+
+internal fun persistedAuxType(name: String?): AuxType =
+    AuxType.entries.firstOrNull { it.name == name } ?: AuxType.KIRAKIRA
 
 enum class ThemeMode(val label: String) {
     SYSTEM("跟随系统"),
@@ -629,7 +632,7 @@ enum class FileStatus(val label: String, val highlighted: Boolean) {
     EXPORTED("", true),
     CANCELLED("取消", false),
     PENDING("待处理", false),
-    FAILED("处理失败", false),
+    FAILED("失败", false),
 }
 
 fun emptyProcessResult(): ProcessResult = ProcessResult(

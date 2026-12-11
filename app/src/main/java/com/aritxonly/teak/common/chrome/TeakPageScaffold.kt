@@ -528,10 +528,7 @@ fun TeakPageScaffold(
     content: @Composable () -> Unit,
 ) {
     val wide = isWideFoldTopBar()
-    val backdrop = rememberLayerBackdrop {
-        drawRect(backgroundColor)
-        drawContent()
-    }
+    val backdrop = rememberLayerBackdrop(backgroundColor = backgroundColor)
     com.aritxonly.teak.common.modal.RegisterAdvancedMaterialModalBackdrop(backdrop)
     val largeTitleState = remember { TeakLargeTitleAnchorState() }
     val largeTitleTopInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() +
