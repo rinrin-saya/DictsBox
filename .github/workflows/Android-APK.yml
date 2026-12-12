@@ -1,13 +1,13 @@
-# 构建已签名的 Release APK；master 推送只构建，只有手动 Release 才发版。
+# 构建已签名的 Release APK；仅支持手动触发，不再随推送自动构建。
 #
 # 版本号规则：
-#   推送 master：只构建，versionName 不变，versionCode +1，产物上传 workflow artifact
+#   手动构建（Actions → DictsBox APK → Run workflow，publish_release=false）：
+#     versionName 不变，versionCode +1，产物上传 workflow artifact
 #   手动 Release（Actions → DictsBox APK → Run workflow，publish_release=true）：
 #     versionName 末段 +1（到 9 进位中段，2.3.9 -> 2.4.0），versionCode +1，并发布 GitHub Release
 #
 # 触发方式：
-#   - push 到 master：自动构建，只上传 artifact
-#   - workflow_dispatch：publish_release=true 时按发布处理（仅 master 有效），false 时等同一次普通构建
+#   - workflow_dispatch：仅手动触发；publish_release=true 时按发布处理（仅 master 有效），false 时等同一次普通构建
 # 版本号回写提交会推回触发本次运行的分支。
 #
 # 需要的仓库 Secrets：
@@ -35,12 +35,6 @@ on:
         required: true
         default: ksm
         type: string
-  push:
-    branches:
-      - master
-    # 版本号回写只改 version.properties，不触发新的构建，避免自我循环。
-    paths-ignore:
-      - version.properties
 
 permissions:
   contents: write
@@ -64,23 +58,15 @@ jobs:
         id: mode
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
           INPUT_PUBLISH: ${{ github.event.inputs.publish_release }}
           INPUT_DRAFT: ${{ github.event.inputs.draft }}
           INPUT_KEY_ALIAS: ${{ github.event.inputs.key_alias }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "push" ]; then
-            # master 的普通推送也只构建，发版必须手动触发。
-            PUBLISH=false
-            DRAFT=false
-            echo "push event: build only, no GitHub Release"
-          else
-            # 手动 workflow_dispatch：按输入决定是否发版。
-            PUBLISH="${INPUT_PUBLISH:-false}"
-            DRAFT="${INPUT_DRAFT:-false}"
-            echo "workflow_dispatch: publish=${PUBLISH} draft=${DRAFT}"
-          fi
+          # 手动 workflow_dispatch：按输入决定是否发版。
+          PUBLISH="${INPUT_PUBLISH:-false}"
+          DRAFT="${INPUT_DRAFT:-false}"
+          echo "workflow_dispatch: publish=${PUBLISH} draft=${DRAFT}"
           KEY_ALIAS="${INPUT_KEY_ALIAS:-ksm}"
           echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
           echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
@@ -143,7 +129,7 @@ jobs:
           MINOR="${REST%%.*}"
           if [ "$REST" = "$MINOR" ]; then PATCH=0; else PATCH="${REST#*.}"; fi
 
-          # 只有手动发布才递增 versionName；普通推送保持原样。
+          # 只有手动发布才递增 versionName；普通构建保持原样。
           if [ "$PUBLISH_RELEASE" = "true" ]; then
             if [ "$PATCH" -ge 9 ]; then
               MINOR=$((MINOR + 1))
