@@ -6,9 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.ContextWrapper
 import android.database.Cursor
-import android.database.MatrixCursor
 import android.content.pm.ProviderInfo
-import android.database.Cursor
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.Environment
