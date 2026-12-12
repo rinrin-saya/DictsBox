@@ -1,18 +1,16 @@
-# 自动从 master 同步 version.properties 到当前分支（hide-about-homepage）。
+# 仅在 master 发布 GitHub Release 时，从 master 同步 version.properties 到当前分支（hide-about-homepage）。
 #
-# 触发方式：
-#   - push 到 hide-about-homepage 时检查并同步（忽略仅改 version.properties 的提交，避免循环）
-#   - 手动触发：gh workflow run Sync-Version.yml --ref hide-about-homepage
-#   - master 更新 version.properties 时的即时推送同步由默认分支 master 上的 Sync-Version.yml 触发
+# 说明：
+#   - 已移除普通 push 自动触发，避免日常开发推送时改动 version.properties。
+#   - 正式发布 Release 时的跨分支自动同步由默认分支 master 上的 Sync-Version.yml 负责执行。
+#   - 若需单独手动同步当前分支，可执行：gh workflow run Sync-Version.yml --ref hide-about-homepage
 
 name: Sync Version from Master
 
 on:
-  push:
-    branches:
-      - "hide-about-homepage"
-    paths-ignore:
-      - version.properties
+  release:
+    types:
+      - published
   workflow_dispatch:
 
 permissions:
