@@ -1,6 +1,7 @@
 package box.dicts.app.data
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.ensureActive
@@ -353,6 +354,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         try {
             val writer = AmbiguousDetailWriter(ProcessingArtifactCache(appContext).details)
             detailWriter = writer
+            val timings = ProcessingTimings()
             val totalBytes = file.file.length().coerceAtLeast(1L)
             val activeSource = CountingInputStream(FileInputStream(file.file).buffered(READ_BUFFER_CHARS))
             source = activeSource
@@ -373,13 +375,14 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                 val report = processLines(
                     pinyin, lineInput, options, out, checkActive, closeInput = true,
                     fileName = file.name, fileId = file.id,
-                    fileModifiedAt = file.file.lastModified(), detailWriter = writer, auxiliaryTable = auxiliaryTable,
+                    fileModifiedAt = file.file.lastModified(), detailWriter = writer, timings = timings, auxiliaryTable = auxiliaryTable,
                 ) { reportProgress() }
                 out.flush()
                 out.close()
                 writer.close()
                 reportProgress(force = true)
                 val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
+                timings.log(file.name, elapsed * 1000.0)
                 val result = buildResult(file.name, report, elapsed, writer.summaries())
                 checkActive()
                 val outcome = ProcessOutcome(result, listOf(ProcessOutput(file.name, outputFile, outputFile.length(), result)))
@@ -416,6 +419,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         try {
             val writer = AmbiguousDetailWriter(ProcessingArtifactCache(appContext).details)
             detailWriter = writer
+            val timings = ProcessingTimings()
             val totalBytes = file.file.length().coerceAtLeast(1L)
             val activeSource = CountingInputStream(FileInputStream(file.file).buffered(READ_BUFFER_CHARS))
             source = activeSource
@@ -490,7 +494,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                             processLines(
                                 pinyin, stagedInput, options, activeZipOut, checkActive, closeInput = true,
                                 fileName = file.name + " / " + name, fileId = file.id + "/" + entries,
-                                fileModifiedAt = file.file.lastModified(), detailWriter = writer, auxiliaryTable = auxiliaryTable, zipEntryName = name,
+                                fileModifiedAt = file.file.lastModified(), detailWriter = writer, timings = timings, auxiliaryTable = auxiliaryTable, zipEntryName = name,
                             ) { reportProgress() }
                         }
                         activeZipOut.closeEntry()
@@ -528,6 +532,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
             }
             checkActive()
             val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
+            timings.log(file.name, elapsed * 1000.0)
             val summaries = writer.summaries()
             val result = ProcessResult(
                 totalLines = totalLines,
@@ -558,16 +563,13 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
 
     private data class ChunkLine(val raw: String, val delimiter: String, val sourceLine: Int, val inputUnits: Long)
 
-    private data class ProcessedChunk(
-        val outputFile: File,
-        val report: JSONObject,
-        val detailFile: File,
-        val events: List<KotlinSessionEvent>,
-        val outputLineCount: Int,
-        val inputUnits: Long,
-        val submittedAtNanos: Long,
-        val completedAtNanos: Long,
-    )
+    private data class ChunkTimings(val nativeConvert: Long, val bodyWrite: Long, val detailBridge: Long, val detailWrite: Long, val reportEvents: Long)
+    private class ProcessingTimings {
+        var chunks=0; var nativeConvert=0L; var bodyWrite=0L; var detailBridge=0L; var detailWrite=0L; var reportEvents=0L; var await=0L; var outputCopy=0L; var detailPersist=0L
+        fun add(t:ChunkTimings){chunks++;nativeConvert+=t.nativeConvert;bodyWrite+=t.bodyWrite;detailBridge+=t.detailBridge;detailWrite+=t.detailWrite;reportEvents+=t.reportEvents}
+        fun log(file:String,totalMs:Double){fun ms(n:Long)=n/1_000_000.0;Log.i("DictsBoxTiming","file="+file.replace('\n',' ').replace('\r',' ')+" totalMs="+totalMs+" chunks="+chunks+" workerStagesAreSummed=true nativeConvertMs="+ms(nativeConvert)+" bodyWriteMs="+ms(bodyWrite)+" detailBridgeMs="+ms(detailBridge)+" detailWriteMs="+ms(detailWrite)+" reportEventsMs="+ms(reportEvents)+" awaitMs="+ms(await)+" orderedOutputCopyMs="+ms(outputCopy)+" orderedDetailPersistMs="+ms(detailPersist))}
+    }
+    private data class ProcessedChunk(val outputFile:File,val report:JSONObject,val detailFile:File,val events:List<KotlinSessionEvent>,val outputLineCount:Int,val inputUnits:Long,val submittedAtNanos:Long,val completedAtNanos:Long,val timings:ChunkTimings)
 
     private class ChunkTask(
         val slot: Int,
@@ -728,6 +730,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         fileId: String,
         fileModifiedAt: Long,
         detailWriter: AmbiguousDetailWriter,
+        timings: ProcessingTimings,
         auxiliaryTable: Map<String, String>,
         zipEntryName: String? = null,
         onProgress: () -> Unit,
