@@ -184,4 +184,21 @@ class SourceDirectoryAndroidTest {
         assertEquals(source.parentFile!!.canonicalPath, JSONObject(session.readText()).getJSONArray("files")
             .getJSONObject(0).getJSONObject("sourceDirectory").getString("localDirectoryPath"))
     }
+
+    @Test fun privateProviderDocumentResolvesViaGrantedTreeUriWhenDirectPathIsUnavailable() {
+        val treeUri = DocumentsContract.buildTreeDocumentUri("fixture.private.documents", "root/rime")
+        val docUri = DocumentsContract.buildDocumentUri("fixture.private.documents", "root/rime/dicts/custom.dict.yaml")
+        val method = MainViewModel::class.java.getDeclaredMethod(
+            "grantedTreeSourceDirectoryFor",
+            ContentResolver::class.java,
+            Uri::class.java,
+            Iterable::class.java,
+        ).apply { isAccessible = true }
+        val resolved = method.invoke(vm, context.contentResolver, docUri, listOf(treeUri.toString())) as SourceDirectoryLocation?
+        assertNotNull(resolved)
+        assertEquals(treeUri.toString(), resolved?.treeUri)
+        assertEquals("root/rime/dicts", resolved?.parentDocumentId)
+        assertEquals("dicts", resolved?.relativePath)
+        assertNull(resolved?.localDirectoryPath)
+    }
 }
