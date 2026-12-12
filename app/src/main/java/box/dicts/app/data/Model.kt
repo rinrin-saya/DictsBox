@@ -114,6 +114,26 @@ enum class ExportConflictMode(val label: String) {
 internal fun exportConflictMode(requested: ExportConflictMode, hasReferencedOutputs: Boolean): ExportConflictMode =
     if (hasReferencedOutputs && requested == ExportConflictMode.OVERWRITE) ExportConflictMode.RENAME else requested
 
+internal fun selectExportTargetName(
+    requestedName: String,
+    conflictMode: ExportConflictMode,
+    existingNames: Collection<String>,
+    directoryNames: Collection<String> = emptySet(),
+    protectedNames: Collection<String> = emptySet(),
+): String {
+    val safeName = ExportNaming.safeName(requestedName)
+    val occupied = existingNames + directoryNames + protectedNames
+    return when (conflictMode) {
+        ExportConflictMode.OVERWRITE ->
+            if (safeName in directoryNames || safeName in protectedNames) {
+                ExportNaming.uniqueName(safeName, occupied)
+            } else {
+                safeName
+            }
+        ExportConflictMode.RENAME -> ExportNaming.uniqueName(safeName, occupied)
+    }
+}
+
 enum class MultiFileExportMode(val label: String) {
     ASK("每次询问"),
     FILE("文件"),
