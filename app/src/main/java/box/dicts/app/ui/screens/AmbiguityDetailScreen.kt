@@ -740,7 +740,7 @@ private fun DetailEntryRow(
         // ViewModel owns the pending preview and durable queue; enqueue does not
         // depend on the lifecycle of this row or its current page.
         onReplaceReading(entry.line, syllableIndex, reading, replacementValue, expectedValue, expectedWord, toneChange)
-        Toast.makeText(context, "替换请求已排队：" + displayValue, Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "已替换：" + displayValue, Toast.LENGTH_SHORT).show()
     }
     val rowModifier = modifier.fillMaxWidth().clip(shape).background(colors.surfaceContainer).then(
         if (alignFlypy) {

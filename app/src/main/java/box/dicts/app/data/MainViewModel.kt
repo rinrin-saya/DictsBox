@@ -2378,7 +2378,7 @@ class MainViewModel(
         _state.update { current ->
             val previews = current.readingPreviews.toMutableMap()
             previews[fileId] = previews[fileId].orEmpty() + ("$line:$syllableIndex" to reading)
-            current.copy(readingPreviews = previews, message = "读音替换请求已排队")
+            current.copy(readingPreviews = previews)
         }
         if (!readingEditQueueRunning) {
             readingEditQueueRunning = true
