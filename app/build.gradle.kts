@@ -154,11 +154,11 @@ val generateKotlinPinyin by tasks.registering(Exec::class) {
 val productionAssets = layout.buildDirectory.dir("generated/production-assets")
 val legacyTestAssets = layout.buildDirectory.dir("generated/legacy-test-assets")
 val prepareProductionAssets = tasks.register<Sync>("prepareProductionAssets") {
-    from("src/main/assets") { exclude("pinyin-pro.js", "dict_engine.js") }
+    from("src/main/assets") { exclude("pinyin-pro.js", "dict_engine.js", "zi_weights.json.deflate") }
     into(productionAssets)
 }
 val prepareLegacyTestAssets = tasks.register<Sync>("prepareLegacyTestAssets") {
-    from("src/main/assets") { include("pinyin-pro.js", "dict_engine.js") }
+    from("src/main/assets") { include("pinyin-pro.js", "dict_engine.js", "zi_weights.json.deflate") }
     into(legacyTestAssets)
 }
 android.sourceSets.getByName("main").assets.setSrcDirs(listOf(productionAssets.get().asFile, generatedPinyinAssets.get().asFile))
