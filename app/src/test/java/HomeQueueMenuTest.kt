@@ -63,4 +63,28 @@ class HomeQueueMenuTest {
         assertEquals(1, cancelCalls)
         assertEquals(0, expansionCalls)
     }
+    @Test fun interruptedQueueAddsContinueBeforeCancelWithoutChangingExpansion() {
+        var continued = 0
+        var cancelled = 0
+        var expanded = 0
+        val entry = homeQueueMenuEntry(4, false, { expanded++ }, { cancelled++ },
+            canContinue = true, onContinue = { continued++ })
+        assertEquals(listOf("显示全部", "继续处理", "取消处理"), entry.items.map { it.text })
+        requireNotNull(entry.items[1].onClick).invoke()
+        assertEquals(1, continued)
+        assertEquals(0, cancelled)
+        assertEquals(0, expanded)
+    }
+
+    @Test fun pausedSmallQueuesOfferContinueWithoutAnExpandItem() {
+        for (size in 1..3) for (expanded in listOf(false, true)) {
+            val entry = homeQueueMenuEntry(size, expanded, {}, {}, canContinue = true)
+            assertEquals(listOf("继续处理", "取消处理"), entry.items.map { it.text })
+        }
+    }
+
+    @Test fun recentFailureUsesShortLabelWhileCompletedStatusStaysTheSame() {
+        assertEquals("失败" to false, recentBadge(box.dicts.app.data.FileStatus.FAILED))
+        assertEquals("处理完成" to true, recentBadge(box.dicts.app.data.FileStatus.PINYIN_DONE))
+    }
 }

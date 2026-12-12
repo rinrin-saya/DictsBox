@@ -15,6 +15,7 @@ import java.net.URL
 import java.util.zip.GZIPInputStream
 
 internal const val MISSING_CUSTOM_AUX_TABLE_MESSAGE = "请导入其他辅助码表"
+internal const val CUSTOM_AUX_CHANGED_MESSAGE = "辅助码表已变化，请恢复原表，或取消队列后重新导入词库"
 
 internal fun processingFailureDescription(message: String?): String {
     val failure = message ?: "处理失败"
@@ -51,7 +52,23 @@ internal class CustomAuxTableStore(context: Context) {
         table.size
     }
 
-    fun load(checkActive: () -> Unit = {}): Map<String, String> = synchronized(lock) {
+    fun fingerprint(checkActive: () -> Unit = {}): String = synchronized(lock) {
+        checkActive()
+        if (!dataFile.isFile && !File(dataFile.path + ".bak").isFile) return@synchronized "missing"
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        AtomicFile(dataFile).openRead().use { input ->
+            val buffer = ByteArray(16 * 1024)
+            while (true) { checkActive(); val n = input.read(buffer); if (n < 0) break; digest.update(buffer, 0, n) }
+        }
+        digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
+
+    fun load(checkActive: () -> Unit = {}): Map<String, String> = snapshotLoad(null, checkActive)
+
+    fun snapshotLoad(expectedFingerprint: String?, checkActive: () -> Unit = {}): Map<String, String> = synchronized(lock) {
+        if (expectedFingerprint != null && fingerprint(checkActive) != expectedFingerprint) {
+            throw ProcessingException(CUSTOM_AUX_CHANGED_MESSAGE)
+        }
         checkActive()
         if (!dataFile.isFile && !File(dataFile.path + ".bak").isFile) {
             throw ProcessingException(MISSING_CUSTOM_AUX_TABLE_MESSAGE)

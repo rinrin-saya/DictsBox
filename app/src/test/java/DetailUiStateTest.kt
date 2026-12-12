@@ -251,6 +251,62 @@ class DetailUiStateTest {
         assertEquals("á", projected.single().pinyin)
         assertEquals("á", projected.single().readings.single().replacedWith)
     }
+    @Test fun pendingPreviewOnConfirmedProjectionKeepsOriginalReadingIdentity() {
+        val source = entry().copy(readings = listOf(
+            AmbiguousReading(
+                character = "啊",
+                used = "ā",
+                others = listOf("á", "ǎ"),
+                index = 0,
+                replacementValues = mapOf("ā" to "a1", "á" to "a2", "ǎ" to "a3"),
+            ),
+        ))
+        val confirmed = listOf(source).withReadingOverrides(mapOf("12:0" to "á"))
+        val preview = detailEntriesWithPreviewOverrides(confirmed, mapOf("12:0" to "ǎ"), false).single()
+        val reading = preview.readings.single()
+
+        assertEquals("a3", preview.pinyin)
+        assertEquals("ǎ", reading.used)
+        assertEquals("ā", reading.replacedFrom)
+        assertEquals("ǎ", reading.replacedWith)
+        assertEquals("ā→ǎ", reading.replacementLabel)
+    }
+
+    @Test fun pendingPreviewReturningToOriginalClearsMarkerAndRestoresMappedPinyin() {
+        val source = entry().copy(
+            pinyin = "a1",
+            readings = listOf(AmbiguousReading(
+                character = "啊",
+                used = "ā",
+                others = listOf("á"),
+                index = 0,
+                replacementValues = mapOf("ā" to "a1", "á" to "a2"),
+            )),
+        )
+        val confirmed = listOf(source).withReadingOverrides(mapOf("12:0" to "á"))
+        val restored = detailEntriesWithPreviewOverrides(confirmed, mapOf("12:0" to "ā"), false).single()
+        val reading = restored.readings.single()
+
+        assertEquals("a1", restored.pinyin)
+        assertEquals("ā", reading.used)
+        assertNull(reading.replacedFrom)
+        assertNull(reading.replacedWith)
+        assertNull(reading.replacementLabel)
+    }
+
+    @Test fun flypyPreviewOverlayKeepsDisplayedIdentityAndCanReturnToOriginal() {
+        val source = entry()
+        val confirmed = listOf(source).withReadingOverrides(mapOf("12:0" to "á"), alignFlypy = true)
+        val pending = detailEntriesWithPreviewOverrides(confirmed, mapOf("12:0" to "ǎ"), true).single()
+        assertEquals("ǎ", pending.pinyin)
+        assertEquals("ā", pending.readings.single().replacedFrom)
+        assertEquals("ǎ", pending.readings.single().replacedWith)
+
+        val restored = detailEntriesWithPreviewOverrides(listOf(pending), mapOf("12:0" to "ā"), true).single()
+        assertEquals("ā", restored.pinyin)
+        assertNull(restored.readings.single().replacedFrom)
+        assertNull(restored.readings.single().replacedWith)
+    }
 
     @Test fun detailPagingMenuSeparatesTheInertPageLabelFromActions() {
         val groups = detailPageMenuEntries(2, loading = false, hasNextPage = true,

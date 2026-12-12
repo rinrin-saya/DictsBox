@@ -248,7 +248,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                             // One immutable table snapshot for the whole input, including every ZIP entry.
                             val auxiliaryTable = if (options.mode == ProcessMode.PINYIN_ONLY || options.mode == ProcessMode.AUX_STRIP) {
                                 emptyMap()
-                            } else auxTables.map(options.auxType, checkActive)
+                            } else auxTables.snapshotMap(options.auxType, options.customAuxFingerprint, checkActive)
                             val outcome = if (file.name.endsWith(".zip", ignoreCase = true)) {
                                 processZip(activePinyin, file, options, auxiliaryTable, started, onProgress, checkActive)
                             } else processText(activePinyin, file, options, auxiliaryTable, started, onProgress, checkActive)
@@ -351,7 +351,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         var detailWriter: AmbiguousDetailWriter? = null
         var success = false
         try {
-            val writer = AmbiguousDetailWriter(File(appContext.noBackupFilesDir, "kirakira-session/details"))
+            val writer = AmbiguousDetailWriter(ProcessingArtifactCache(appContext).details)
             detailWriter = writer
             val totalBytes = file.file.length().coerceAtLeast(1L)
             val activeSource = CountingInputStream(FileInputStream(file.file).buffered(READ_BUFFER_CHARS))
@@ -414,7 +414,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         var source: CountingInputStream? = null
         var success = false
         try {
-            val writer = AmbiguousDetailWriter(File(appContext.noBackupFilesDir, "kirakira-session/details"))
+            val writer = AmbiguousDetailWriter(ProcessingArtifactCache(appContext).details)
             detailWriter = writer
             val totalBytes = file.file.length().coerceAtLeast(1L)
             val activeSource = CountingInputStream(FileInputStream(file.file).buffered(READ_BUFFER_CHARS))
@@ -1065,7 +1065,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
     }
 
     private fun newOutputFile(extension: String): File =
-        File.createTempFile("dict-out-", extension, appContext.cacheDir)
+        ProcessingArtifactCache(appContext).createOutput(extension)
 
     private fun buildResult(
         name: String,

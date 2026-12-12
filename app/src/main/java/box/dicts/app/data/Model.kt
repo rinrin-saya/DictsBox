@@ -140,6 +140,7 @@ data class ProcessOptions(
     val weight: Int = 120,
     /** 非空时走独立特殊词库格式解析，不改变四种普通处理方式。 */
     val specialFormat: SpecialDictionaryFormat? = null,
+    val customAuxFingerprint: String? = null,
 )
 
 data class SourceDirectoryLocation(
@@ -392,7 +393,7 @@ internal fun stripAuxiliaryCodesFromPinyin(pinyin: String, auxiliarySeparator: S
     return suffix.replace(pinyin, "")
 }
 
-/** 从原始明细投影已确认的最新替换；保留当前采用值以支持再次替换及安全校验。 */
+/** Apply confirmed overrides and pending previews without losing the original reading identity. */
 internal fun List<AmbiguousEntry>.withReadingOverrides(
     overrides: Map<String, String>,
     alignFlypy: Boolean = false,
@@ -414,18 +415,23 @@ internal fun List<AmbiguousEntry>.withReadingOverrides(
         val readings = entry.readings.map readingLoop@{ reading ->
             val selected = overrides["${entry.line}:${reading.index}"] ?: return@readingLoop reading
             if (selected == reading.used) return@readingLoop reading
+            val originalUsed = reading.replacedFrom ?: reading.used
             val alternatives = (reading.others + reading.used)
                 .filter { it.isNotBlank() && it != selected }
                 .distinct()
             val actual = reading.replacementValues[selected] ?: selected
-            reading.copy(used = selected, others = alternatives,
+            val remainsReplaced = selected != originalUsed
+            reading.copy(
+                used = selected,
+                others = alternatives,
                 replacementValues = reading.replacementValues + (selected to actual),
-                replacedWith = selected, replacedFrom = reading.used)
+                replacedWith = selected.takeIf { remainsReplaced },
+                replacedFrom = originalUsed.takeIf { remainsReplaced },
+            )
         }
         entry.copy(readings = readings, pinyin = if (pinyinChanged) pinyinParts.joinToString(" ") else entry.pinyin)
     }
 }
-
 internal val AmbiguousReading.replacementLabel: String?
     get() = replacedFrom?.let { before -> replacedWith?.let { after -> "$before→$after" } }
 
@@ -591,6 +597,11 @@ data class DictUiState(
     val autoExportPending: Boolean = false,
     val queueFiles: List<QueueFile> = emptyList(),
     val showQueue: Boolean = false,
+    val queuePaused: Boolean = false,
+    val canContinueQueue: Boolean = false,
+    val recoveryBlocked: Boolean = false,
+    val readingPreviews: Map<String, Map<String, String>> = emptyMap(),
+    val readingEditRevision: Long = 0L,
     val libraryFocusId: String? = null,
     val libraryFocusRequest: Int = 0,
     val message: String? = null,

@@ -380,7 +380,7 @@ class LegacyJsProcessingEngine(context: Context) : ProcessingEngine {
         var detailWriter: AmbiguousDetailWriter? = null
         var success = false
         try {
-            val writer = AmbiguousDetailWriter(File(appContext.noBackupFilesDir, "kirakira-session/details"))
+            val writer = AmbiguousDetailWriter(ProcessingArtifactCache(appContext).details)
             detailWriter = writer
             val totalBytes = file.file.length().coerceAtLeast(1L)
             val activeSource = LegacyCountingInputStream(FileInputStream(file.file).buffered(LEGACY_READ_BUFFER_CHARS))
@@ -441,7 +441,7 @@ class LegacyJsProcessingEngine(context: Context) : ProcessingEngine {
         var source: LegacyCountingInputStream? = null
         var success = false
         try {
-            val writer = AmbiguousDetailWriter(File(appContext.noBackupFilesDir, "kirakira-session/details"))
+            val writer = AmbiguousDetailWriter(ProcessingArtifactCache(appContext).details)
             detailWriter = writer
             val totalBytes = file.file.length().coerceAtLeast(1L)
             val activeSource = LegacyCountingInputStream(FileInputStream(file.file).buffered(LEGACY_READ_BUFFER_CHARS))
@@ -669,7 +669,7 @@ class LegacyJsProcessingEngine(context: Context) : ProcessingEngine {
     }
 
     private fun newOutputFile(extension: String): File =
-        File.createTempFile("dict-out-", extension, appContext.cacheDir)
+        ProcessingArtifactCache(appContext).createOutput(extension)
 
     private fun startState(js: QuickJs, options: ProcessOptions) {
         val args = listOf(

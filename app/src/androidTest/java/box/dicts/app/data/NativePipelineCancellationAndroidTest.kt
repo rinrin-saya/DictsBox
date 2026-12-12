@@ -27,10 +27,11 @@ import org.junit.runner.RunWith
 class NativePipelineCancellationAndroidTest {
     private val context: Context get() = ApplicationProvider.getApplicationContext()
 
-    private fun outputArtifacts(): Set<String> = context.cacheDir.listFiles().orEmpty()
+    private fun outputArtifacts(): Set<String> = listOf(context.cacheDir, ProcessingArtifactCache(context).directory)
+        .flatMap { it.listFiles().orEmpty().toList() }
         .filter { it.isFile && it.name.startsWith("dict-out-") }.map { it.absolutePath }.toSet()
 
-    private fun detailArtifacts(): Set<String> = File(context.noBackupFilesDir, "kirakira-session/details")
+    private fun detailArtifacts(): Set<String> = ProcessingArtifactCache(context).details
         .listFiles().orEmpty().filter { it.isFile && it.name.startsWith("dict-details-") }
         .map { it.absolutePath }.toSet()
 

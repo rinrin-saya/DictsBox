@@ -634,17 +634,14 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                 onBack = { detailNavigation = detailNavigation.dismiss() },
                                                 onLoadPage = viewModel::readAmbiguousPage,
                                                 onReplaceReading = { line, index, reading, replacementValue, expectedValue, expectedWord, toneChange ->
-                                                    viewModel.replaceAmbiguousReading(
-                                                        fileId = group.fileId,
-                                                        line = line,
-                                                        syllableIndex = index,
-                                                        reading = reading,
-                                                        replacementValue = replacementValue,
-                                                        expectedValue = expectedValue,
-                                                        expectedWord = expectedWord,
-                                                        toneChange = toneChange,
+                                                    viewModel.enqueueAmbiguousReading(
+                                                        fileId = group.fileId, line = line, syllableIndex = index, reading = reading,
+                                                        replacementValue = replacementValue, expectedValue = expectedValue,
+                                                        expectedWord = expectedWord, toneChange = toneChange,
                                                     )
                                                 },
+                                                pendingOverrides = viewModel.readingDisplayOverrides(group.fileId),
+                                                readingRevision = state.readingEditRevision,
                                             )
                                         }
                                         }
