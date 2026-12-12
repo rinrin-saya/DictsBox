@@ -197,6 +197,27 @@ Java_box_dicts_app_data_NativeDictionaryNative_takeDetails(JNIEnv* env, jclass, 
     return guarded<jstring>(env, [&] { const auto session = lookup(handle); Session::Call call(*session, env); return toJava(env, session->takeDetails(limit)); });
 }
 extern "C" JNIEXPORT jstring JNICALL
+Java_box_dicts_app_data_NativeDictionaryNative_takeBodyDetailsJsonl(JNIEnv* env, jclass, jlong handle, jint limit, jlong maxUtf16Bytes) {
+    using namespace dictsbox_body;
+    return guarded<jstring>(env, [&] {
+        const auto session = lookup(handle); Session::Call call(*session, env);
+        if (session->zip) throw std::invalid_argument("ZIP details require coordinate adjustment");
+        if (limit <= 0 || maxUtf16Bytes <= 0) return toJava(env, S());
+        if (limit > 1024) throw std::invalid_argument("Native JSONL detail batch exceeds 1024 records");
+        if (static_cast<uint64_t>(maxUtf16Bytes) > std::numeric_limits<std::size_t>::max())
+            throw std::invalid_argument("Native JSONL detail budget is too large");
+        int count = 0;
+        const S encoded = session->peekDetailsJsonl(limit, static_cast<std::size_t>(maxUtf16Bytes), count);
+        // Allocation, conversion and cancellation checks must complete before
+        // consuming the queues. Callers must never replay a consumed batch.
+        LocalRef<jstring> result(env, toJava(env, encoded));
+        session->consumeDetails(count);
+        jstring value = result.value;
+        result.value = nullptr;
+        return value;
+    });
+}
+extern "C" JNIEXPORT jstring JNICALL
 Java_box_dicts_app_data_NativeDictionaryNative_takeEvents(JNIEnv* env, jclass, jlong handle) {
     using namespace dictsbox_body;
     return guarded<jstring>(env, [&] { const auto session = lookup(handle); Session::Call call(*session, env); return toJava(env, session->takeEvents()); });

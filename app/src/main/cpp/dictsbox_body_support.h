@@ -265,6 +265,8 @@ public:
     S convert(const S& raw);
     S report();
     S takeDetails(int limit);
+    S peekDetailsJsonl(int limit, std::size_t maxUtf16Bytes, int& count);
+    void consumeDetails(int count);
     S takeEvents() { check(); const S out = jarray(events); events.clear(); return out; }
     std::size_t pending() const { return details.size(); }
 private:
