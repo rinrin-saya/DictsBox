@@ -1838,17 +1838,76 @@ class MainViewModel(
         return prepareExport(outputs, fileId = ids.singleOrNull(), selectionSnapshot = selectionSnapshot)
     }
 
+    private fun buildLineOverridesForOwner(ownerId: String): List<ReadingLineOverride> {
+        val overrides = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[ownerId]?.toMap().orEmpty() }
+        if (overrides.isEmpty()) return emptyList()
+        val state = _state.value
+        val ownerFile = state.files.firstOrNull { it.id == ownerId } ?: return emptyList()
+        if (ownerFile.name.endsWith(".zip", ignoreCase = true)) return emptyList()
+        val format = ownerFile.specialFormat
+        val pinyinColumn = format?.codeColumn ?: state.pinyinColumn
+        val wordColumn = format?.wordColumn ?: state.wordColumn
+        val auxSeparator = format?.auxiliarySeparator ?: state.auxSeparator
+        val tokenSeparator = format?.pinyinSeparator
+        val alignFlypy = format?.alignFlypy == true
+        val summary = resultsByFile[ownerId]?.ambiguousFiles?.firstOrNull { it.fileId == ownerId }
+        val fallbackLines = resultsByFile[ownerId]?.ambiguousLines.orEmpty()
+        val grouped = linkedMapOf<Int, LinkedHashMap<Int, String>>()
+        for ((key, value) in overrides) {
+            val separator = key.indexOf(':')
+            if (separator <= 0) continue
+            val line = key.substring(0, separator).toIntOrNull() ?: continue
+            val syllableIndex = key.substring(separator + 1).toIntOrNull() ?: continue
+            if (line < 1 || syllableIndex < 0 || value.isBlank()) continue
+            val entry = if (summary != null) {
+                runCatching { AmbiguousDetailReader.findEntryByLine(summary, line) }.getOrNull()
+            } else {
+                fallbackLines.firstOrNull { it.fileId == ownerId && it.line == line }
+            }
+            val reading = entry?.readings?.firstOrNull { it.index == syllableIndex }
+            val actualReplacement = reading?.replacementValues?.get(value) ?: value
+            grouped.getOrPut(line) { LinkedHashMap() }[syllableIndex] = actualReplacement
+        }
+        return grouped.entries.sortedBy { it.key }.map { (line, syllables) ->
+            ReadingLineOverride(
+                line = line,
+                pinyinColumn = pinyinColumn,
+                wordColumn = wordColumn,
+                auxSeparator = auxSeparator,
+                tokenSeparator = tokenSeparator,
+                alignFlypy = alignFlypy,
+                syllableOverrides = syllables,
+            )
+        }
+    }
+
+    private fun isDeferredLargeOutput(output: ProcessOutput): Boolean {
+        val estimatedSize = when {
+            output.file.exists() -> output.file.length()
+            output.receipt != null -> output.receipt.sizeBytes
+            else -> output.sizeBytes
+        }
+        return estimatedSize >= DEFERRED_PATCH_OUTPUT_THRESHOLD_BYTES
+    }
+
     private fun prepareExport(
         outputs: List<Pair<ProcessOutput, SourceDirectoryLocation?>>,
         fileId: String?,
         selectionSnapshot: Set<String>?,
     ): ExportPayload? {
         if (outputs.isEmpty()) return null
+        fun toEntry(name: String, output: ProcessOutput, sourceDirectory: SourceDirectoryLocation?): ExportEntry {
+            val owner = parseOutputIdentity(output.outputId)?.ownerFileId
+            val lineOverrides = if (owner != null && isDeferredLargeOutput(output)) {
+                buildLineOverridesForOwner(owner)
+            } else emptyList()
+            return ExportEntry(name, output.file, sourceDirectory, output.outputId, output.revision, output.receipt, lineOverrides)
+        }
         val payload = if (outputs.size == 1) {
             val (output, sourceDirectory) = outputs.first()
             val name = ExportNaming.safeName(output.name)
             ExportPayload(
-                name,listOf(ExportEntry(name,output.file,sourceDirectory,output.outputId,output.revision,output.receipt)),
+                name, listOf(toEntry(name, output, sourceDirectory)),
                 fileId = fileId, selectionSnapshot = selectionSnapshot,
             )
         } else {
@@ -1856,7 +1915,7 @@ class MainViewModel(
             ExportPayload(
                 "dict-batch.zip",
                 outputs.map { (output, sourceDirectory) ->
-                    ExportEntry(uniqueEntryName(ExportNaming.safeName(output.name),used),output.file,sourceDirectory,output.outputId,output.revision,output.receipt)
+                    toEntry(uniqueEntryName(ExportNaming.safeName(output.name), used), output, sourceDirectory)
                 },
                 selectionSnapshot = selectionSnapshot,
             )
@@ -1890,7 +1949,11 @@ class MainViewModel(
                 _state.update { it.copy(message = "处理结果已变化，请重新选择导出") }
                 return null
             }
-            entry.copy(file = output.file, receipt = output.receipt)
+            val owner = parseOutputIdentity(output.outputId)?.ownerFileId
+            val lineOverrides = if (owner != null && isDeferredLargeOutput(output)) {
+                buildLineOverridesForOwner(owner)
+            } else emptyList()
+            entry.copy(file = output.file, receipt = output.receipt, lineOverrides = lineOverrides)
         }
         return target.copy(entries = entries)
     }
@@ -2472,6 +2535,52 @@ class MainViewModel(
                 if (replacementValue != null && replacementValue != replacement) return@withLock false
                 Triple(target, replacement, expected)
             } else null
+            if (zipDetail == null && isDeferredLargeOutput(output)) {
+                // For >50 MiB dictionaries, persist readingOverrides without cloning the 50 MiB+ output file.
+                val summaryForFile = resultsByFile[owner]?.ambiguousFiles?.firstOrNull { it.fileId == fileId }
+                val word = expectedWord?.takeIf { it.isNotBlank() } ?: return@withLock false
+                val entry = if (summaryForFile != null) {
+                    AmbiguousDetailReader.findEntry(summaryForFile, line, word, checkActive)
+                } else {
+                    resultsByFile[owner]?.ambiguousLines?.firstOrNull { it.fileId == fileId && it.line == line && it.word == word }
+                } ?: return@withLock false
+                val overrides = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[fileId]?.toMap().orEmpty() }
+                val projected = listOf(entry).withReadingOverrides(overrides, alignFlypy = format?.alignFlypy == true).single()
+                if (projected.readings.none { it.index == syllableIndex }) return@withLock false
+                val targetValue = replacementValue ?: reading
+                if (targetValue.isBlank()) return@withLock false
+                return@withLock withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    activeContext.ensureActive()
+                    if (_state.value.processing || !outputIsCurrent()) false else {
+                        sessionMutationMutex.withLock {
+                            val priorOutputs = outputsByFile[owner] ?: return@withLock false
+                            if (!isTrackedFile(owner) || priorOutputs.getOrNull(outputIndex) !== output) return@withLock false
+                            val oldFile = _state.value.files.firstOrNull { it.id == owner } ?: return@withLock false
+                            val newFile = oldFile.copy(
+                                polyphonicHandled = true,
+                                hasOutput = true,
+                                processedAt = if (oldFile.processedAt > 0L) oldFile.processedAt else System.currentTimeMillis(),
+                                meta = formatSize(oldFile.sizeBytes) + " · 已处理",
+                            )
+                            val prior = currentSessionSnapshot()
+                            val nextOverrides = prior.readingOverrides[fileId].orEmpty() + ("$line:$syllableIndex" to reading)
+                            val next = prior.copy(
+                                files = prior.files.map { if (it.id == owner) newFile else it },
+                                readingOverrides = prior.readingOverrides + (fileId to nextOverrides),
+                            )
+                            if (!writeSessionSnapshot(next)) return@withLock false
+                            synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[fileId] = LinkedHashMap(nextOverrides) }
+                            _state.update { state ->
+                                state.copy(
+                                    files = state.files.map { if (it.id == owner) newFile else it },
+                                    readingEditRevision = state.readingEditRevision + 1,
+                                )
+                            }
+                            true
+                        }
+                    }
+                }
+            }
             val patchManagedOutput = zipDetail == null && OutputReceiptAccess.isManagedOutput(sessionOutputDirectory, output)
             val (candidate, revision) = try {
                 if (patchManagedOutput) createEditCandidate(owner, outputIndex, output)

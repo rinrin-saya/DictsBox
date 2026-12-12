@@ -28,6 +28,19 @@ internal const val MIN_FREE_SPACE_BYTES = 4L * 1024L * 1024L
 private const val MAX_DETAIL_RECORD_BYTES = 16 * 1024 * 1024
 private const val JSONL_INDEX_RECORD_BYTES = 8L
 private const val PAGE_BYTES = 2 * 1024 * 1024
+internal const val DEFERRED_PATCH_OUTPUT_THRESHOLD_BYTES = 50L * 1024L * 1024L
+
+internal fun defaultAmbiguousMessage(word: String, readings: JSONArray): String {
+    val characters = LinkedHashSet<String>()
+    repeat(readings.length()) { index ->
+        when (val item = readings.opt(index)) {
+            is JSONObject -> item.optString("character")
+            is JSONArray -> item.optString(0)
+            else -> ""
+        }.takeIf { it.isNotEmpty() }?.let(characters::add)
+    }
+    return "多音字：$word（" + characters.joinToString("、") + "）"
+}
 
 internal class SpaceCheckingOutputStream(
     private val delegate: OutputStream,
@@ -78,29 +91,97 @@ internal class AmbiguousDetailWriter(private val directory: File) : AutoCloseabl
         repeat(details.length()) { row ->
             val detail = details.optJSONObject(row) ?: return@repeat
             val readings = detail.optJSONArray("readings") ?: JSONArray()
-            val characters = LinkedHashSet<String>()
-            repeat(readings.length()) { readingIndex ->
-                readings.optJSONObject(readingIndex)?.optString("character")?.takeIf { it.isNotEmpty() }?.let(characters::add)
-            }
-            val word = detail.optString("word")
-            writeRecord(JSONObject().apply {
-                put("fileName", fileName)
-                put("fileId", fileId)
-                put("line", detail.optInt("line"))
-                put("word", word)
-                put("message", "多音字：$word（" + characters.joinToString("、") + "）")
-                put("pinyin", detail.optString("pinyin"))
-                put("readings", readings)
-                detail.optJSONObject("zipTarget")?.let { put("zipTarget", it) }
-            }, fileName, fileId, modifiedAt)
+            writeRecord(
+                encodeCompactRecord(
+                    line = detail.optInt("line"),
+                    word = detail.optString("word"),
+                    pinyin = detail.optString("pinyin"),
+                    readings = readings,
+                    zipTarget = detail.optJSONObject("zipTarget"),
+                ),
+                fileName = fileName,
+                fileId = fileId,
+                modifiedAt = modifiedAt,
+            )
         }
     }
 
     fun appendEncodedEntry(item: JSONObject) {
         val fileName = item.optString("fileName")
         val fileId = item.optString("fileId", fileName)
-        if (!item.has("fileId")) item.put("fileId", fileId)
-        writeRecord(item, fileName, fileId, 0L)
+        if (item.has("l") && item.has("w") && item.has("r")) {
+            writeRecord(item, fileName, fileId, 0L)
+            return
+        }
+        val readings = item.optJSONArray("readings") ?: JSONArray()
+        val message = item.optString("message")
+        val word = item.optString("word")
+        val defaultMsg = defaultAmbiguousMessage(word, readings)
+        val record = encodeCompactRecord(
+            line = item.optInt("line"),
+            word = word,
+            pinyin = item.optString("pinyin"),
+            readings = readings,
+            zipTarget = item.optJSONObject("zipTarget"),
+            customMessage = message.takeIf { it.isNotBlank() && it != defaultMsg },
+        )
+        writeRecord(record, fileName, fileId, 0L)
+    }
+
+    private fun encodeCompactRecord(
+        line: Int,
+        word: String,
+        pinyin: String,
+        readings: JSONArray,
+        zipTarget: JSONObject?,
+        customMessage: String? = null,
+    ): JSONObject {
+        val compactReadings = JSONArray()
+        repeat(readings.length()) { index ->
+            val reading = readings.optJSONObject(index) ?: return@repeat
+            val others = reading.optJSONArray("others") ?: JSONArray()
+            val toneUnspecified = reading.optBoolean("toneUnspecified")
+            val replacementJson = reading.optJSONObject("replacementValues")
+            val compactReplacementJson = JSONObject()
+            if (replacementJson != null) {
+                val keys = replacementJson.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val value = replacementJson.optString(key)
+                    if (value.isNotBlank() && value != "null" && value != key) {
+                        compactReplacementJson.put(key, value)
+                    }
+                }
+            }
+            val hasEffectiveReplacements = compactReplacementJson.length() > 0
+            val identityReplacements = replacementJson != null && replacementJson.length() > 0 && !hasEffectiveReplacements
+            val unavailable = reading.optJSONArray("unavailableOthers")
+            val hasUnavailable = unavailable != null && unavailable.length() > 0
+            compactReadings.put(JSONArray().apply {
+                put(reading.optString("character"))
+                put(reading.optInt("index", -1))
+                put(reading.optString("used"))
+                put(others)
+                val flags = (if (toneUnspecified) 1 else 0) or (if (identityReplacements) 2 else 0)
+                if (flags != 0 || hasEffectiveReplacements || hasUnavailable) {
+                    put(flags)
+                }
+                if (hasEffectiveReplacements || hasUnavailable) {
+                    put(if (hasEffectiveReplacements) compactReplacementJson else JSONObject.NULL)
+                }
+                if (hasUnavailable) {
+                    put(unavailable)
+                }
+            })
+        }
+        return JSONObject().apply {
+            put("l", line)
+            put("w", word)
+            if (pinyin.isNotEmpty()) put("p", pinyin)
+            put("r", compactReadings)
+            if (zipTarget != null) put("z", zipTarget)
+            if (!customMessage.isNullOrBlank()) put("m", customMessage)
+        }
     }
 
     private fun writeRecord(item: JSONObject, fileName: String, fileId: String, modifiedAt: Long) {
@@ -402,6 +483,82 @@ internal object OutputLinePatcher {
         }
     }
 
+    fun streamWithOverrides(
+        input: InputStream,
+        output: OutputStream?,
+        overrides: List<ReadingLineOverride>,
+        checkActive: () -> Unit = {},
+    ): OutputDigest {
+        if (overrides.isEmpty()) throw IllegalArgumentException("读音替换列表为空")
+        val sorted = overrides.sortedBy { it.line }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var size = 0L
+        val sink = object : OutputStream() {
+            override fun write(b: Int) {
+                size += 1L
+                digest.update(b.toByte())
+                output?.write(b)
+            }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (len <= 0) return
+                size += len.toLong()
+                digest.update(b, off, len)
+                output?.write(b, off, len)
+            }
+            override fun flush() {
+                output?.flush()
+            }
+        }
+        val writer = BufferedWriter(
+            OutputStreamWriter(BufferedOutputStream(sink, 64 * 1024), StandardCharsets.UTF_8),
+            64 * 1024,
+        )
+        var overrideCursor = 0
+        var lineNumber = 0
+        BufferedLineReader(
+            InputStreamReader(input, StandardCharsets.UTF_8),
+            checkActive,
+            maxLineChars = MAX_PATCH_LINE_CHARS,
+        ).forEachLine { original, delimiter ->
+            lineNumber++
+            var current = original
+            while (overrideCursor < sorted.size && sorted[overrideCursor].line < lineNumber) {
+                overrideCursor++
+            }
+            if (overrideCursor < sorted.size && sorted[overrideCursor].line == lineNumber) {
+                val spec = sorted[overrideCursor]
+                overrideCursor++
+                for ((syllableIndex, replacement) in spec.syllableOverrides.entries.sortedBy { it.key }) {
+                    val patched = replaceLine(
+                        raw = current,
+                        pinyinColumn = spec.pinyinColumn,
+                        wordColumn = spec.wordColumn,
+                        syllableIndex = syllableIndex,
+                        reading = replacement,
+                        auxSeparator = spec.auxSeparator,
+                        tokenSeparator = spec.tokenSeparator,
+                        alignFlypy = spec.alignFlypy,
+                        replacementValue = replacement,
+                        expectedValue = null,
+                        expectedWord = spec.expectedWord,
+                        toneChange = false,
+                    )
+                    if (patched != null) current = patched
+                }
+            }
+            writer.write(current)
+            writer.write(delimiter)
+        }
+        writer.flush()
+        val hex = buildString(64) {
+            for (byte in digest.digest()) {
+                append("0123456789abcdef"[(byte.toInt() ushr 4) and 15])
+                append("0123456789abcdef"[byte.toInt() and 15])
+            }
+        }
+        return OutputDigest(size, hex)
+    }
+
     private fun replaceLine(
         raw: String, pinyinColumn: Int, wordColumn: Int, syllableIndex: Int, reading: String,
         auxSeparator: String, tokenSeparator: String?, alignFlypy: Boolean,
@@ -580,7 +737,7 @@ internal object AmbiguousDetailReader {
                 val bytes = readRecord(input)
                 // Unfiltered pages start directly at their index offset. Search scans the group
                 // with a bounded buffer, without materializing prior matches or a whole-file index.
-                val entry = decodeEntry(String(bytes, StandardCharsets.UTF_8))
+                val entry = decodeEntry(String(bytes, StandardCharsets.UTF_8), summary)
                 if (!matches(entry, q, numeric, exact)) continue
                 if (matched++ < offset) continue
                 if (found.size == limit || (found.isNotEmpty() && pageBytes + bytes.size > PAGE_BYTES)) {
@@ -593,32 +750,91 @@ internal object AmbiguousDetailReader {
         return AmbiguousDetailPage(found, null)
     }
 
+    fun findEntryByLine(
+        summary: AmbiguousFileSummary,
+        line: Int,
+        checkActive: () -> Unit = {},
+    ): AmbiguousEntry? = findEntryInternal(summary, line, expectedWord = null, checkActive = checkActive)
+
     fun findEntry(
         summary: AmbiguousFileSummary,
         line: Int,
         word: String,
         checkActive: () -> Unit = {},
+    ): AmbiguousEntry? = findEntryInternal(summary, line, expectedWord = word, checkActive = checkActive)
+
+    private fun findEntryInternal(
+        summary: AmbiguousFileSummary,
+        line: Int,
+        expectedWord: String?,
+        checkActive: () -> Unit = {},
     ): AmbiguousEntry? {
         if (line < 1 || summary.count <= 0) return null
-        val dataOffset = RandomAccessFile(summary.indexPath, "r").use { index ->
-            index.seek(summary.startIndex.toLong() * JSONL_INDEX_RECORD_BYTES)
-            index.readLong()
-        }
-        var found: AmbiguousEntry? = null
-        FileInputStream(summary.dataPath).use { file ->
-            file.channel.position(dataOffset)
-            val input = BufferedInputStream(file, 64 * 1024)
-            repeat(summary.count) {
-                checkActive()
-                val entry = decodeEntry(String(readRecord(input), StandardCharsets.UTF_8))
-                if (entry.fileId != summary.fileId) throw java.io.IOException("多音字详情与词库不匹配")
-                if (entry.line == line) {
-                    if (found != null || entry.word != word) return null
-                    found = entry
+        RandomAccessFile(summary.indexPath, "r").use { index ->
+            FileInputStream(summary.dataPath).use { file ->
+                fun readAt(localIndex: Int): AmbiguousEntry {
+                    checkActive()
+                    index.seek((summary.startIndex.toLong() + localIndex) * JSONL_INDEX_RECORD_BYTES)
+                    val offset = index.readLong()
+                    file.channel.position(offset)
+                    val entry = decodeEntry(String(readRecord(BufferedInputStream(file, 4096)), StandardCharsets.UTF_8), summary)
+                    if (entry.fileId != summary.fileId) throw java.io.IOException("多音字详情与词库不匹配")
+                    return entry
                 }
+
+                // Binary search when records are ordered by line number; fall back to linear scan if unsorted.
+                var low = 0
+                var high = summary.count - 1
+                var firstMatch = -1
+                var monotonic = true
+                while (low <= high) {
+                    val mid = (low + high) ushr 1
+                    val entry = readAt(mid)
+                    when {
+                        entry.line < line -> low = mid + 1
+                        entry.line > line -> high = mid - 1
+                        else -> {
+                            firstMatch = mid
+                            high = mid - 1
+                        }
+                    }
+                }
+                if (firstMatch >= 0) {
+                    var found: AmbiguousEntry? = null
+                    var cursor = firstMatch
+                    while (cursor < summary.count) {
+                        val candidate = readAt(cursor)
+                        if (candidate.line < line) {
+                            monotonic = false
+                            break
+                        }
+                        if (candidate.line > line) break
+                        if (found != null || (expectedWord != null && candidate.word != expectedWord)) return null
+                        found = candidate
+                        cursor++
+                    }
+                    if (monotonic && found != null) return found
+                }
+                if (summary.count <= 64 || !monotonic) {
+                    index.seek(summary.startIndex.toLong() * JSONL_INDEX_RECORD_BYTES)
+                    val dataOffset = index.readLong()
+                    file.channel.position(dataOffset)
+                    val input = BufferedInputStream(file, 64 * 1024)
+                    var found: AmbiguousEntry? = null
+                    repeat(summary.count) {
+                        checkActive()
+                        val entry = decodeEntry(String(readRecord(input), StandardCharsets.UTF_8), summary)
+                        if (entry.fileId != summary.fileId) throw java.io.IOException("多音字详情与词库不匹配")
+                        if (entry.line == line) {
+                            if (found != null || (expectedWord != null && entry.word != expectedWord)) return null
+                            found = entry
+                        }
+                    }
+                    return found
+                }
+                return null
             }
         }
-        return found
     }
 
     private fun readRecord(input: InputStream): ByteArray {
@@ -632,8 +848,69 @@ internal object AmbiguousDetailReader {
         }
     }
 
-    private fun decodeEntry(raw: String): AmbiguousEntry {
+    internal fun decodeEntry(raw: String, summary: AmbiguousFileSummary? = null): AmbiguousEntry {
         val item = JSONObject(raw)
+        if (item.has("l") && item.has("w") && item.has("r")) {
+            val line = item.optInt("l")
+            val word = item.optString("w")
+            val pinyin = item.optString("p")
+            val readingsArray = item.optJSONArray("r") ?: JSONArray()
+            val characters = LinkedHashSet<String>()
+            val readings = List(readingsArray.length()) { i ->
+                val tuple = readingsArray.optJSONArray(i) ?: JSONArray()
+                val character = tuple.optString(0)
+                if (character.isNotEmpty()) characters.add(character)
+                val index = tuple.optInt(1, -1)
+                val used = tuple.optString(2)
+                val othersArray = tuple.optJSONArray(3) ?: JSONArray()
+                val others = List(othersArray.length()) { othersArray.optString(it) }
+                val flags = tuple.optInt(4, 0)
+                val toneUnspecified = (flags and 1) != 0
+                val identityReplacements = (flags and 2) != 0
+                val replacementValues = linkedMapOf<String, String>()
+                val replacementJson = if (tuple.length() > 5 && !tuple.isNull(5)) tuple.optJSONObject(5) else null
+                if (identityReplacements || replacementJson != null) {
+                    if (used.isNotBlank()) replacementValues[used] = used
+                    for (other in others) {
+                        if (other.isNotBlank()) replacementValues[other] = other
+                    }
+                }
+                if (replacementJson != null) {
+                    val keys = replacementJson.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        replacementJson.optString(key).takeIf { it.isNotBlank() && it != "null" }?.let { replacementValues[key] = it }
+                    }
+                }
+                val unavailableArray = if (tuple.length() > 6 && !tuple.isNull(6)) tuple.optJSONArray(6) else null
+                val unavailable = if (unavailableArray != null) {
+                    List(unavailableArray.length()) { unavailableArray.optString(it) }
+                } else emptyList()
+                AmbiguousReading(
+                    character = character,
+                    used = used,
+                    others = others,
+                    toneUnspecified = toneUnspecified,
+                    index = index,
+                    replacementValues = replacementValues,
+                    unavailableOthers = unavailable,
+                )
+            }
+            val fileName = item.optString("fileName").ifEmpty { summary?.fileName.orEmpty() }
+            val fileId = item.optString("fileId").ifEmpty { summary?.fileId ?: fileName }
+            val message = item.optString("m").takeIf { it.isNotBlank() }
+                ?: ("多音字：$word（" + characters.joinToString("、") + "）")
+            return AmbiguousEntry(
+                fileName = fileName,
+                line = line,
+                message = message,
+                fileId = fileId,
+                pinyin = pinyin,
+                readings = readings,
+                word = word,
+                zipTarget = item.optJSONObject("z")?.let { ZipEntryPatchTarget.fromJsonObject(it) },
+            )
+        }
         val readingsJson = item.optJSONArray("readings") ?: JSONArray()
         val readings = List(readingsJson.length()) { i ->
             val reading = readingsJson.getJSONObject(i)
@@ -656,12 +933,51 @@ internal object AmbiguousDetailReader {
                 unavailableOthers = List(unavailable.length()) { unavailable.optString(it) },
             )
         }
+        val fileName = item.optString("fileName").ifEmpty { summary?.fileName.orEmpty() }
+        val fileId = item.optString("fileId").ifEmpty { summary?.fileId ?: fileName }
         return AmbiguousEntry(
-            fileName = item.optString("fileName"), line = item.optInt("line"), message = item.optString("message"),
+            fileName = fileName, line = item.optInt("line"), message = item.optString("message"),
             fileId = item.optString("fileId"), pinyin = item.optString("pinyin"), readings = readings,
             word = item.optString("word"),
             zipTarget = item.optJSONObject("zipTarget")?.let { ZipEntryPatchTarget.fromJsonObject(it) },
         )
+    }
+
+    internal fun toCanonicalJsonObject(entry: AmbiguousEntry): JSONObject = JSONObject().apply {
+        put("fileName", entry.fileName)
+        put("fileId", entry.fileId)
+        put("line", entry.line)
+        put("word", entry.word)
+        put("message", entry.message)
+        put("pinyin", entry.pinyin)
+        put("readings", JSONArray().apply {
+            entry.readings.forEach { reading ->
+                put(JSONObject().apply {
+                    put("character", reading.character)
+                    put("index", reading.index)
+                    put("used", reading.used)
+                    put("others", JSONArray(reading.others))
+                    put("toneUnspecified", reading.toneUnspecified)
+                    if (reading.replacementValues.isNotEmpty()) {
+                        put("replacementValues", JSONObject().apply {
+                            reading.replacementValues.forEach { (k, v) -> put(k, v) }
+                        })
+                    }
+                    if (reading.unavailableOthers.isNotEmpty() || reading.replacementValues.isNotEmpty()) {
+                        put("unavailableOthers", JSONArray(reading.unavailableOthers))
+                    }
+                })
+            }
+        })
+        entry.zipTarget?.let { target ->
+            put("zipTarget", JSONObject().apply {
+                put("entryName", target.entryName)
+                put("outputLine", target.outputLine)
+                put("wordColumn", target.wordColumn)
+                put("pinyinColumn", target.pinyinColumn)
+                put("auxSeparator", target.auxSeparator)
+            })
+        }
     }
 
     private fun matches(entry: AmbiguousEntry, q: String, numeric: Boolean, lineQuery: String?): Boolean =
