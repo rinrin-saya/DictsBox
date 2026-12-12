@@ -5,6 +5,8 @@ import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.content.ContextWrapper
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.net.Uri
@@ -73,12 +75,12 @@ class SourceDirectoryAndroidTest {
         if (::root.isInitialized) check(root.deleteRecursively())
     }
 
-    private fun resolver(open: () -> ParcelFileDescriptor): ContentResolver {
+    private fun resolver(open: () -> ParcelFileDescriptor, queryChildren: (Uri) -> Cursor? = { null }): ContentResolver {
         val provider = object : ContentProvider() {
         override fun onCreate() = true
         override fun getType(uri: Uri) = "application/octet-stream"
         override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
-            selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = null
+            selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = queryChildren(uri)
         override fun insert(uri: Uri, values: ContentValues?): Uri? = throw UnsupportedOperationException()
         override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int =
             throw UnsupportedOperationException()
@@ -201,4 +203,51 @@ class SourceDirectoryAndroidTest {
         assertEquals("dicts", resolved?.relativePath)
         assertNull(resolved?.localDirectoryPath)
     }
+    @Test fun opaquePrivateProviderIdsResolveOnlyWhenFoundInsideGrantedTree() {
+        val authority = "fixture.private.documents"
+        val treeUri = DocumentsContract.buildTreeDocumentUri(authority, "opaque-root-id")
+        val childRows = linkedMapOf(
+            "opaque-root-id" to listOf(arrayOf<Any?>("opaque-rime-id", DocumentsContract.Document.MIME_TYPE_DIR, "rime")),
+            "opaque-rime-id" to listOf(arrayOf<Any?>("opaque-dicts-id", DocumentsContract.Document.MIME_TYPE_DIR, "dicts")),
+            "opaque-dicts-id" to listOf(arrayOf<Any?>("opaque-file-id", "application/octet-stream", "custom.dict.yaml")),
+        )
+        val queried = mutableListOf<String>()
+        val syntheticResolver = resolver(
+            open = { throw AssertionError("Tree traversal must not guess a private provider path") },
+            queryChildren = { queryUri ->
+                val parentId = childRows.keys.firstOrNull { parent ->
+                    queryUri == DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parent)
+                }
+                if (parentId == null) null else {
+                    queried += parentId
+                    MatrixCursor(arrayOf(
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    )).apply { childRows.getValue(parentId).forEach(::addRow) }
+                }
+            },
+        )
+        val method = MainViewModel::class.java.getDeclaredMethod(
+            "grantedTreeSourceDirectoryFor",
+            ContentResolver::class.java,
+            Uri::class.java,
+            Iterable::class.java,
+        ).apply { isAccessible = true }
+        fun resolve(documentId: String): SourceDirectoryLocation? = method.invoke(
+            vm,
+            syntheticResolver,
+            DocumentsContract.buildDocumentUri(authority, documentId),
+            listOf(treeUri.toString()),
+        ) as SourceDirectoryLocation?
+
+        val resolved = resolve("opaque-file-id")
+        assertNotNull(resolved)
+        assertEquals(treeUri.toString(), resolved?.treeUri)
+        assertEquals("opaque-dicts-id", resolved?.parentDocumentId)
+        assertEquals("rime/dicts", resolved?.relativePath)
+        assertEquals(listOf("opaque-root-id", "opaque-rime-id", "opaque-dicts-id"), queried)
+        assertNull(resolve("opaque-outside-id"))
+    }
+
 }
