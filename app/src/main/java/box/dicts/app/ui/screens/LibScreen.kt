@@ -406,11 +406,20 @@ private fun SearchBar(
 /** 词库页的一个筛选标签：文案 + 命中条件。 */
 internal class LibraryFilter(val label: String, val matches: (DictFile) -> Boolean)
 
-/** Also shorten the exact legacy missing-table hint in already-persisted file records. */
-internal fun libraryFileDescription(meta: String): String = meta.replace(
-    "请先导入辅助码表 · 请重新导入后重试",
-    box.dicts.app.data.MISSING_CUSTOM_AUX_TABLE_MESSAGE,
-)
+/** Also shorten the exact legacy missing-table and cleared-cache hints in already-persisted file records. */
+internal fun libraryFileDescription(meta: String): String = meta
+    .replace(
+        "请先导入辅助码表 · 请重新导入后重试",
+        box.dicts.app.data.MISSING_CUSTOM_AUX_TABLE_MESSAGE,
+    )
+    .replace(
+        "处理缓存已清理，请重新导入处理",
+        "缓存已清理，请重新导入",
+    )
+    .replace(
+        "处理缓存已清理,请重新导入处理",
+        "缓存已清理，请重新导入",
+    )
 
 /** 文件沿用导入时的配置关联，但标记条件读取当前管理列表。 */
 private fun DictFile.hasSpecialMarker(specialFormatIds: Set<String>): Boolean =

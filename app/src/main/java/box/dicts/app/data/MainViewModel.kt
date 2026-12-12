@@ -237,12 +237,12 @@ class MainViewModel(
                     cacheWasCleared = true
                     lostOutputIds.add(id)
                     restoredFile.copy(status = FileStatus.FAILED, hasOutput = false, polyphonicHandled = false,
-                        meta = formatSize(restoredFile.sizeBytes) + " · 处理缓存已清理，请重新导入处理")
+                        meta = formatSize(restoredFile.sizeBytes) + " · 缓存已清理，请重新导入")
                 }
                 (restoredFile.status == FileStatus.PENDING || restoredFile.status == FileStatus.FAILED) &&
                     id !in restoredInputs -> restoredFile.copy(
                     status = FileStatus.FAILED,
-                    meta = if (restoredFile.meta.contains("重新导入")) restoredFile.meta
+                    meta = if (restoredFile.meta.contains("重新导入") || restoredFile.meta.contains("缓存已清理")) restoredFile.meta
                         else restoredFile.meta + " · 输入文件缺失，请重新导入",
                 )
                 else -> restoredFile
@@ -295,7 +295,7 @@ class MainViewModel(
                     canContinueQueue = restoredQueue.isNotEmpty(),
                     message = when {
                         restoredQueue.isNotEmpty() -> "处理已中断，请在首页队列菜单中继续处理"
-                        cacheWasCleared -> "部分处理缓存已清理；未导出结果请重新导入处理"
+                        cacheWasCleared -> "处理缓存已清理，请重新导入"
                         else -> current.message
                     },
                     autoExportPending = false,

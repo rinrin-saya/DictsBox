@@ -357,6 +357,8 @@ class DetailUiStateTest {
     @Test fun legacyMissingTableHintIsShortenedWithoutChangingOtherFailureDetails() {
         val old = "10 KB · 请先导入辅助码表 · 请重新导入后重试"
         assertEquals("10 KB · 请导入其他辅助码表", box.dicts.app.ui.screens.libraryFileDescription(old))
+        val cleared = "10 KB · 处理缓存已清理，请重新导入处理"
+        assertEquals("10 KB · 缓存已清理，请重新导入", box.dicts.app.ui.screens.libraryFileDescription(cleared))
         val other = "10 KB · 磁盘空间不足 · 请重新导入后重试"
         assertEquals(other, box.dicts.app.ui.screens.libraryFileDescription(other))
     }
