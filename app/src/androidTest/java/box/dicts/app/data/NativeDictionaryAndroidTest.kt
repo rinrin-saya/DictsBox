@@ -664,6 +664,31 @@ class NativeDictionaryAndroidTest {
                 assertEquals(canonicalJson(expectedLarge), canonicalJson(actualLarge))
                 assertEquals(longWord, actualLarge.getString("word"))
                 assertState("large JSONL record remains complete", child)
+
+                for ((limit, byteBudget) in listOf(7 to 512L * 1024L, 256 to 2048L)) {
+                    compareBatch("multi-record JSONL batches", child, List(41) { "银行" })
+                    var drained = 0
+                    while (child.actual.pendingDetailCount > 0) {
+                        val pending = child.actual.pendingDetailCount
+                        val jsonl = child.actual.takeBodyDetailsJsonl(limit, byteBudget)
+                        assertTrue(jsonl.endsWith("\n"))
+                        val batchRows = jsonl.dropLast(1).split('\n')
+                        assertTrue(batchRows.size in 1..limit)
+                        if (limit == 7) assertEquals(minOf(7, pending), batchRows.size)
+                        if (batchRows.size > 1) assertTrue(jsonl.length.toLong() * 2L <= byteBudget)
+                        val expectedBatch = child.expected.takeDetails(batchRows.size)
+                        assertEquals(batchRows.size, expectedBatch.length())
+                        batchRows.forEachIndexed { index, row ->
+                            assertEquals(canonicalJson(expectedBatch.getJSONObject(index)), canonicalJson(JSONObject(row)))
+                        }
+                        drained += batchRows.size
+                        assertState("bounded JSONL batch keeps sample queue aligned", child)
+                    }
+                    assertEquals(41, drained)
+                }
+                expectFailure<IllegalArgumentException> { child.actual.takeBodyDetailsJsonl(1025) }
+                expectFailure<IllegalArgumentException> { child.actual.takeBodyDetailsJsonl(1, 512L * 1024L + 1) }
+                assertState("rejected oversized JSONL budgets do not consume state", child)
             }
         }
 
