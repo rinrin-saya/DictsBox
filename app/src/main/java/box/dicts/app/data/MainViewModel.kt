@@ -13,6 +13,7 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.os.SystemClock
 import android.util.AtomicFile
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -1431,6 +1432,7 @@ class MainViewModel(
                 activeItemJob = itemJob
                 try {
                     val durableOutputs = withContext(itemJob) {
+                        val engineStageStarted = System.nanoTime()
                         val outcome = processor.process(input, itemOptions) { fraction ->
                             if (itemJob.isActive) {
                                 val itemFraction = fraction.coerceIn(0f, 1f)
@@ -1445,12 +1447,14 @@ class MainViewModel(
                                 }
                             }
                         }
+                        Log.i("DictsBoxTiming", "stage=engineOutcome elapsedMs=" + (System.nanoTime() - engineStageStarted) / 1_000_000.0)
                         processOutcome = outcome
                         coroutineContext.ensureActive()
                         withContext(Dispatchers.IO) {
                             if (!sessionOutputDirectory.isDirectory && !sessionOutputDirectory.mkdirs()) {
                                 throw ProcessingException("无法保存处理结果")
                             }
+                            val durableStageStarted = System.nanoTime()
                             outcome.outputs.mapIndexed { index, output ->
                                 coroutineContext.ensureActive()
                                 val durable = File(sessionOutputDirectory, item.fileId + "-" + index + "-v0-" + UUID.randomUUID() + ".bin")
@@ -1470,6 +1474,8 @@ class MainViewModel(
                                     }
                                 }
                                 output.copy(file=durable,sizeBytes=durable.length(),outputId="${item.fileId}:$index-${UUID.randomUUID()}",revision=0L,receipt=null)
+                            }.also {
+                                Log.i("DictsBoxTiming", "stage=durableOutputStage elapsedMs=" + (System.nanoTime() - durableStageStarted) / 1_000_000.0)
                             }
                         }
                     }
@@ -1498,7 +1504,10 @@ class MainViewModel(
                                 processingQueue = prior.processingQueue.orEmpty().filterNot { it.fileId == item.fileId })
                             // If publication is uncertain, keep every file until a later valid recovery sweep.
                             preserveArtifacts = true
-                            if (!writeSessionSnapshot(next)) {
+                            val snapshotStarted = System.nanoTime()
+                            val snapshotSaved = writeSessionSnapshot(next)
+                            Log.i("DictsBoxTiming", "stage=sessionSnapshot elapsedMs=" + (System.nanoTime() - snapshotStarted) / 1_000_000.0 + " success=" + snapshotSaved)
+                            if (!snapshotSaved) {
                                 queuePaused = true
                                 automaticExportId = null
                                 _state.update { it.copy(message = "结果尚未保存，输入和候选结果已保留；请修复存储后继续处理") }
