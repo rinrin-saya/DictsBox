@@ -244,12 +244,15 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                         // Record ownership inside this boundary: cancellation while returning
                         // must still clean up files from a just-completed native operation.
                         runInterruptible {
+                            val preparationStarted = System.nanoTime()
                             val activePinyin = ensureLoaded(checkActive)
                             checkActive()
                             // One immutable table snapshot for the whole input, including every ZIP entry.
                             val auxiliaryTable = if (options.mode == ProcessMode.PINYIN_ONLY || options.mode == ProcessMode.AUX_STRIP) {
                                 emptyMap()
                             } else auxTables.snapshotMap(options.auxType, options.customAuxFingerprint, checkActive)
+                            val preparationMillis = (System.nanoTime() - preparationStarted) / 1_000_000.0
+                            Log.i("DictsBoxTiming", "stage=initializationAndAuxSnapshot elapsedMs=" + preparationMillis)
                             val outcome = if (file.name.endsWith(".zip", ignoreCase = true)) {
                                 processZip(activePinyin, file, options, auxiliaryTable, started, onProgress, checkActive)
                             } else processText(activePinyin, file, options, auxiliaryTable, started, onProgress, checkActive)
