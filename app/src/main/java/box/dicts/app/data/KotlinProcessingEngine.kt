@@ -985,15 +985,19 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                             }
                             while (session.pendingDetailCount > 0) {
                                 workerCheckActive()
-                                val batch = session.takeDetails(POLYPHONIC_BATCH)
-                                if (batch.length() == 0) break
-                                if (zipEntryName != null) repeat(batch.length()) { index ->
-                                    batch.optJSONObject(index)?.optJSONObject("zipTarget")?.put("entryName", zipEntryName)
-                                }
-                                for (index in 0 until batch.length()) {
-                                    val detail = batch.optJSONObject(index) ?: continue
-                                    detailWriter.write(detail.toString())
-                                    detailWriter.write("\n")
+                                if (zipEntryName == null) {
+                                    val jsonl = session.takeBodyDetailsJsonl(POLYPHONIC_BATCH, NATIVE_BATCH_MAX_UTF16_BYTES)
+                                    if (jsonl.isEmpty()) break
+                                    detailWriter.write(jsonl)
+                                } else {
+                                    val batch = session.takeDetails(POLYPHONIC_BATCH)
+                                    if (batch.length() == 0) break
+                                    repeat(batch.length()) { index -> batch.optJSONObject(index)?.optJSONObject("zipTarget")?.put("entryName", zipEntryName) }
+                                    for (index in 0 until batch.length()) {
+                                        val detail = batch.optJSONObject(index) ?: continue
+                                        detailWriter.write(detail.toString())
+                                        detailWriter.write("\n")
+                                    }
                                 }
                             }
                             first = end
