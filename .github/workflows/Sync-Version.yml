@@ -1,0 +1,91 @@
+# 自动将 master 分支的 version.properties 同步到 hide-about-homepage 与 c++ 分支。
+#
+# 触发方式：
+#   - push 到 master 且包含 version.properties 改动时自动同步
+#   - DictsBox APK 工作流在 master 运行完成后（含 GITHUB_TOKEN 回写 version.properties）自动同步
+#   - 手动触发（Actions → Sync Version from Master → Run workflow）
+
+name: Sync Version from Master
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - version.properties
+  workflow_run:
+    workflows:
+      - DictsBox APK
+    types:
+      - completed
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-version-from-master
+  cancel-in-progress: false
+
+jobs:
+  sync-version:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        target_branch:
+          - hide-about-homepage
+          - "c++"
+    steps:
+      - name: Check out target branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.target_branch }}
+          fetch-depth: 1
+
+      - name: Sync version.properties from master
+        shell: bash
+        env:
+          TARGET_BRANCH: ${{ matrix.target_branch }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin master
+          git show origin/master:version.properties > version.properties.master
+
+          if [ -f version.properties ] && cmp -s version.properties version.properties.master; then
+            rm -f version.properties.master
+            echo "[${TARGET_BRANCH}] version.properties is already up to date with master."
+            exit 0
+          fi
+
+          mv version.properties.master version.properties
+          VERSION_CODE="$(grep ^versionCode= version.properties | cut -d= -f2 || true)"
+          VERSION_NAME="$(grep ^versionName= version.properties | cut -d= -f2 || true)"
+          echo "[${TARGET_BRANCH}] updating version.properties -> ${VERSION_NAME} (${VERSION_CODE})"
+
+          git config user.name "LikeLucia"
+          git config user.email "201879627+LikeLucia@users.noreply.github.com"
+          git add version.properties
+          if git diff --cached --quiet; then
+            echo "[${TARGET_BRANCH}] no staged changes."
+            exit 0
+          fi
+
+          git commit -m "chore: sync version.properties to ${VERSION_NAME} (${VERSION_CODE}) from master"
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${TARGET_BRANCH}"; then
+              exit 0
+            fi
+            echo "push rejected (attempt $attempt), rebasing onto latest ${TARGET_BRANCH}"
+            git pull --rebase --autostash origin "${TARGET_BRANCH}"
+            git show origin/master:version.properties > version.properties
+            git add version.properties
+          done
+          echo "::error::Failed to push version.properties sync to ${TARGET_BRANCH} after 3 attempts"
+          exit 1
