@@ -49,6 +49,7 @@ class SourceDirectoryAndroidTest {
         context = object : ContextWrapper(base) {
             override fun getApplicationContext(): Context = this
             override fun getNoBackupFilesDir(): File = File(root, "no-backup").apply { mkdirs() }
+            override fun getCacheDir(): File = File(root, "cache").apply { mkdirs() }
             override fun getExternalFilesDirs(type: String?): Array<File> = arrayOf(
                 File(shared, "Android/data/" + base.packageName + "/files").apply { mkdirs() })
         }
@@ -158,7 +159,7 @@ class SourceDirectoryAndroidTest {
     @Test fun exportRechecksOldNullMetadataAndPersistsItWithoutReimportOrColdStartIo() {
         val source = input()
         val id = "source-fixture"
-        val output = File(context.noBackupFilesDir, "kirakira-session/outputs/" + id + "-0.bin").apply {
+        val output = File(ProcessingArtifactCache(context).outputs, id + "-0.bin").apply {
             parentFile!!.mkdirs(); writeText("processed fixture")
         }
         val flow = MainViewModel::class.java.getDeclaredField("_state").apply { isAccessible = true }

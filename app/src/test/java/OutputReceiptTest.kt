@@ -84,4 +84,16 @@ class OutputReceiptTest{
         assertEquals("edited", exported.readText())
     }
 
+    @Test fun versionZeroManagedOutputsAcceptLegacyAndUniqueCandidatesOnly() {
+        val directory = tmp.newFolder("zero-output")
+        val legacy = File(directory, "owner-0.bin").apply { writeText("legacy") }
+        val candidate = File(directory, "owner-0-v0-unique.bin").apply { writeText("current") }
+        fun output(file: File) = ProcessOutput("result.txt", file, result = emptyProcessResult(), outputId = "owner:0-generation")
+        assertTrue(OutputReceiptAccess.isManagedOutput(directory, output(legacy)))
+        assertTrue(OutputReceiptAccess.isManagedOutput(directory, output(candidate)))
+        val wrong = File(directory, "owner-0-v1-unique.bin").apply { writeText("wrong revision") }
+        assertFalse(OutputReceiptAccess.isManagedOutput(directory, output(wrong)))
+        val outside = tmp.newFile("owner-0-v0-outside.bin")
+        assertFalse(OutputReceiptAccess.isManagedOutput(directory, output(outside)))
+    }
 }

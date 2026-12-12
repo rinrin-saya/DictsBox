@@ -63,8 +63,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import box.dicts.app.data.AmbiguousEntry
 import box.dicts.app.data.AmbiguousReading
 import box.dicts.app.data.AmbiguousFileGroup
@@ -121,8 +119,10 @@ fun AmbiguityDetailScreen(
     isActive: Boolean,
     onBack: () -> Unit,
     onLoadPage: suspend (String, Int, Int, String) -> AmbiguousDetailPage,
-    /** 替换模式点读音时调用：把该读音写回输出文件对应行。返回是否成功。 */
-    onReplaceReading: suspend (line: Int, syllableIndex: Int, reading: String, replacementValue: String?, expectedValue: String?, expectedWord: String?, toneChange: Boolean) -> Boolean,
+    /** 向 ViewModel 的持久队列提交替换请求；预览与完成状态均由 ViewModel 管理。 */
+    onReplaceReading: (line: Int, syllableIndex: Int, reading: String, replacementValue: String?, expectedValue: String?, expectedWord: String?, toneChange: Boolean) -> Unit,
+    pendingOverrides: Map<String, String> = emptyMap(),
+    readingRevision: Long = 0L,
     alignFlypy: Boolean = false,
     auxiliarySeparator: String = "",
     modifier: Modifier = Modifier,
@@ -176,12 +176,7 @@ fun AmbiguityDetailScreen(
     var nextOffset by remember(group.fileId, q, pageIndex) { mutableStateOf<Int?>(null) }
     var loading by remember(group.fileId, q, pageIndex) { mutableStateOf(true) }
     var loadError by remember(group.fileId, q, pageIndex) { mutableStateOf<String?>(null) }
-    var previewOverrides by remember(group.fileId) { mutableStateOf(emptyMap<String, String>()) }
-    var confirmedPreviewOverrides by remember(group.fileId) { mutableStateOf(emptyMap<String, String>()) }
-    var previewOverrideRequests by remember(group.fileId) { mutableStateOf(emptyMap<String, Int>()) }
-    var previewOverrideRequestId by remember(group.fileId) { mutableIntStateOf(0) }
-    val replacementMutex = remember(group.fileId) { Mutex() }
-    LaunchedEffect(group, q, pageIndex) {
+    LaunchedEffect(group, q, pageIndex, readingRevision) {
         loading = true
         loadError = null
         try {
@@ -192,7 +187,7 @@ fun AmbiguityDetailScreen(
             } else {
                 val numeric = q.isNotEmpty() && q.all(Char::isDigit)
                 val exact = q.drop(1).takeIf { q.startsWith("l", true) && it.isNotEmpty() && it.all(Char::isDigit) }
-                val rows = group.entries.withReadingOverrides(previewOverrides, alignFlypy).filter { entry ->
+                val rows = group.entries.filter { entry ->
                     entry.message.contains(q, true) || entry.pinyin.contains(q, true) ||
                         entry.readings.any { reading -> reading.character.contains(q) || reading.used.contains(q, true) ||
                             reading.others.any { it.contains(q, true) } } ||
@@ -211,8 +206,8 @@ fun AmbiguityDetailScreen(
             loading = false
         }
     }
-    val displayedEntries = remember(shown, previewOverrides, alignFlypy) {
-        detailEntriesWithPreviewOverrides(shown, previewOverrides, alignFlypy)
+    val displayedEntries = remember(shown, pendingOverrides, alignFlypy) {
+        detailEntriesWithPreviewOverrides(shown, pendingOverrides, alignFlypy)
     }
     val listState = rememberLazyListState()
     LaunchedEffect(q, pageIndex) {
@@ -380,35 +375,7 @@ fun AmbiguityDetailScreen(
                                     alignFlypy = alignFlypy,
                                     auxiliarySeparator = auxiliarySeparator,
                                     onLongPress = { if (alignFlypy) flypyReplaceMode = true },
-                                    onPreviewReading = { line, index, reading ->
-                                        // Update the visible row in the click event before any suspend/file I/O.
-                                        previewOverrides = previewOverrides + ("$line:$index" to reading)
-                                    },
-                                    onReplaceReading = { line, index, reading, replacementValue, expectedValue, expectedWord, toneChange ->
-                                        // Show the replacement immediately; the file patch and session save continue on the IO dispatcher.
-                                        val key = "$line:$index"
-                                        val requestId = previewOverrideRequestId + 1
-                                        previewOverrideRequestId = requestId
-                                        previewOverrideRequests = previewOverrideRequests + (key to requestId)
-                                        // Reassert the optimistic value when the queued patch starts; this also covers rapid consecutive taps.
-                                        previewOverrides = previewOverrides + (key to reading)
-                                        val updated = replacementMutex.withLock {
-                                            onReplaceReading(line, index, reading, replacementValue, expectedValue, expectedWord, toneChange)
-                                        }
-                                        if (updated) {
-                                            confirmedPreviewOverrides = confirmedPreviewOverrides + (key to reading)
-                                            if (previewOverrideRequests[key] == requestId) {
-                                                previewOverrideRequests = previewOverrideRequests - key
-                                            }
-
-                                        } else if (previewOverrideRequests[key] == requestId) {
-                                            previewOverrideRequests = previewOverrideRequests - key
-                                            val committed = confirmedPreviewOverrides[key]
-                                            previewOverrides = if (committed == null) previewOverrides - key
-                                            else previewOverrides + (key to committed)
-                                        }
-                                        updated
-                                    },
+                                    onReplaceReading = onReplaceReading,
                                     modifier = Modifier.padding(horizontal = 24.dp),
                                 )
                             }
@@ -745,8 +712,7 @@ private fun DetailEntryRow(
     alignFlypy: Boolean,
     auxiliarySeparator: String,
     onLongPress: () -> Unit,
-    onPreviewReading: (line: Int, syllableIndex: Int, reading: String) -> Unit,
-    onReplaceReading: suspend (line: Int, syllableIndex: Int, reading: String, replacementValue: String?, expectedValue: String?, expectedWord: String?, toneChange: Boolean) -> Boolean,
+    onReplaceReading: (line: Int, syllableIndex: Int, reading: String, replacementValue: String?, expectedValue: String?, expectedWord: String?, toneChange: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -754,7 +720,6 @@ private fun DetailEntryRow(
     val badgeInteraction = remember { MutableInteractionSource() }
     val indication = rememberMiuixIndication()
     val colors = MiuixTheme.colorScheme
-    val scope = rememberCoroutineScope()
     val currentPinyin = stripAuxiliaryCodesFromPinyin(entry.pinyin, auxiliarySeparator)
     val currentPinyinTokens = Regex("""[^\s'’]+""").findAll(currentPinyin).map { it.value }.toList()
     val shape = remember(last) {
@@ -772,16 +737,10 @@ private fun DetailEntryRow(
             copyDetailText(context, displayValue)
             return
         }
-        // The preview callback is synchronous; only the durable patch is launched.
-        onPreviewReading(entry.line, syllableIndex, reading)
-        scope.launch {
-            val ok = onReplaceReading(entry.line, syllableIndex, reading, replacementValue, expectedValue, expectedWord, toneChange)
-            Toast.makeText(
-                context,
-                if (ok) "已替换为 " + displayValue else "替换失败：该行没有可写入的输出",
-                Toast.LENGTH_SHORT,
-            ).show()
-        }
+        // ViewModel owns the pending preview and durable queue; enqueue does not
+        // depend on the lifecycle of this row or its current page.
+        onReplaceReading(entry.line, syllableIndex, reading, replacementValue, expectedValue, expectedWord, toneChange)
+        Toast.makeText(context, "替换请求已排队：" + displayValue, Toast.LENGTH_SHORT).show()
     }
     val rowModifier = modifier.fillMaxWidth().clip(shape).background(colors.surfaceContainer).then(
         if (alignFlypy) {

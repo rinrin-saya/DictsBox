@@ -19,8 +19,12 @@ class AuxTables private constructor(
     private var cachedJson: String? = null
 
     @Synchronized
-    fun map(type: AuxType, checkActive: () -> Unit = {}): Map<String, String> {
-        loadIfNeeded(type, checkActive)
+    fun map(type: AuxType, checkActive: () -> Unit = {}): Map<String, String> =
+        snapshotMap(type, null, checkActive)
+
+    @Synchronized
+    internal fun snapshotMap(type: AuxType, expectedCustomFingerprint: String?, checkActive: () -> Unit = {}): Map<String, String> {
+        loadIfNeeded(type, checkActive, expectedCustomFingerprint)
         return cachedTable
     }
 
@@ -41,7 +45,7 @@ class AuxTables private constructor(
         return sb.append('}').toString().also { cachedJson = it }
     }
 
-    private fun loadIfNeeded(type: AuxType, checkActive: () -> Unit) {
+    private fun loadIfNeeded(type: AuxType, checkActive: () -> Unit, expectedCustomFingerprint: String? = null) {
         checkActive()
         // The one user table can be replaced while this loader remains alive. Never reuse an old custom map/JSON.
         if (type != AuxType.OTHER && cachedType == type) return
@@ -50,7 +54,7 @@ class AuxTables private constructor(
         cachedTable = emptyMap()
         cachedJson = null
         val table = if (type == AuxType.OTHER) {
-            (customStore ?: throw ProcessingException("其他辅助需要用户码表数据源")).load(checkActive)
+            (customStore ?: throw ProcessingException("其他辅助需要用户码表数据源")).snapshotLoad(expectedCustomFingerprint, checkActive)
         } else load(type, checkActive)
         cachedTable = table
         cachedType = type

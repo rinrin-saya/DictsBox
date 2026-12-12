@@ -151,8 +151,10 @@ internal object OutputReceiptAccess {
             output.file.canonicalFile.parentFile != directory.canonicalFile) return@runCatching false
         val base = "${identity.ownerFileId}-${identity.outputIndex}"
         val name = output.file.name
-        if (output.revision == 0L) name == "$base.bin" else
-            output.revision > 0L && name.startsWith("$base-v${output.revision}-") && name.endsWith(".bin")
+        if (output.revision == 0L) {
+            name == "$base.bin" || (name.startsWith("$base-v0-") &&
+                name.removePrefix("$base-v0-").matches(Regex("[A-Za-z0-9-]+\\.bin")))
+        } else output.revision > 0L && name.startsWith("$base-v${output.revision}-") && name.endsWith(".bin")
     }.getOrDefault(false)
 
     /** Call only after the matching receipt has been persisted. */

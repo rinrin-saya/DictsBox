@@ -66,6 +66,12 @@ class ProcessingPipelineAndroidTest {
             outcome.result.ambiguousFiles.forEach { detailFiles += File(it.dataPath); detailFiles += File(it.indexPath) }
             assertTrue(outcome.result.ambiguousCount > 0)
             assertTrue(outcome.result.ambiguousFiles.sumOf { it.count } > 0)
+            val cacheRoot = context.cacheDir.canonicalPath + File.separator
+            outcome.outputs.forEach { assertTrue("Generated output must count as Android cache", it.file.canonicalPath.startsWith(cacheRoot)) }
+            outcome.result.ambiguousFiles.forEach {
+                assertTrue("Generated detail must count as Android cache", File(it.dataPath).canonicalPath.startsWith(cacheRoot))
+                assertTrue("Detail index must count as Android cache", File(it.indexPath).canonicalPath.startsWith(cacheRoot))
+            }
         } finally {
             outputs.forEach { it.delete() }
             detailFiles.forEach { it.delete() }

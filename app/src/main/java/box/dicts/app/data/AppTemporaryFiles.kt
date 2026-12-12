@@ -7,7 +7,13 @@ import java.nio.file.Path
 
 internal object AppTemporaryFiles {
     private val inputName = Regex("[A-Za-z0-9-]+\\.(bin|tmp)")
-    private val outputName = Regex("dict-out-[A-Za-z0-9-]+\\.(txt|zip)")
+    private val outputName = Regex("dict-out-[A-Za-z0-9-]+\\.(txt|zip)|dict-export-[A-Za-z0-9-]+\\.tmp")
+
+    private val durableOutputName = Regex("[A-Za-z0-9-]+-[0-9]+(?:-v[0-9]+-[A-Za-z0-9-]+)?\\.bin(?:\\.new|\\.bak)?")
+    private val editTemporaryName = Regex("[A-Za-z0-9-]+-[0-9]+-edit-[A-Za-z0-9-]+\\.tmp|dict-patch-[A-Za-z0-9-]+\\.tmp")
+    private val detailName = Regex("dict-details-[A-Za-z0-9-]+\\.(jsonl|idx)")
+    private val zipTemporaryName = Regex("dict-zip-(entry|patch)-[A-Za-z0-9-]+\\.tmp")
+    private val migrationTemporaryName = Regex("[A-Za-z0-9-]+\\.(bin|jsonl|idx)\\.migrate-[A-Za-z0-9-]+\\.tmp")
 
     private fun root(directory: File): Path? {
         val path = directory.toPath().toAbsolutePath().normalize()
@@ -43,6 +49,23 @@ internal object AppTemporaryFiles {
             for (entry in entries) {
                 val name = entry.fileName.toString()
                 if (!inputName.matches(name) || (name.endsWith(".bin") && name.removeSuffix(".bin") in keepIds)) continue
+                if (!remove(root, entry)) complete = false
+            }
+        }
+        complete
+    }.getOrDefault(false)
+
+    /** Called only after complete session recovery, before any import or worker starts. */
+    fun pruneSessionArtifacts(directory: File, keepNames: Set<String>, details: Boolean): Boolean = runCatching {
+        val root = root(directory) ?: return@runCatching true
+        var complete = true
+        Files.newDirectoryStream(root).use { entries ->
+            for (entry in entries) {
+                val name = entry.fileName.toString()
+                val owned = migrationTemporaryName.matches(name) || if (details) detailName.matches(name)
+                    else durableOutputName.matches(name) || editTemporaryName.matches(name) || zipTemporaryName.matches(name)
+                val base = name.removeSuffix(".new").removeSuffix(".bak")
+                if (!owned || name in keepNames || base in keepNames) continue
                 if (!remove(root, entry)) complete = false
             }
         }

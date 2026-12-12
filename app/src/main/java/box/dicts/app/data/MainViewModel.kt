@@ -54,10 +54,12 @@ class MainViewModel(
     context: Context,
     private val themeStore: ThemeStore,
     private val backgroundWork: BackgroundWork = BackgroundWork.None,
+    private val processingEngineOverride: ProcessingEngine? = null,
 ) : ViewModel() {
     private val appContext = context.applicationContext
     private val engineDelegate = lazy { KotlinProcessingEngine(appContext) }
     private val engine by engineDelegate
+    private val processor: ProcessingEngine get() = processingEngineOverride ?: engine
     private val exportStore by lazy { ExportStore(appContext) }
     private val inputFiles = HashMap<String, InputFile>()
     private val outputsByFile = LinkedHashMap<String, List<ProcessOutput>>()
@@ -69,13 +71,15 @@ class MainViewModel(
     val outputRelinkRequest = _outputRelinkRequest.asStateFlow()
     private var pendingOutputRelink: ExternalOutputReceipt? = null
 
-    private data class QueueItem(
-        val fileId: String,
-        val autoCandidate: Boolean,
-        /** 特殊任务固定使用入队时的格式；删除配置时，尚未开始的队列项改用普通处理。 */
-        val specialFormat: SpecialDictionaryFormat? = null,
-    )
-    private val processingQueue = ArrayDeque<QueueItem>()
+    private val processingQueue = ArrayDeque<ProcessingQueueItem>()
+    private data class QueuedReadingEdit(val token: String, val fileId: String, val line: Int, val index: Int, val reading: String, val toneChange: Boolean, val expectedWord: String?, val replacementValue: String?)
+    private val queuedReadingEdits = ArrayDeque<QueuedReadingEdit>()
+    private val latestReadingEditTokens = HashMap<String, String>()
+    private var readingEditQueueRunning = false
+    private var readingEditSequence = 0L
+    private var activeQueueItem: ProcessingQueueItem? = null
+    private var queuePaused = false
+    private var queueStarting = false
     private var queueRunning = false
     private var queueDisplayEnabled = false
     private var processingJob: Job? = null
@@ -89,15 +93,21 @@ class MainViewModel(
 
     private val sessionDirectory = File(appContext.noBackupFilesDir, "kirakira-session")
     private val sessionInputDirectory = File(sessionDirectory, "inputs")
-    private val sessionOutputDirectory = File(sessionDirectory, "outputs")
-    private val sessionDetailDirectory = File(sessionDirectory, "details")
+    private val artifactCache = ProcessingArtifactCache(appContext)
+    private val sessionOutputDirectory = artifactCache.outputs
+    private val sessionDetailDirectory = artifactCache.details
     private val sessionFile = File(sessionDirectory, "session.json")
     private val sessionWriteMutex = Mutex()
+    private val sessionMutationMutex = Mutex()
+    @Volatile private var sessionRecoveryBlocked = false
+    internal var sessionWriteInterceptor: (() -> Unit)? = null
+    internal var sessionWriteCompleted: (() -> Unit)? = null
     private val outputPatchMutex = Mutex()
     private val ambiguousReadingOverrides = LinkedHashMap<String, LinkedHashMap<String, String>>()
     private val sessionRevision = AtomicLong()
     private var lastWrittenSessionRevision = 0L
     private var restoredLegacySession = false
+    private var migratedProcessingArtifacts = false
 
     private data class SessionSnapshot(
         val files: List<DictFile>,
@@ -106,6 +116,8 @@ class MainViewModel(
         val resultsByFile: Map<String, ProcessResult>,
         val lastRunFileIds: List<String>,
         val readingOverrides: Map<String, Map<String, String>> = emptyMap(),
+        val processingQueue: List<ProcessingQueueItem>? = null,
+        val artifactsInCache: Boolean = true,
     )
 
     private val sessionRestoreJob = viewModelScope.launch(Dispatchers.IO) { restoreSession() }
@@ -149,16 +161,23 @@ class MainViewModel(
 
     private suspend fun restoreSession() {
         val snapshot = try {
-            readSessionSnapshot()
+            readSessionSnapshot()?.let { saved -> if (saved.artifactsInCache) saved else migrateProcessingArtifacts(saved) }
         } catch (error: Exception) {
             withContext(Dispatchers.Main.immediate) {
-                _state.update { it.copy(message = "本地处理记录读取失败：${error.message ?: "记录格式无效"}") }
+                sessionRecoveryBlocked = true
+                _state.update { it.copy(recoveryBlocked = true, message = "本地处理记录读取失败，旧记录与文件已保护：${error.message ?: "记录格式无效"}") }
             }
             return
         } ?: run {
             // A forced stop can leave copied inputs before the first session snapshot is saved.
             // With no session or backup, those files are unreferenced; invalid sessions are kept above.
-            if (!AppTemporaryFiles.pruneInputs(sessionInputDirectory, emptySet())) {
+            val temporaryClean = AppTemporaryFiles.pruneProcessingOutputs(artifactCache.directory)
+            val inputsClean = AppTemporaryFiles.pruneInputs(sessionInputDirectory, emptySet())
+            val outputsClean = AppTemporaryFiles.pruneSessionArtifacts(sessionOutputDirectory, emptySet(), details = false)
+            val detailsClean = AppTemporaryFiles.pruneSessionArtifacts(sessionDetailDirectory, emptySet(), details = true)
+            val legacyOutputsClean = AppTemporaryFiles.pruneSessionArtifacts(artifactCache.legacyOutputs, emptySet(), details = false)
+            val legacyDetailsClean = AppTemporaryFiles.pruneSessionArtifacts(artifactCache.legacyDetails, emptySet(), details = true)
+            if (!temporaryClean || !inputsClean || !outputsClean || !detailsClean || !legacyOutputsClean || !legacyDetailsClean) {
                 _state.update { it.copy(message = "部分词库输入缓存未能清理，将在下次启动重试") }
             }
             return
@@ -167,6 +186,8 @@ class MainViewModel(
         val restoredInputs = linkedMapOf<String, InputFile>()
         val restoredOutputs = linkedMapOf<String, List<ProcessOutput>>()
         val restoredResults = linkedMapOf<String, ProcessResult>()
+        var cacheWasCleared = false
+        val lostOutputIds = mutableSetOf<String>()
         val restoredFiles = snapshot.files.map { file ->
             val id = file.id
             if (id == null || !isSafeSessionId(id)) return@map file
@@ -175,7 +196,14 @@ class MainViewModel(
             val needsInput = file.status == FileStatus.PENDING
             if (needsInput && input.isFile) restoredInputs[id] = InputFile(id, file.name, input, input.length())
 
-            val result = snapshot.resultsByFile[id]
+            val result = snapshot.resultsByFile[id]?.let { saved ->
+                val available = saved.ambiguousFiles.filter { summary ->
+                    cacheArtifactReadable(sessionDetailDirectory, File(summary.dataPath)) &&
+                        cacheArtifactReadable(sessionDetailDirectory, File(summary.indexPath))
+                }
+                if (available.size != saved.ambiguousFiles.size) cacheWasCleared = true
+                saved.copy(ambiguousFiles = available)
+            }
             if (result != null) restoredResults[id] = result
             val outputs = snapshot.outputsByFile[id].orEmpty().mapNotNull { output ->
                 if (parseOutputIdentity(output.outputId)?.ownerFileId != id) return@mapNotNull null
@@ -204,10 +232,12 @@ class MainViewModel(
             }
 
             when {
-                restoredFile.hasOutput && outputs.isEmpty() -> restoredFile.copy(
-                    hasOutput = false,
-                    meta = restoredFile.meta + " · 输出文件缺失",
-                )
+                restoredFile.hasOutput && outputs.isEmpty() -> {
+                    cacheWasCleared = true
+                    lostOutputIds.add(id)
+                    restoredFile.copy(status = FileStatus.FAILED, hasOutput = false, polyphonicHandled = false,
+                        meta = formatSize(restoredFile.sizeBytes) + " · 处理缓存已清理，请重新导入处理")
+                }
                 (restoredFile.status == FileStatus.PENDING || restoredFile.status == FileStatus.FAILED) &&
                     id !in restoredInputs -> restoredFile.copy(
                     status = FileStatus.FAILED,
@@ -225,6 +255,11 @@ class MainViewModel(
             )
         }
         withContext(Dispatchers.Main.immediate) {
+            val restoredQueue = recoverProcessingQueue(snapshot.processingQueue, restoredFiles, restoredInputs.keys)
+            processingQueue.clear()
+            processingQueue.addAll(restoredQueue)
+            queuePaused = restoredQueue.isNotEmpty()
+            queueDisplayEnabled = restoredQueue.isNotEmpty()
             inputFiles.clear()
             inputFiles.putAll(restoredInputs)
             outputsByFile.clear()
@@ -234,7 +269,10 @@ class MainViewModel(
             lastRunFileIds = runIds.toMutableList()
             synchronized(ambiguousReadingOverrides) {
                 ambiguousReadingOverrides.clear()
-                snapshot.readingOverrides.forEach { (id, values) -> ambiguousReadingOverrides[id] = LinkedHashMap(values) }
+                snapshot.readingOverrides.forEach { (id, values) ->
+                    val owner = parseZipDetailTarget(id)?.ownerFileId ?: id
+                    if (owner !in lostOutputIds) ambiguousReadingOverrides[id] = LinkedHashMap(values)
+                }
             }
             _state.update { current ->
                 current.copy(
@@ -251,14 +289,42 @@ class MainViewModel(
                     estimatedSeconds = 0,
                     estimateUpdatedAt = 0L,
                     queueFiles = emptyList(),
-                    showQueue = false,
+                    showQueue = restoredQueue.isNotEmpty(),
+                    queuePaused = restoredQueue.isNotEmpty(),
+                    canContinueQueue = restoredQueue.isNotEmpty(),
+                    message = when {
+                        restoredQueue.isNotEmpty() -> "处理已中断，请在首页队列菜单中继续处理"
+                        cacheWasCleared -> "部分处理缓存已清理；未导出结果请重新导入处理"
+                        else -> current.message
+                    },
                     autoExportPending = false,
                 )
             }
-            if (restoredLegacySession && persistSession()) restoredLegacySession = false
+            syncQueueState()
         }
-        // Malformed/unknown sessions returned above without sweeping persistent input data.
-        if (!AppTemporaryFiles.pruneInputs(sessionInputDirectory, restoredInputs.keys)) {
+        if (restoredLegacySession || migratedProcessingArtifacts || cacheWasCleared) {
+            if (!persistSession()) {
+                if (migratedProcessingArtifacts) {
+                    sessionRecoveryBlocked = true
+                    _state.update { it.copy(recoveryBlocked = true, message = "处理缓存迁移记录保存失败，旧数据已保留，请释放空间后重新启动") }
+                }
+                return
+            }
+            restoredLegacySession = false
+            migratedProcessingArtifacts = false
+        }
+        // Cold recovery owns all these directories until sessionRestoreJob completes.
+        val temporaryClean = AppTemporaryFiles.pruneProcessingOutputs(artifactCache.directory)
+        val keptOutputs = snapshot.outputsByFile.values.flatten().mapTo(mutableSetOf()) { it.file.name }
+        val keptDetails = snapshot.resultsByFile.values.flatMap { result ->
+            result.ambiguousFiles.flatMap { listOf(File(it.dataPath).name, File(it.indexPath).name) }
+        }.toSet()
+        val backupPresent = File(sessionFile.path + ".bak").exists() || File(sessionFile.path + ".new").exists()
+        val outputsClean = backupPresent || AppTemporaryFiles.pruneSessionArtifacts(sessionOutputDirectory, keptOutputs, false)
+        val detailsClean = backupPresent || AppTemporaryFiles.pruneSessionArtifacts(sessionDetailDirectory, keptDetails, true)
+        val legacyOutputsClean = backupPresent || AppTemporaryFiles.pruneSessionArtifacts(artifactCache.legacyOutputs, emptySet(), false)
+        val legacyDetailsClean = backupPresent || AppTemporaryFiles.pruneSessionArtifacts(artifactCache.legacyDetails, emptySet(), true)
+        if (!temporaryClean || !AppTemporaryFiles.pruneInputs(sessionInputDirectory, restoredInputs.keys) || !outputsClean || !detailsClean || !legacyOutputsClean || !legacyDetailsClean) {
             _state.update { it.copy(message = "部分词库输入缓存未能清理，将在下次启动重试") }
         }
     }
@@ -266,9 +332,30 @@ class MainViewModel(
     private fun readSessionSnapshot(): SessionSnapshot? {
         if (!sessionFile.exists() && !File(sessionFile.path + ".bak").exists()) return null
         val root = AtomicFile(sessionFile).openRead().bufferedReader(Charsets.UTF_8).use { reader ->
-            readSessionMetadata(reader, sessionDetailDirectory).also { restoredLegacySession = it.optInt("version") == 1 }
+            readSessionMetadata(reader, artifactCache.legacyDetails).also { restoredLegacySession = it.optInt("version") == 1 }
         }
         require(isSupportedSessionVersion(root.optInt("version"))) { "不支持的记录版本" }
+        if (root.getInt("version") >= 5) {
+            // A syntactically valid but incomplete document is not an empty session.
+            val entries = root.getJSONArray("files")
+            root.getJSONObject("resultsByFile")
+            root.getJSONObject("outputsByFile")
+            root.getJSONObject("readingOverrides")
+            root.getJSONArray("lastRunFileIds")
+            val ids = HashSet<String>()
+            for (index in 0 until entries.length()) {
+                val entry = entries.getJSONObject(index)
+                val id = entry.getString("id")
+                require(isSafeSessionId(id) && ids.add(id)) { "词库记录标识无效或重复" }
+                FileStatus.valueOf(entry.getString("status"))
+            }
+        }
+        val storage = root.optNullableString("artifactStorage")
+        require(storage == null || storage == "cache-v1") { "不支持的处理缓存格式" }
+        if (root.getInt("version") >= 6) require(storage == "cache-v1") { "处理缓存位置记录缺失" }
+        val artifactsInCache = storage == "cache-v1"
+        val outputDirectory = if (artifactsInCache) sessionOutputDirectory else artifactCache.legacyOutputs
+        val detailDirectory = if (artifactsInCache) sessionDetailDirectory else artifactCache.legacyDetails
         val files = root.optJSONArray("files") ?: JSONArray()
         val restoredFiles = List(files.length()) { index ->
             val item = files.getJSONObject(index)
@@ -311,7 +398,7 @@ class MainViewModel(
         val resultObject = root.optJSONObject("resultsByFile") ?: JSONObject()
         val results = linkedMapOf<String, ProcessResult>()
         resultObject.keys().forEach { id ->
-            if (isSafeSessionId(id)) results[id] = decodeProcessResult(resultObject.getJSONObject(id))
+            if (isSafeSessionId(id)) results[id] = decodeProcessResult(resultObject.getJSONObject(id), detailDirectory)
         }
         val outputObject = root.optJSONObject("outputsByFile") ?: JSONObject()
         val outputs = linkedMapOf<String, List<ProcessOutput>>()
@@ -322,7 +409,7 @@ class MainViewModel(
             outputs[id] = List(array.length()) { index ->
                 val item = array.getJSONObject(index)
                 val outputId=item.optString("outputId").ifBlank{"$id:$index"};val revision=item.optLong("revision",0L);val stored=safeSessionArtifact(item.optString("file"))?:error("输出文件名无效");val receipt=ExternalOutputReceipt.fromJsonObject(item.optJSONObject("receipt"))?.takeIf{it.matches(outputId,revision)}
-                ProcessOutput(item.optString("name"),File(sessionOutputDirectory,stored),item.optLong("sizeBytes"),result,outputId,revision,receipt)
+                ProcessOutput(item.optString("name"),File(outputDirectory,stored),item.optLong("sizeBytes"),result,outputId,revision,receipt)
             }
         }
         val runIdsJson = root.optJSONArray("lastRunFileIds") ?: JSONArray()
@@ -356,40 +443,97 @@ class MainViewModel(
             resultsByFile = results,
             lastRunFileIds = runIds,
             readingOverrides = readingOverrides,
+            processingQueue = readProcessingQueue(root),
+            artifactsInCache = artifactsInCache,
         )
     }
 
-    private suspend fun persistSession(): Boolean {
-        val state = _state.value
-        val snapshot = SessionSnapshot(
-            files = state.files.toList(),
-            currentFileId = state.currentFileId,
-            outputsByFile = outputsByFile.mapValues { it.value.toList() },
-            resultsByFile = resultsByFile.toMap(),
-            lastRunFileIds = lastRunFileIds.toList(),
-            readingOverrides = readingOverridesSnapshot(),
-        )
+    /** An idle sweep cannot race unpublished engine chunks, patch candidates or exports. */
+    private fun scheduleArtifactCleanup(): Job {
+        return viewModelScope.launch {
+            outputPatchMutex.withLock {
+                sessionMutationMutex.withLock cleanup@{
+                    if (sessionRecoveryBlocked || migratedProcessingArtifacts || queueRunning || queueStarting || activeQueueItem != null) return@cleanup
+                    val saved = currentSessionSnapshot()
+                    if (!writeSessionSnapshot(saved)) return@cleanup
+                    val keepOutputs = saved.outputsByFile.values.flatten().mapTo(mutableSetOf()) { it.file.name }
+                    val keepDetails = saved.resultsByFile.values.flatMap { result ->
+                        result.ambiguousFiles.flatMap { listOf(File(it.dataPath).name, File(it.indexPath).name) }
+                    }.toSet()
+                    val cleaned = withContext(NonCancellable + Dispatchers.IO) {
+                        if (File(sessionFile.path + ".bak").exists() || File(sessionFile.path + ".new").exists()) return@withContext true
+                        val temporary = AppTemporaryFiles.pruneProcessingOutputs(artifactCache.directory)
+                        val outputs = AppTemporaryFiles.pruneSessionArtifacts(sessionOutputDirectory, keepOutputs, false)
+                        val details = AppTemporaryFiles.pruneSessionArtifacts(sessionDetailDirectory, keepDetails, true)
+                        val oldOutputs = AppTemporaryFiles.pruneSessionArtifacts(artifactCache.legacyOutputs, emptySet(), false)
+                        val oldDetails = AppTemporaryFiles.pruneSessionArtifacts(artifactCache.legacyDetails, emptySet(), true)
+                        temporary && outputs && details && oldOutputs && oldDetails
+                    }
+                    if (!cleaned) _state.update { it.copy(message = "部分处理缓存未能回收，将在下次空闲时重试") }
+                }
+            }
+        }
+    }
+
+    private fun cacheArtifactReadable(directory: File, file: File): Boolean = runCatching {
+        !java.nio.file.Files.isSymbolicLink(directory.toPath()) &&
+            !java.nio.file.Files.isSymbolicLink(file.toPath()) &&
+            java.nio.file.Files.isRegularFile(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+            file.canonicalFile.parentFile == directory.canonicalFile
+    }.getOrDefault(false)
+
+    private fun migrateProcessingArtifacts(saved: SessionSnapshot): SessionSnapshot {
+        val results = saved.resultsByFile.mapValues { (_, result) ->
+            result.copy(ambiguousFiles = result.ambiguousFiles.map { summary ->
+                summary.copy(dataPath = artifactCache.copyLegacy(File(summary.dataPath), true).absolutePath,
+                    indexPath = artifactCache.copyLegacy(File(summary.indexPath), true).absolutePath)
+            })
+        }
+        val outputs = saved.outputsByFile.mapValues { (owner, versions) -> versions.map { output ->
+            output.copy(file = artifactCache.copyLegacy(output.file, false), result = results[owner] ?: output.result)
+        } }
+        migratedProcessingArtifacts = true
+        return saved.copy(resultsByFile = results, outputsByFile = outputs, artifactsInCache = true)
+    }
+
+    private fun currentSessionSnapshot(): SessionSnapshot {
+        val current = _state.value
+        val pending = (listOfNotNull(activeQueueItem) + processingQueue.toList())
+            .distinctBy { it.fileId }.filter { item -> current.files.any { it.id == item.fileId && it.status == FileStatus.PENDING } }
+        return SessionSnapshot(current.files.toList(), current.currentFileId,
+            outputsByFile.mapValues { it.value.toList() }, resultsByFile.toMap(),
+            lastRunFileIds.toList(), readingOverridesSnapshot(), pending)
+    }
+
+    private suspend fun persistSession(): Boolean = withContext(NonCancellable + Dispatchers.Main.immediate) {
+        sessionMutationMutex.withLock { writeSessionSnapshot(currentSessionSnapshot()) }
+    }
+
+    private suspend fun writeSessionSnapshot(snapshot: SessionSnapshot): Boolean {
+        if (sessionRecoveryBlocked) {
+            _state.update { it.copy(recoveryBlocked = true, message = "旧记录尚未恢复，已阻止覆盖，请先处理恢复异常") }
+            return false
+        }
         val revision = sessionRevision.incrementAndGet()
         return try {
-            withContext(Dispatchers.IO) {
+            withContext(NonCancellable + Dispatchers.IO) {
                 sessionWriteMutex.withLock {
                     if (revision <= lastWrittenSessionRevision) return@withLock true
-                    if (!sessionDirectory.exists() && !sessionDirectory.mkdirs()) {
-                        throw IllegalStateException("无法创建本地记录目录")
-                    }
+                    if (!sessionDirectory.exists() && !sessionDirectory.mkdirs()) error("无法创建本地记录目录")
                     val atomicFile = AtomicFile(sessionFile)
                     var stream: FileOutputStream? = null
                     try {
+                        sessionWriteInterceptor?.invoke()
                         val bytes = encodeSessionSnapshot(snapshot).toString().toByteArray(Charsets.UTF_8)
-                        val writeStream = atomicFile.startWrite()
-                        stream = writeStream
-                        SpaceCheckingOutputStream(writeStream, sessionDirectory).write(bytes)
-                        writeStream.fd.sync()
-                        atomicFile.finishWrite(writeStream)
+                        val output = atomicFile.startWrite()
+                        stream = output
+                        SpaceCheckingOutputStream(output, sessionDirectory).write(bytes)
+                        output.fd.sync()
+                        atomicFile.finishWrite(output)
                         stream = null
-                        // AtomicFile can log a failed rename without throwing.
-                        if (!sessionFile.readBytes().contentEquals(bytes)) throw IOException("无法确认本地记录已保存")
+                        check(atomicFile.openRead().use { it.readBytes().contentEquals(bytes) }) { "无法确认本地记录已保存" }
                         lastWrittenSessionRevision = revision
+                        sessionWriteCompleted?.invoke()
                         true
                     } catch (error: Throwable) {
                         stream?.let { failed -> runCatching { atomicFile.failWrite(failed) } }
@@ -397,16 +541,16 @@ class MainViewModel(
                     }
                 }
             }
-        } catch (error: CancellationException) {
-            throw error
         } catch (error: Throwable) {
-            _state.update { it.copy(message = "本地处理记录保存失败：${error.message ?: "存储错误"}") }
+            _state.update { it.copy(message = "本地处理记录保存失败：" + (error.message ?: "存储错误")) }
             false
         }
     }
 
     private fun encodeSessionSnapshot(snapshot: SessionSnapshot): JSONObject = JSONObject().apply {
         put("version", SESSION_FORMAT_VERSION)
+        put("artifactStorage", "cache-v1")
+        put("processingQueue", processingQueueJson(snapshot.processingQueue.orEmpty()))
         put("currentFileId", snapshot.currentFileId ?: JSONObject.NULL)
         put("files", JSONArray().apply { snapshot.files.forEach { put(encodeDictFile(it)) } })
         put("resultsByFile", JSONObject().apply {
@@ -478,7 +622,7 @@ class MainViewModel(
         })
     }
 
-    private fun decodeProcessResult(json: JSONObject): ProcessResult {
+    private fun decodeProcessResult(json: JSONObject, detailDirectory: File): ProcessResult {
         val countObject = json.optJSONObject("counts") ?: JSONObject()
         val counts = linkedMapOf<String, Int>()
         countObject.keys().forEach { counts[it] = countObject.optInt(it) }
@@ -493,8 +637,8 @@ class MainViewModel(
                     fileId = item.optString("fileId"),
                     fileName = item.optString("fileName"),
                     count = item.optInt("count"),
-                    dataPath = File(sessionDetailDirectory, dataName).absolutePath,
-                    indexPath = File(sessionDetailDirectory, indexName).absolutePath,
+                    dataPath = File(detailDirectory, dataName).absolutePath,
+                    indexPath = File(detailDirectory, indexName).absolutePath,
                     startIndex = item.optInt("startIndex"),
                     modifiedAt = item.optLong("modifiedAt"),
                 )
@@ -536,9 +680,21 @@ class MainViewModel(
     private fun isSafeSessionId(id: String): Boolean =
         id.isNotBlank() && id.all { it.isLetterOrDigit() || it == '-' }
 
+    fun readingDisplayOverrides(fileId: String): Map<String, String> {
+        val confirmed = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[fileId]?.toMap().orEmpty() }
+        return confirmed + _state.value.readingPreviews[fileId].orEmpty()
+    }
+
     /** All retained ambiguity groups, including earlier processing batches in the current session. */
-    fun reportAmbiguityGroups(): List<AmbiguousFileGroup> =
-        resultsByFile.values.flatMap { it.ambiguityGroups() }
+    fun reportAmbiguityGroups(): List<AmbiguousFileGroup> = resultsByFile.values.flatMap { result ->
+        result.ambiguityGroups().map { group ->
+            if (group.summary != null || group.entries.isEmpty()) group else {
+                val overrides = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[group.fileId]?.toMap().orEmpty() }
+                val align = _state.value.files.firstOrNull { it.id == group.fileId }?.specialFormat?.alignFlypy == true
+                group.copy(entries = group.entries.withReadingOverrides(overrides, alignFlypy = align))
+            }
+        }
+    }
 
     fun selectTab(index: Int) = _state.update {
         it.copy(selectedTab = index, selectionMode = false, selectedFileIds = emptySet())
@@ -618,6 +774,10 @@ class MainViewModel(
     }
 
     fun removeSpecialFormat(id: String) {
+        viewModelScope.launch { sessionMutationMutex.withLock { removeSpecialFormatLocked(id) } }
+    }
+
+    private fun removeSpecialFormatLocked(id: String) {
         val updated = _state.value.specialProfiles.filterNot { it.id == id }
         val queuedItems = processingQueue.map { item ->
             if (item.specialFormat?.id == id) item.copy(specialFormat = null) else item
@@ -893,11 +1053,18 @@ class MainViewModel(
         val encodingSnapshot = importSettings.inputEncoding
         launchBackground("导入词库") {
             sessionRestoreJob.join()
+            if (sessionRecoveryBlocked) {
+                _state.update { it.copy(message = "旧记录尚未恢复，已阻止新导入覆盖；请先处理恢复异常") }
+                return@launchBackground
+            }
+            val importContext = coroutineContext
             val importedArtifacts = mutableListOf<ImportedFile>()
-            var publishedIds = emptySet<String>()
+            var publicationAttempted = false
             var committed = false
             val importFailures = mutableListOf<String>()
+            val optionsForImport = activeQueueItem?.options ?: processingQueue.firstOrNull()?.options ?: processOptions(importSettings)
             try {
+                val queueOptions = freezeQueueOptions(optionsForImport)
                 val imported = withContext(Dispatchers.IO) {
                     val sourceDirectories = sourceTreeUri?.let { treeUri ->
                         uris.mapNotNull { uri ->
@@ -924,8 +1091,9 @@ class MainViewModel(
                             var copied = false
                             try {
                                 resolver.openInputStream(uri)?.use { input ->
+                                    val rawCopy = FileOutputStream(temporary)
                                     BufferedOutputStream(
-                                        SpaceCheckingOutputStream(FileOutputStream(temporary), sessionInputDirectory),
+                                        SpaceCheckingOutputStream(rawCopy, sessionInputDirectory),
                                         64 * 1024,
                                     ).use { out ->
                                         val buffer = ByteArray(64 * 1024)
@@ -935,6 +1103,8 @@ class MainViewModel(
                                             if (read < 0) break
                                             out.write(buffer, 0, read)
                                         }
+                                        out.flush()
+                                        rawCopy.fd.sync()
                                     }
                                 } ?: throw IllegalStateException("文件读取失败")
                                 if (temporary.length() == 0L) throw IllegalStateException("文件为空")
@@ -974,36 +1144,37 @@ class MainViewModel(
                     _state.update { it.copy(message = importFailures.firstOrNull() ?: "没有读到可处理的文件") }
                     return@launchBackground
                 }
-                imported.forEach { inputFiles[it.input.id] = it.input }
-                // Drop a format removed while import I/O was in flight.
-                val currentFormatIds = _state.value.specialProfiles.mapTo(mutableSetOf()) { it.id }
-                val files = imported.map { importedFile ->
-                    importedFile.file.copy(
-                        specialFormat = importedFile.file.specialFormat?.takeIf { it.id in currentFormatIds },
-                    )
+                val shouldStart = withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    sessionMutationMutex.withLock {
+                        importContext.ensureActive()
+                        val currentFormatIds = _state.value.specialProfiles.mapTo(mutableSetOf()) { it.id }
+                        val files = imported.map { it.file.copy(specialFormat = it.file.specialFormat?.takeIf { f -> f.id in currentFormatIds }) }
+                        val newItems = files.map { ProcessingQueueItem(requireNotNull(it.id), files.size == 1, it.specialFormat, queueOptions) }
+                        val prior = currentSessionSnapshot()
+                        val next = prior.copy(files = files + prior.files, currentFileId = files.last().id,
+                            processingQueue = prior.processingQueue.orEmpty() + newItems)
+                        publicationAttempted = true
+                        if (!writeSessionSnapshot(next)) throw IOException("本地记录未能保存，输入副本已保留以保护可能已写入的记录")
+                        // Ownership changes inside the same non-cancellable commit as the snapshot.
+                        committed = true
+                        val start = !queuePaused && !queueRunning && !queueStarting
+                        imported.forEach { inputFiles[it.input.id] = it.input }
+                        processingQueue.addAll(newItems)
+                        queuePaused = !queueRunning
+                        queueDisplayEnabled = true
+                        _state.update { current -> current.copy(files = files + current.files, currentFileId = files.last().id,
+                            selectionMode = false, selectedFileIds = emptySet(),
+                            message = buildString {
+                                append("已导入 ").append(files.size).append(" 个文件")
+                                append(if (start || queueRunning) "，开始排队处理" else "，已追加到待继续队列")
+                                if (importFailures.isNotEmpty()) append("；另有 ").append(importFailures.size).append(" 个未导入：").append(importFailures.first().take(80))
+                            }) }
+                        syncQueueState()
+                        start
+                    }
                 }
-                publishedIds = files.mapNotNull { it.id }.toSet()
-                _state.update { current ->
-                    current.copy(
-                        files = files + current.files,
-                        currentFileId = files.last().id,
-                        selectionMode = false,
-                        selectedFileIds = emptySet(),
-                        processedLines = resultsByFile.values.sumOf { r -> r.totalLines },
-                        processedPinyin = resultsByFile.values.sumOf { r -> r.pinyinAdded },
-                        message = buildString {
-                            append("已导入 ").append(files.size).append(" 个文件，开始排队处理")
-                            if (importFailures.isNotEmpty()) {
-                                append("；另有 ").append(importFailures.size).append(" 个未导入：")
-                                append(importFailures.first().take(80))
-                            }
-                        },
-                    )
-                }
-                if (!persistSession()) throw IllegalStateException("本地记录未能保存，已回滚导入临时文件")
-                committed = true
-                viewModelScope.launch(Dispatchers.Default) { runCatching { engine.prewarm() } }
-                enqueue(files.mapNotNull { it.id }, autoCandidate = files.size == 1, showQueueBlock = true)
+                importContext.ensureActive()
+                if (shouldStart) startProcessing()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
@@ -1011,16 +1182,7 @@ class MainViewModel(
                     else error.message ?: "导入失败，已清除本次临时文件"
                 _state.update { it.copy(message = message) }
             } finally {
-                if (!committed) {
-                    importedArtifacts.forEach { inputFiles.remove(it.input.id) }
-                    _state.update { current ->
-                        val remaining = current.files.filterNot { it.id in publishedIds }
-                        current.copy(
-                            files = remaining,
-                            currentFileId = current.currentFileId?.takeUnless { it in publishedIds }
-                                ?: remaining.firstOrNull { it.id != null }?.id,
-                        )
-                    }
+                if (!committed && !publicationAttempted) {
                     withContext(NonCancellable + Dispatchers.IO) {
                         importedArtifacts.forEach { runCatching { it.input.file.delete() } }
                     }
@@ -1029,67 +1191,85 @@ class MainViewModel(
         }
     }
 
-    fun startProcessing() {
-        if (!sessionRestoreJob.isCompleted) {
-            launchBackground("词库处理") {
-                sessionRestoreJob.join()
-                startProcessing()
-            }
-            return
-        }
-        val current = _state.value
-        if (current.processing || queueRunning) {
-            _state.update { it.copy(message = "正在排队处理，请稍候") }
-            return
-        }
-        val ready = current.files.filter {
-            it.id != null &&
-                it.status == FileStatus.PENDING &&
-                inputFiles.containsKey(it.id)
-        }
-        if (ready.isEmpty()) {
-            _state.update { it.copy(message = "请重新导入词库文件后继续处理") }
-            return
-        }
-        enqueue(
-            ready.mapNotNull { it.id },
-            autoCandidate = false,
-            showQueueBlock = true,
-        )
+    private suspend fun freezeQueueOptions(options: ProcessOptions): ProcessOptions = withContext(Dispatchers.IO) {
+        if (options.auxType != AuxType.OTHER || options.mode == ProcessMode.PINYIN_ONLY || options.mode == ProcessMode.AUX_STRIP) options
+        else if (options.customAuxFingerprint != null) options
+        else options.copy(customAuxFingerprint = CustomAuxTableStore(appContext).fingerprint())
     }
 
-    private fun enqueue(ids: List<String>, autoCandidate: Boolean, showQueueBlock: Boolean) {
-        val queued = processingQueue.mapTo(mutableSetOf(activeFileId)) { it.fileId }
-        val eligible = ids.filter { id -> id in inputFiles && queued.add(id) }
-        if (eligible.isEmpty()) return
-        val currentFormatIds = _state.value.specialProfiles.mapTo(mutableSetOf()) { it.id }
-        eligible.forEach { id ->
-            val formatSnapshot = _state.value.files.firstOrNull { it.id == id }?.specialFormat
-                ?.takeIf { it.id in currentFormatIds }
-            processingQueue.addLast(QueueItem(id, autoCandidate, formatSnapshot))
+    fun startProcessing() {
+        if (queueStarting || queueRunning || sessionRecoveryBlocked) return
+        if (readingEditQueueRunning || queuedReadingEdits.isNotEmpty()) {
+            _state.update { it.copy(message = "多音字替换尚未完成，请稍后继续处理") }
+            return
         }
-        if (showQueueBlock) queueDisplayEnabled = true
+        queueStarting = true
         syncQueueState()
-        if (!queueRunning) {
-            cancelRequested = false
-            queueRunning = true
-            launchQueue()
+        viewModelScope.launch {
+            val activeContext = coroutineContext
+            try {
+                sessionRestoreJob.join()
+                if (sessionRecoveryBlocked) return@launch
+                // Freeze options while holding the same mutation lock used by imports.
+                // Imports arriving during the fingerprint read wait for this snapshot;
+                // their later append cannot be overwritten by a stale frozen list.
+                val started = withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    sessionMutationMutex.withLock {
+                        activeContext.ensureActive()
+                        if (queueRunning || sessionRecoveryBlocked) return@withLock false
+                        if (processingQueue.isEmpty()) {
+                            _state.value.files.filter { it.status == FileStatus.PENDING && it.id in inputFiles }
+                                .forEach { file -> processingQueue.addLast(ProcessingQueueItem(requireNotNull(file.id), specialFormat = file.specialFormat)) }
+                        }
+                        if (processingQueue.isEmpty()) {
+                            _state.update { it.copy(message = "没有可继续的词库，请重新导入") }
+                            return@withLock false
+                        }
+                        val frozen = processingQueue.map { item ->
+                            item.copy(options = freezeQueueOptions(item.options ?: processOptions(_state.value)))
+                        }
+                        activeContext.ensureActive()
+                        val valid = frozen.filter { item ->
+                            _state.value.files.any { it.id == item.fileId && it.status == FileStatus.PENDING } &&
+                                inputFiles[item.fileId]?.file?.isFile == true
+                        }
+                        if (!writeSessionSnapshot(currentSessionSnapshot().copy(processingQueue = valid))) return@withLock false
+                        processingQueue.clear()
+                        processingQueue.addAll(valid)
+                        queuePaused = false
+                        if (valid.isNotEmpty()) { cancelRequested = false; queueRunning = true }
+                        valid.isNotEmpty()
+                    }
+                }
+                if (started) {
+                    cancelRequested = false
+                    queueRunning = true
+                    launchQueue()
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                queuePaused = true
+                _state.update { it.copy(message = error.message ?: "无法继续处理") }
+            } finally {
+                queueStarting = false
+                if (!queueRunning && processingQueue.isNotEmpty()) queuePaused = true
+                syncQueueState()
+            }
         }
     }
 
     private fun launchQueue() {
         processingJob = launchBackground("词库处理", onStop = {
-            // System timeout is not the destructive user-cancel action: keep imported inputs.
             cancelRequested = true
-            processingQueue.clear()
-            queueDisplayEnabled = false
+            queuePaused = true
+            autoExportPayload = null
             syncQueueState()
-            _state.update { it.copy(message = "后台处理已停止，未完成词库可返回前台后重新开始") }
+            _state.update { it.copy(autoExportPending = false, message = "后台处理已停止，请在首页队列菜单中继续处理") }
         }) { drainQueue() }
         if (processingJob == null) {
             queueRunning = false
-            processingQueue.clear()
-            queueDisplayEnabled = false
+            queuePaused = true
             syncQueueState()
         }
     }
@@ -1100,7 +1280,7 @@ class MainViewModel(
             val queue = buildList {
                 activeFileId?.let { id ->
                     filesById[id]?.let { file ->
-                        add(QueueFile(file.id ?: id, file.name, processing = true))
+                        add(QueueFile(file.id ?: id, file.name, processing = !queuePaused))
                     }
                 }
                 processingQueue.forEach { item ->
@@ -1111,24 +1291,33 @@ class MainViewModel(
             }
             current.copy(
                 queueFiles = queue,
-                showQueue = queueDisplayEnabled && queue.isNotEmpty(),
+                showQueue = queue.isNotEmpty(),
+                queuePaused = queuePaused,
+                canContinueQueue = queue.isNotEmpty() && !queueRunning && !queueStarting && !sessionRecoveryBlocked,
             )
         }
     }
 
     fun cancelProcessing() {
-        if (!_state.value.processing && processingQueue.isEmpty()) return
+        if (sessionRecoveryBlocked) return
+        viewModelScope.launch { sessionMutationMutex.withLock { cancelProcessingLocked() } }
+    }
+
+    private fun cancelProcessingLocked() {
+        if (!_state.value.processing && processingQueue.isEmpty() && activeQueueItem == null) return
         val cancelledAt = System.currentTimeMillis()
         cancelRequested = true
+        queuePaused = false
+        queueStarting = false
+        activeQueueItem = null
         val cancelledIds = linkedSetOf<String>().apply {
-            activeFileId?.let(::add)
-            processingQueue.forEach { add(it.fileId) }
+            activeFileId?.let { id -> if (_state.value.files.any { it.id == id && it.status == FileStatus.PENDING }) add(id) }
+            processingQueue.forEach { item -> if (_state.value.files.any { it.id == item.fileId && it.status == FileStatus.PENDING }) add(item.fileId) }
         }
         processingQueue.clear()
         queueDisplayEnabled = false
         val cancelledJob = processingJob
         cancelledJob?.cancel()
-        processingJob = null
         autoExportPayload = null
         val cancelledArtifacts = mutableListOf<File>()
         cancelledIds.forEach { id ->
@@ -1179,12 +1368,12 @@ class MainViewModel(
                     }.all { it }
                 }
                 if (!cleaned) _state.update { it.copy(message = "已取消处理；部分临时缓存未能清理，将在下次启动重试") }
+                scheduleArtifactCleanup()
             }
         }
     }
 
     private suspend fun drainQueue() {
-        val options = processOptions(_state.value)
         autoExportPayload = null
         val processedIds = mutableListOf<String>()
         lastRunFileIds.clear()
@@ -1207,12 +1396,13 @@ class MainViewModel(
 
         try {
             while (processingQueue.isNotEmpty()) {
-                if (cancelRequested) break
+                if (cancelRequested || queuePaused) break
                 val item = processingQueue.removeFirst()
                 val snapshot = _state.value
                 val file = snapshot.files.firstOrNull { it.id == item.fileId } ?: continue
                 val input = inputFiles[item.fileId] ?: continue
-                // 本轮统一取全局列；仅配置了辅助码分隔符的非小鹤格式跟随全局处理方式。
+                activeQueueItem = item
+                val options = item.options ?: processOptions(snapshot)
                 val itemOptions = item.specialFormat?.let { format ->
                     val effectiveFormat = format.copy(wordColumn = options.wordColumn, codeColumn = options.pinyinColumn)
                     options.copy(
@@ -1235,12 +1425,13 @@ class MainViewModel(
                 val stagedDurableFiles = mutableListOf<File>()
                 var processOutcome: ProcessOutcome? = null
                 var committedOutput = false
+                var preserveArtifacts = false
                 var disposableInput: File? = null
                 val itemJob = Job(coroutineContext.job)
                 activeItemJob = itemJob
                 try {
                     val durableOutputs = withContext(itemJob) {
-                        val outcome = engine.process(input, itemOptions) { fraction ->
+                        val outcome = processor.process(input, itemOptions) { fraction ->
                             if (itemJob.isActive) {
                                 val itemFraction = fraction.coerceIn(0f, 1f)
                                 val now = SystemClock.elapsedRealtime()
@@ -1262,7 +1453,7 @@ class MainViewModel(
                             }
                             outcome.outputs.mapIndexed { index, output ->
                                 coroutineContext.ensureActive()
-                                val durable = File(sessionOutputDirectory, item.fileId + "-" + index + ".bin")
+                                val durable = File(sessionOutputDirectory, item.fileId + "-" + index + "-v0-" + UUID.randomUUID() + ".bin")
                                 stagedDurableFiles.add(durable)
                                 if (!output.file.renameTo(durable)) {
                                     output.file.inputStream().use { source ->
@@ -1291,63 +1482,79 @@ class MainViewModel(
                         ProcessMode.PINYIN_AND_AUX -> FileStatus.PINYIN_AUX_DONE
                         ProcessMode.AUX_ONLY -> FileStatus.AUX_DONE
                     }
-                    // No suspension between checking eligibility and publishing metadata.
-                    clearReadingOverrides(item.fileId)
-                    outputsByFile[item.fileId] = durableOutputs
-                    resultsByFile[item.fileId] = result
-                    processedIds.add(item.fileId)
-                    lastRunFileIds = processedIds.toMutableList()
-                    val partial = mergeResults(
-                        processedIds.mapNotNull { resultsByFile[it] },
-                        processedIds.flatMap { outputsByFile[it].orEmpty() },
-                    )
-                    _state.update { current ->
-                        current.copy(
-                            files = current.files.map {
-                                if (it.id == item.fileId) it.copy(status = status, hasOutput = true,
-                                    specialFormat = itemOptions.specialFormat,
-                                    processedAt = System.currentTimeMillis(),
-                                    meta = formatSize(it.sizeBytes) + " · 已处理") else it
-                            },
-                            result = partial,
-                            hasResult = true,
-                            processedLines = resultsByFile.values.sumOf { it.totalLines },
-                            processedPinyin = resultsByFile.values.sumOf { it.pinyinAdded },
-                        )
-                    }
-                    committedOutput = true
-                    if (item.autoCandidate && durableOutputs.size == 1 && result.ambiguousCount == 0) {
-                        automaticExportId = item.fileId
-                    }
-                    if (persistSession()) {
-                        disposableInput = inputFiles.remove(item.fileId)?.file
+                    withContext(NonCancellable + Dispatchers.Main.immediate) {
+                        sessionMutationMutex.withLock {
+                            if (!itemJob.isActive || cancelRequested || queuePaused || !isTrackedFile(item.fileId)) return@withLock
+                            val prior = currentSessionSnapshot()
+                            val finishedFile = requireNotNull(_state.value.files.firstOrNull { it.id == item.fileId }).copy(
+                                status = status, hasOutput = true, specialFormat = itemOptions.specialFormat,
+                                processedAt = System.currentTimeMillis(), meta = formatSize(file.sizeBytes) + " · 已处理")
+                            val newResults = prior.resultsByFile + (item.fileId to result)
+                            val newOutputs = prior.outputsByFile + (item.fileId to durableOutputs)
+                            val newRunIds = processedIds + item.fileId
+                            val next = prior.copy(files = prior.files.map { if (it.id == item.fileId) finishedFile else it },
+                                resultsByFile = newResults, outputsByFile = newOutputs, lastRunFileIds = newRunIds,
+                                readingOverrides = prior.readingOverrides.filterKeys { it != item.fileId && !it.startsWith(item.fileId + "/") },
+                                processingQueue = prior.processingQueue.orEmpty().filterNot { it.fileId == item.fileId })
+                            // If publication is uncertain, keep every file until a later valid recovery sweep.
+                            preserveArtifacts = true
+                            if (!writeSessionSnapshot(next)) {
+                                queuePaused = true
+                                automaticExportId = null
+                                _state.update { it.copy(message = "结果尚未保存，输入和候选结果已保留；请修复存储后继续处理") }
+                                return@withLock
+                            }
+                            committedOutput = true
+                            activeQueueItem = null
+                            clearReadingOverrides(item.fileId)
+                            outputsByFile[item.fileId] = durableOutputs
+                            resultsByFile[item.fileId] = result
+                            processedIds.add(item.fileId)
+                            lastRunFileIds = newRunIds.toMutableList()
+                            val partial = mergeResults(newRunIds.mapNotNull { newResults[it] }, newRunIds.flatMap { newOutputs[it].orEmpty() })
+                            _state.update { current -> current.copy(files = current.files.map { if (it.id == item.fileId) finishedFile else it },
+                                result = partial, hasResult = true,
+                                processedLines = resultsByFile.values.sumOf { it.totalLines },
+                                processedPinyin = resultsByFile.values.sumOf { it.pinyinAdded }) }
+                            if (item.autoCandidate && durableOutputs.size == 1 && result.ambiguousCount == 0) automaticExportId = item.fileId
+                            disposableInput = inputFiles.remove(item.fileId)?.file
+                        }
                     }
                 } catch (e: CancellationException) {
                     // Deleting the active item does not restart the queue with new options.
                     if (!coroutineContext.isActive || cancelRequested || isTrackedFile(item.fileId)) throw e
                 } catch (e: Exception) {
                     if (!cancelRequested && isTrackedFile(item.fileId) && !committedOutput) {
-                        failures[item.fileId] = file.name
-                        outputsByFile.remove(item.fileId)
-                        resultsByFile.remove(item.fileId)
-                        lastRunFileIds.remove(item.fileId)
-                        updateFile(item.fileId) {
-                            it.copy(
-                                status = FileStatus.FAILED,
-                                hasOutput = false,
-                                specialFormat = it.specialFormat?.takeIf { format ->
-                                    _state.value.specialProfiles.any { profile -> profile.id == format.id }
-                                },
-                                meta = formatSize(it.sizeBytes) + " · " + processingFailureDescription(e.message),
-                            )
+                        if (e.message == CUSTOM_AUX_CHANGED_MESSAGE || e.message == MISSING_CUSTOM_AUX_TABLE_MESSAGE) {
+                            queuePaused = true
+                            _state.update { it.copy(message = e.message) }
+                        } else withContext(NonCancellable + Dispatchers.Main.immediate) {
+                            sessionMutationMutex.withLock {
+                                if (!isTrackedFile(item.fileId) || cancelRequested) return@withLock
+                                val failedFile = requireNotNull(_state.value.files.firstOrNull { it.id == item.fileId }).copy(
+                                    status = FileStatus.FAILED, hasOutput = false,
+                                    specialFormat = item.specialFormat?.takeIf { format -> _state.value.specialProfiles.any { it.id == format.id } },
+                                    meta = formatSize(file.sizeBytes) + " · " + processingFailureDescription(e.message))
+                                val prior = currentSessionSnapshot()
+                                val next = prior.copy(files = prior.files.map { if (it.id == item.fileId) failedFile else it },
+                                    outputsByFile = prior.outputsByFile - item.fileId, resultsByFile = prior.resultsByFile - item.fileId,
+                                    lastRunFileIds = prior.lastRunFileIds - item.fileId,
+                                    processingQueue = prior.processingQueue.orEmpty().filterNot { it.fileId == item.fileId })
+                                if (writeSessionSnapshot(next)) {
+                                    activeQueueItem = null
+                                    failures[item.fileId] = file.name
+                                    outputsByFile.remove(item.fileId); resultsByFile.remove(item.fileId); lastRunFileIds.remove(item.fileId)
+                                    updateFile(item.fileId) { failedFile }
+                                    disposableInput = inputFiles.remove(item.fileId)?.file
+                                } else queuePaused = true
+                            }
                         }
-                        if (persistSession()) disposableInput = inputFiles.remove(item.fileId)?.file
                     }
                 } finally {
                     itemJob.complete()
                     // Ownership stays here until publication, including cancelled dispatcher returns.
                     processOutcome?.outputs?.forEach { output -> runCatching { output.file.delete() } }
-                    if (!committedOutput) {
+                    if (!committedOutput && !preserveArtifacts) {
                         processOutcome?.result?.ambiguousFiles?.forEach { summary ->
                             runCatching { File(summary.dataPath).delete() }
                             runCatching { File(summary.indexPath).delete() }
@@ -1364,13 +1571,19 @@ class MainViewModel(
                             }
                         }
                     }
+                    if (_state.value.files.any { it.id == item.fileId && it.status == FileStatus.PENDING } &&
+                        item.fileId in inputFiles && processingQueue.none { it.fileId == item.fileId }) {
+                        processingQueue.addFirst(item)
+                        queuePaused = true
+                    }
+                    activeQueueItem = null
                     activeItemJob = null
                     activeFileId = null
                     syncQueueState()
                 }
                 _state.update { it.copy(progress = 1f) }
             }
-            if (cancelRequested) {
+            if (cancelRequested || queuePaused) {
                 return
             }
 
@@ -1422,14 +1635,17 @@ class MainViewModel(
             queueRunning = false
             processingJob = null
             activeFileId = null
+            activeQueueItem = null
+            if (!coroutineContext.isActive && processingQueue.isNotEmpty()) queuePaused = true
             _state.update { if (it.processing) it.copy(processing = false, processingFile = null) else it }
             if (processingQueue.isEmpty()) queueDisplayEnabled = false
             syncQueueState()
             cancelRequested = false
-            if (processingQueue.isNotEmpty()) {
+            if (processingQueue.isNotEmpty() && !queuePaused) {
                 queueRunning = true
                 launchQueue()
             }
+            scheduleArtifactCleanup()
         }
     }
 
@@ -1490,9 +1706,17 @@ class MainViewModel(
     private fun isTrackedFile(id: String): Boolean = _state.value.files.any { it.id == id }
 
     fun deleteSelected() {
+        if (sessionRecoveryBlocked) return
+        viewModelScope.launch { outputPatchMutex.withLock { sessionMutationMutex.withLock { deleteSelectedLocked() } } }
+    }
+
+    private fun deleteSelectedLocked() {
         val ids = _state.value.selectedFileIds
         if (ids.isEmpty()) return
         val deletedArtifacts = mutableListOf<File>()
+        fun detailOwner(fileId: String): String = parseZipDetailTarget(fileId)?.ownerFileId ?: fileId
+        queuedReadingEdits.removeAll { detailOwner(it.fileId) in ids }
+        latestReadingEditTokens.keys.removeAll { key -> detailOwner(key.substringBefore('|')) in ids }
         val activeWasDeleted = activeFileId?.let { it in ids } == true
         processingQueue.removeAll { it.fileId in ids }
         ids.forEach { id ->
@@ -1523,9 +1747,12 @@ class MainViewModel(
         }
         val hasResult = remainingIds.isNotEmpty()
         _state.update { current ->
+            val previews = current.readingPreviews.filterKeys { detailOwner(it) !in ids }
             val remaining = current.files.filterNot { it.id in ids }
             current.copy(
                 files = remaining,
+                readingPreviews = previews,
+                readingEditRevision = current.readingEditRevision + 1,
                 currentFileId = current.currentFileId?.takeIf { it !in ids }
                     ?: remaining.firstOrNull { it.id != null }?.id,
                 selectionMode = false,
@@ -1539,7 +1766,10 @@ class MainViewModel(
         }
         syncQueueState()
         viewModelScope.launch {
-            if (persistSession()) withContext(Dispatchers.IO) { deletedArtifacts.distinct().forEach { it.delete() } }
+            if (persistSession()) {
+                withContext(Dispatchers.IO) { deletedArtifacts.distinct().forEach { it.delete() } }
+                scheduleArtifactCleanup()
+            }
         }
     }
 
@@ -1974,37 +2204,150 @@ class MainViewModel(
         owner: String, detailId: String, line: Int, syllableIndex: Int, reading: String,
         previous: ProcessOutput, outputIndex: Int, candidate: File, revision: Long,
     ): Boolean = withContext(Dispatchers.Main.immediate) {
-        val priorOutputs = outputsByFile[owner] ?: return@withContext false
-        if (!isTrackedFile(owner) || priorOutputs.getOrNull(outputIndex) !== previous) return@withContext false
-        val oldFile = _state.value.files.firstOrNull { it.id == owner } ?: return@withContext false
-        val newFile = oldFile.copy(polyphonicHandled = true, hasOutput = true,
-            processedAt = if (oldFile.processedAt > 0L) oldFile.processedAt else System.currentTimeMillis(),
-            meta = formatSize(oldFile.sizeBytes) + " · 已处理")
-        val oldOverrides = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[detailId]?.toMap() }
-        val edited = priorOutputs.toMutableList().also { it[outputIndex] =
-            previous.copy(file = candidate, sizeBytes = candidate.length(), revision = revision, receipt = null) }
-        outputsByFile[owner] = edited
-        synchronized(ambiguousReadingOverrides) {
-            ambiguousReadingOverrides.getOrPut(detailId) { linkedMapOf() }["$line:$syllableIndex"] = reading
-        }
-        _state.update { state -> state.copy(files = state.files.map { if (it.id == owner) newFile else it }) }
-        if (!persistSession()) {
-            if (outputsByFile[owner] === edited) {
-                outputsByFile[owner] = priorOutputs
-                synchronized(ambiguousReadingOverrides) {
-                    if (oldOverrides == null) ambiguousReadingOverrides.remove(detailId)
-                    else ambiguousReadingOverrides[detailId] = LinkedHashMap(oldOverrides)
+        sessionMutationMutex.withLock {
+            val priorOutputs = outputsByFile[owner] ?: return@withLock false
+            if (!isTrackedFile(owner) || priorOutputs.getOrNull(outputIndex) !== previous) return@withLock false
+            val oldFile = _state.value.files.firstOrNull { it.id == owner } ?: return@withLock false
+            val newFile = oldFile.copy(polyphonicHandled = true, hasOutput = true,
+                processedAt = if (oldFile.processedAt > 0L) oldFile.processedAt else System.currentTimeMillis(),
+                meta = formatSize(oldFile.sizeBytes) + " · 已处理")
+            val edited = priorOutputs.toMutableList().also { it[outputIndex] =
+                previous.copy(file = candidate, sizeBytes = candidate.length(), revision = revision, receipt = null) }
+            val prior = currentSessionSnapshot()
+            val overrides = prior.readingOverrides[detailId].orEmpty() + ("$line:$syllableIndex" to reading)
+            val next = prior.copy(files = prior.files.map { if (it.id == owner) newFile else it },
+                outputsByFile = prior.outputsByFile + (owner to edited),
+                readingOverrides = prior.readingOverrides + (detailId to overrides))
+            if (!writeSessionSnapshot(next)) return@withLock false
+            outputsByFile[owner] = edited
+            synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[detailId] = LinkedHashMap(overrides) }
+            _state.update { state -> state.copy(files = state.files.map { if (it.id == owner) newFile else it },
+                readingEditRevision = state.readingEditRevision + 1) }
+            withContext(Dispatchers.IO) {
+                if (previous.file != candidate && OutputReceiptAccess.isManagedOutput(sessionOutputDirectory, previous)) {
+                    runCatching { previous.file.delete() }
                 }
-                _state.update { state -> state.copy(files = state.files.map { if (it === newFile) oldFile else it }) }
             }
-            return@withContext false
+            true
         }
-        withContext(Dispatchers.IO) {
-            if (previous.file != candidate && OutputReceiptAccess.isManagedOutput(sessionOutputDirectory, previous)) {
-                runCatching { previous.file.delete() }
+    }
+
+    /** Row/page lifetimes do not own writes; each tap enters this ViewModel FIFO immediately. */
+    fun enqueueAmbiguousReading(
+        fileId: String, line: Int, syllableIndex: Int, reading: String,
+        replacementValue: String? = null, expectedValue: String? = null, expectedWord: String? = null,
+        toneChange: Boolean = false,
+    ) {
+        @Suppress("UNUSED_VARIABLE") val capturedExpected = expectedValue
+        val owner = parseZipDetailTarget(fileId)?.ownerFileId ?: fileId
+        if (sessionRecoveryBlocked || _state.value.processing || line < 1 || syllableIndex < 0 || reading.isBlank() ||
+            !isTrackedFile(owner) || outputsByFile[owner].isNullOrEmpty()) {
+            _state.update { it.copy(message = if (sessionRecoveryBlocked) "本地记录恢复失败，读音替换已暂停" else "当前状态无法替换读音") }
+            return
+        }
+        readingEditSequence = Math.addExact(readingEditSequence, 1L)
+        val token = "$readingEditSequence-${UUID.randomUUID()}"
+        val edit = QueuedReadingEdit(token, fileId, line, syllableIndex, reading, toneChange, expectedWord, replacementValue)
+        val identity = "${edit.fileId}|${edit.line}:${edit.index}"
+        latestReadingEditTokens[identity] = token
+        queuedReadingEdits.addLast(edit)
+        _state.update { current ->
+            val previews = current.readingPreviews.toMutableMap()
+            previews[fileId] = previews[fileId].orEmpty() + ("$line:$syllableIndex" to reading)
+            current.copy(readingPreviews = previews, message = "读音替换请求已排队")
+        }
+        if (!readingEditQueueRunning) {
+            readingEditQueueRunning = true
+            viewModelScope.launch { drainReadingEditQueue() }
+        }
+    }
+
+    private suspend fun drainReadingEditQueue() {
+        try {
+            while (queuedReadingEdits.isNotEmpty()) {
+                val edit = queuedReadingEdits.removeFirst()
+                val identity = "${edit.fileId}|${edit.line}:${edit.index}"
+                if (latestReadingEditTokens[identity] != edit.token) continue
+                try {
+                    if (_state.value.processing) throw ProcessingException("词库正在处理中，读音替换尚未执行")
+                    val (entry, format) = currentAmbiguousEntry(edit)
+                        ?: throw ProcessingException("多音字明细已变化，请重新打开详情后重试")
+                    val reading = entry.readings.firstOrNull { it.index == edit.index }
+                        ?: throw ProcessingException("原行已没有可替换读音")
+                    val selected = edit.reading
+                    val expected = expectedReadingValue(entry, reading, format)
+                    if (edit.toneChange) {
+                        val value = edit.replacementValue?.takeIf { it.isNotBlank() }
+                            ?: throw ProcessingException("声调替换目标无效")
+                        if (format?.alignFlypy == true || value != neutralTonePinyin(value) || value == expected) {
+                            throw ProcessingException("声调替换目标与当前读音不匹配")
+                        }
+                    } else if (selected != reading.used && selected !in reading.others) {
+                        throw ProcessingException("该读音不再是当前明细的有效选项")
+                    }
+                    val replacement = if (edit.toneChange) requireNotNull(edit.replacementValue)
+                        else reading.replacementValues[selected] ?: selected
+                    val ok = replaceAmbiguousReading(
+                        fileId = edit.fileId, line = edit.line, syllableIndex = edit.index,
+                        reading = if (edit.toneChange) replacement else selected,
+                        replacementValue = replacement, expectedValue = expected,
+                        expectedWord = entry.word, toneChange = edit.toneChange,
+                    )
+                    if (!ok) _state.update { it.copy(message = "读音替换未保存，已恢复实际读音") }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    _state.update { it.copy(message = error.message ?: "读音替换失败，已恢复实际读音") }
+                } finally {
+                    _state.update { current ->
+                        val previews = current.readingPreviews.toMutableMap()
+                        if (latestReadingEditTokens[identity] == edit.token) {
+                            latestReadingEditTokens.remove(identity)
+                            val entries = previews[edit.fileId].orEmpty() - "${edit.line}:${edit.index}"
+                            if (entries.isEmpty()) previews.remove(edit.fileId) else previews[edit.fileId] = entries
+                        }
+                        current.copy(readingPreviews = previews, readingEditRevision = current.readingEditRevision + 1)
+                    }
+                }
             }
+        } finally {
+            readingEditQueueRunning = false
+            if (queuedReadingEdits.isNotEmpty() && !sessionRecoveryBlocked) {
+                readingEditQueueRunning = true
+                viewModelScope.launch { drainReadingEditQueue() }
+            }
+            scheduleArtifactCleanup()
         }
-        true
+    }
+
+    private suspend fun currentAmbiguousEntry(edit: QueuedReadingEdit): Pair<AmbiguousEntry, SpecialDictionaryFormat?>? {
+        val source = withContext(Dispatchers.Main.immediate) {
+            val owner = parseZipDetailTarget(edit.fileId)?.ownerFileId ?: edit.fileId
+            val result = resultsByFile[owner] ?: return@withContext null
+            val summary = result.ambiguousFiles.firstOrNull { it.fileId == edit.fileId }
+            val fallback = if (summary == null) result.ambiguousLines.firstOrNull { it.fileId == edit.fileId && it.line == edit.line } else null
+            val overrides = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[edit.fileId]?.toMap().orEmpty() }
+            val format = _state.value.files.firstOrNull { it.id == owner }?.specialFormat
+            Triple(summary, fallback, overrides to format)
+        } ?: return null
+        val raw = withContext(Dispatchers.IO) {
+            val summary = source.first ?: return@withContext source.second
+            val active = coroutineContext
+            val word = edit.expectedWord ?: return@withContext null
+            AmbiguousDetailReader.findEntry(summary, edit.line, word) { active.ensureActive() }
+        } ?: return null
+        if (edit.expectedWord != null && raw.word != edit.expectedWord) return null
+        val format = source.third.second
+        return listOf(raw).withReadingOverrides(source.third.first, alignFlypy = format?.alignFlypy == true).single() to format
+    }
+
+    private fun expectedReadingValue(entry: AmbiguousEntry, reading: AmbiguousReading, format: SpecialDictionaryFormat?): String {
+        if (format?.alignFlypy == true) return reading.replacementValues[reading.used] ?: reading.used
+        reading.replacementValues[reading.used]?.let { return it }
+        val token = Regex("""[^\s'’]+""").findAll(entry.pinyin).map { it.value }.elementAtOrNull(reading.index)
+            ?: return reading.used
+        val separator = format?.auxiliarySeparator ?: _state.value.auxSeparator
+        return if (separator.isEmpty()) token else token.substringBefore(separator)
     }
 
     suspend fun replaceAmbiguousReading(

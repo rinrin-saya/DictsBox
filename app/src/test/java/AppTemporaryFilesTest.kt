@@ -77,4 +77,54 @@ class AppTemporaryFilesTest {
         assertFalse(interrupted.exists())
         assertTrue(unrelated.exists())
     }
+    @Test fun persistentSweepKeepsReferencedRevisionsAndOnlyRemovesOwnedDirectFiles() {
+        val outputs = temporary.newFolder()
+        val keep = File(outputs, "owner-0-v2-uuid.bin").apply { writeText("keep") }
+        val orphan = File(outputs, "other-0.bin").apply { writeText("remove") }
+        val pending = File(outputs, "other-0-v1-uuid.bin.new").apply { writeText("partial") }
+        val note = File(outputs, "notes.bin").apply { writeText("keep user") }
+        val nested = File(outputs, "nested").apply { mkdir() }
+        val child = File(nested, "other-0.bin").apply { writeText("keep nested") }
+        assertTrue(AppTemporaryFiles.pruneSessionArtifacts(outputs, setOf(keep.name), details = false))
+        assertTrue(keep.exists()); assertTrue(note.exists()); assertTrue(child.exists())
+        assertFalse(orphan.exists()); assertFalse(pending.exists())
+        val details = temporary.newFolder()
+        val data = File(details, "dict-details-123.jsonl").apply { writeText("keep") }
+        val index = File(details, "dict-details-456.idx").apply { writeText("remove") }
+        assertTrue(AppTemporaryFiles.pruneSessionArtifacts(details, setOf(data.name), details = true))
+        assertTrue(data.exists()); assertFalse(index.exists())
+    }
+
+    @Test fun persistentSweepRefusesSymlinkRootsAndLeavesOutsideTargetsAlone() {
+        val outputs = temporary.newFolder()
+        val outside = temporary.newFile().apply { writeText("outside") }
+        val link = File(outputs, "other-0.bin")
+        Files.createSymbolicLink(link.toPath(), outside.toPath())
+        assertFalse(AppTemporaryFiles.pruneSessionArtifacts(outputs, emptySet(), details = false))
+        assertEquals("outside", outside.readText())
+        val alias = File(temporary.root, "output-alias")
+        Files.createSymbolicLink(alias.toPath(), outputs.toPath())
+        assertFalse(AppTemporaryFiles.pruneSessionArtifacts(alias, emptySet(), details = false))
+    }
+
+    @Test fun sweepCoversInterruptedZipMigrationAndExportTemporaries() {
+        val outputs = temporary.newFolder()
+        val stale = listOf("dict-zip-entry-123.tmp", "dict-zip-patch-456.tmp", "owner-0.bin.migrate-uuid.tmp")
+            .map { File(outputs, it).apply { writeText("temporary") } }
+        val referenced = File(outputs, "owner-0-v2-uuid.bin").apply { writeText("current") }
+        val unrelated = File(outputs, "manual.tmp").apply { writeText("user") }
+        assertTrue(AppTemporaryFiles.pruneSessionArtifacts(outputs, setOf(referenced.name), details = false))
+        assertTrue(stale.none { it.exists() })
+        assertTrue(referenced.exists()); assertTrue(unrelated.exists())
+        val details = temporary.newFolder()
+        val migrating = File(details, "dict-details-123.jsonl.migrate-uuid.tmp").apply { writeText("partial") }
+        val keep = File(details, "dict-details-456.jsonl").apply { writeText("live") }
+        assertTrue(AppTemporaryFiles.pruneSessionArtifacts(details, setOf(keep.name), details = true))
+        assertFalse(migrating.exists()); assertTrue(keep.exists())
+        val cache = temporary.newFolder()
+        val exported = File(cache, "dict-export-123.tmp").apply { writeText("export partial") }
+        assertTrue(AppTemporaryFiles.pruneProcessingOutputs(cache))
+        assertFalse(exported.exists())
+    }
+
 }

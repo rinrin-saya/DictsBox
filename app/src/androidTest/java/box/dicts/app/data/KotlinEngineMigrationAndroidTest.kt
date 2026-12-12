@@ -168,7 +168,8 @@ class KotlinEngineMigrationAndroidTest {
         } finally { remove(output); native.close(); legacy.close(); source.delete(); archive.delete() }
     }
 
-    private fun cacheOutputs(): Set<String> = context.cacheDir.listFiles().orEmpty()
+    private fun cacheOutputs(): Set<String> = listOf(context.cacheDir, ProcessingArtifactCache(context).directory)
+        .flatMap { it.listFiles().orEmpty().toList() }
         .filter { it.name.startsWith("dict-out-") }.map { it.absolutePath }.toSet()
 
     @Test fun parallelChunksPreserveLegacyOutputReportsDetailsAndZipOrder() = runBlocking {

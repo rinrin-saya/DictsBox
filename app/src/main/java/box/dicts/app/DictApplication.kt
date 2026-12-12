@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import box.dicts.app.data.ForegroundTasks
 import box.dicts.app.data.AppTemporaryFiles
+import box.dicts.app.data.ProcessingArtifactCache
 
 /** Retain live tasks/results across Activity finish; process death never replays writes/uploads. */
 class DictApplication : Application(), ViewModelStoreOwner {
@@ -15,7 +16,9 @@ class DictApplication : Application(), ViewModelStoreOwner {
     override fun onCreate() {
         super.onCreate()
         // No workers exist yet; remove only stale, unowned engine outputs.
-        if (!AppTemporaryFiles.pruneProcessingOutputs(cacheDir)) {
+        val legacyTemporaryFiles = AppTemporaryFiles.pruneProcessingOutputs(cacheDir)
+        val temporaryFiles = AppTemporaryFiles.pruneProcessingOutputs(ProcessingArtifactCache(this).directory)
+        if (!legacyTemporaryFiles || !temporaryFiles) {
             android.util.Log.w("DictsBox", "部分词库临时缓存未能清理，将在下次启动重试")
         }
     }

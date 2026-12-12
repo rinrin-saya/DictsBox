@@ -91,15 +91,17 @@ fun HomeScreen(
     var queueMenuExpandedSnapshot by remember { mutableStateOf(false) }
     val queueMenuAnchor = rememberGlassPopupAnchor()
     val queueMenuInteraction = remember { MutableInteractionSource() }
-    val showQueueBlock = state.showQueue && state.queueFiles.isNotEmpty()
+    val showQueueBlock = state.queueFiles.isNotEmpty()
     LaunchedEffect(state.selectedTab, showQueueBlock) {
         if (state.selectedTab != 0 || !showQueueBlock) queueMenuOpen = false
     }
-    val queueMenuEntries = remember(state.queueFiles.size, queueMenuExpandedSnapshot, onCancel) {
+    val queueMenuEntries = remember(state.queueFiles.size, queueMenuExpandedSnapshot, state.canContinueQueue, onStart, onCancel) {
         listOf(
             homeQueueMenuEntry(
                 queueSize = state.queueFiles.size,
                 showAll = queueMenuExpandedSnapshot,
+                canContinue = state.canContinueQueue,
+                onContinue = onStart,
                 onShowAllChange = {
                     showAllQueue = it
                     queueMenuOpen = false
@@ -132,7 +134,7 @@ fun HomeScreen(
                         modifier = Modifier.fillMaxWidth().padding(start = 34.dp, end = 34.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("排队中", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = DictTheme.palette.text2)
+                        Text(if (state.queuePaused) "等待继续" else "排队中", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = DictTheme.palette.text2)
                         Spacer(Modifier.weight(1f))
                         // 只保留点击目标和弹窗锚点，不绘制按压/保持按下时的灰色遮罩。
                         Box(
@@ -164,6 +166,7 @@ fun HomeScreen(
                     QueueCard(
                         queue = state.queueFiles,
                         showAll = showAllQueue,
+                        paused = state.queuePaused,
                     )
                 }
             }
@@ -206,6 +209,8 @@ internal fun homeQueueMenuEntry(
     showAll: Boolean,
     onShowAllChange: (Boolean) -> Unit,
     onCancel: () -> Unit,
+    canContinue: Boolean = false,
+    onContinue: () -> Unit = {},
 ): DropdownEntry = DropdownEntry(
     items = buildList {
         if (queueSize > 3) {
@@ -216,6 +221,7 @@ internal fun homeQueueMenuEntry(
                 ),
             )
         }
+        if (canContinue) add(DropdownItem(text = "继续处理", onClick = onContinue))
         add(DropdownItem(text = "取消处理", onClick = onCancel))
     },
 )
@@ -357,7 +363,7 @@ private fun HomeStatusCard(state: DictUiState) {
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                Text(if (active) "正在处理" else "待导入词库", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.text)
+                Text(if (active) "正在处理" else if (state.queuePaused && state.queueFiles.isNotEmpty()) "等待继续处理" else "待导入词库", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.text)
                 Spacer(Modifier.weight(1f))
                 Text("${formatNumber(if (active) result.totalLines else 0)} 行", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.accent)
             }
@@ -390,7 +396,7 @@ private fun HomeStatusCard(state: DictUiState) {
                 Text(
                     if (active) {
                         if (state.estimateUpdatedAt > 0L) "当前文件预计用时 ${formatEstimatedDuration(remainingSeconds)}" else "当前文件预计用时计算中…"
-                    } else "导入词库后自动排队处理",
+                    } else if (state.queuePaused && state.queueFiles.isNotEmpty()) "请在队列菜单中点击“继续处理”" else "导入词库后自动排队处理",
                     fontSize = 10.5.sp,
                     color = p.text2,
                 )
@@ -445,7 +451,7 @@ private fun AuxQuickRow(value: String) {
 }
 
 @Composable
-private fun QueueCard(queue: List<QueueFile>, showAll: Boolean) {
+private fun QueueCard(queue: List<QueueFile>, showAll: Boolean, paused: Boolean) {
     val visible = if (showAll) queue else queue.take(3)
     DictCard(
         modifier = Modifier
@@ -456,7 +462,7 @@ private fun QueueCard(queue: List<QueueFile>, showAll: Boolean) {
         Column(Modifier.fillMaxSize()) {
             visible.forEachIndexed { index, file ->
                 key(file.id) {
-                    QueueRow(file.name, index + 1, file.processing, index == visible.lastIndex)
+                    QueueRow(file.name, index + 1, file.processing, paused, index == visible.lastIndex)
                 }
             }
         }
@@ -464,7 +470,7 @@ private fun QueueCard(queue: List<QueueFile>, showAll: Boolean) {
 }
 
 @Composable
-private fun QueueRow(name: String, position: Int, processing: Boolean, last: Boolean) {
+private fun QueueRow(name: String, position: Int, processing: Boolean, paused: Boolean, last: Boolean) {
     val p = DictTheme.palette
     Box(Modifier.fillMaxWidth().height(52.dp)) {
         Row(
@@ -500,7 +506,7 @@ private fun QueueRow(name: String, position: Int, processing: Boolean, last: Boo
                     .padding(horizontal = 9.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(if (processing) "处理中" else "排队中", fontSize = 10.5.sp, color = p.text2)
+                Text(if (processing) "处理中" else if (paused) "待继续" else "排队中", fontSize = 10.5.sp, color = p.text2)
             }
         }
     }
@@ -525,7 +531,7 @@ private fun RecentCard(files: List<DictFile>, onOpenFile: (String) -> Unit) {
                     key(file.id ?: index) {
                         RecentRow(
                             name = file.name,
-                            meta = file.meta,
+                            meta = libraryFileDescription(file.meta),
                             // 取消显示取消时刻，其他状态显示处理完成时刻；未知时不回退。
                             processedAt = file.displayTimeMillis,
                             status = file.status,
@@ -539,10 +545,10 @@ private fun RecentCard(files: List<DictFile>, onOpenFile: (String) -> Unit) {
     }
 }
 
-private fun recentBadge(status: FileStatus): Pair<String, Boolean>? = when (status) {
+internal fun recentBadge(status: FileStatus): Pair<String, Boolean>? = when (status) {
     FileStatus.CANCELLED -> "取消" to false
     FileStatus.EXPORTED, FileStatus.PINYIN_AUX_DONE, FileStatus.AUX_DONE, FileStatus.AUX_STRIPPED, FileStatus.PINYIN_DONE -> "处理完成" to true
-    FileStatus.FAILED -> "处理失败" to false
+    FileStatus.FAILED -> "失败" to false
     FileStatus.PENDING -> null
 }
 
