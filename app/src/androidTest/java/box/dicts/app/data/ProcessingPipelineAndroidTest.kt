@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -66,6 +67,30 @@ class ProcessingPipelineAndroidTest {
             outcome.result.ambiguousFiles.forEach { detailFiles += File(it.dataPath); detailFiles += File(it.indexPath) }
             assertTrue(outcome.result.ambiguousCount > 0)
             assertTrue(outcome.result.ambiguousFiles.sumOf { it.count } > 0)
+            val summary = outcome.result.ambiguousFiles.single()
+            val indexFile = File(summary.indexPath)
+            val dataFile = File(summary.dataPath)
+            assertEquals("one 8-byte index offset per detail", summary.count.toLong() * 8L, indexFile.length())
+            val indexOffsets = java.io.RandomAccessFile(indexFile, "r").use { index ->
+                index.seek(summary.startIndex.toLong() * 8L)
+                List(summary.count) { index.readLong() }
+            }
+            val data = dataFile.readBytes()
+            val page = AmbiguousDetailReader.readPage(summary, 0, summary.count.coerceAtMost(500), "")
+            assertEquals(summary.count.coerceAtMost(500), page.entries.size)
+            var expectedOffset = 0
+            page.entries.forEachIndexed { index, entry ->
+                assertEquals("index points at the next UTF-8 record byte", expectedOffset.toLong(), indexOffsets[index])
+                var end = expectedOffset
+                while (end < data.size && data[end] != 10.toByte()) end++
+                assertTrue("record has a terminating newline", end < data.size)
+                val encoded = String(data, expectedOffset, end - expectedOffset, Charsets.UTF_8)
+                val json = JSONObject(encoded)
+                assertEquals(entry.fileId, json.getString("fileId"))
+                assertEquals(entry.line, json.getInt("line"))
+                assertEquals(entry.word, json.getString("word"))
+                expectedOffset = end + 1
+            }
             val cacheRoot = context.cacheDir.canonicalPath + File.separator
             outcome.outputs.forEach { assertTrue("Generated output must count as Android cache", it.file.canonicalPath.startsWith(cacheRoot)) }
             outcome.result.ambiguousFiles.forEach {

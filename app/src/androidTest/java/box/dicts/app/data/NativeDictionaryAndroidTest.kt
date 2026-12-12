@@ -607,6 +607,13 @@ class NativeDictionaryAndroidTest {
             worker(parent, 1).use { child ->
                 compareBatch("worker JSONL details", child, listOf("银行", unusualWord, "重庆", "银行"))
                 assertEquals(4, child.actual.pendingDetailCount)
+                val reportBeforeNoOpDrains = canonicalJson(child.actual.report())
+                assertEquals("zero item limit consumes nothing", "", child.actual.takeBodyDetailsJsonl(0, 8))
+                assertEquals("negative item limit consumes nothing", "", child.actual.takeBodyDetailsJsonl(-1, 8))
+                assertEquals("zero byte budget consumes nothing", "", child.actual.takeBodyDetailsJsonl(1, 0))
+                assertEquals("negative byte budget consumes nothing", "", child.actual.takeBodyDetailsJsonl(1, -1))
+                assertEquals(4, child.actual.pendingDetailCount)
+                assertEquals(reportBeforeNoOpDrains, canonicalJson(child.actual.report()))
                 val firstExpected = child.expected.takeDetails(1)
                 val firstActual = child.actual.takeDetails(1)
                 assertEquals(canonicalJson(firstExpected), canonicalJson(firstActual))
@@ -645,6 +652,18 @@ class NativeDictionaryAndroidTest {
                 assertEquals(0, child.actual.pendingDetailCount)
                 assertEquals("empty queue returns empty JSONL", "", child.actual.takeBodyDetailsJsonl())
                 assertState("fully drained JSONL worker", child)
+
+                val longWord = "银行".repeat(1024)
+                compareBatch("large complete detail record", child, listOf(longWord))
+                assertEquals(1, child.actual.pendingDetailCount)
+                val largeJsonl = child.actual.takeBodyDetailsJsonl(limit = 1, maxUtf16Bytes = 8L * 1024L)
+                assertTrue("real detail record exceeds the configured batch budget", largeJsonl.length.toLong() * 2L > 8L * 1024L)
+                assertEquals(1, largeJsonl.count { it == '\n' })
+                val expectedLarge = child.expected.takeDetails(1).getJSONObject(0)
+                val actualLarge = JSONObject(largeJsonl.dropLast(1))
+                assertEquals(canonicalJson(expectedLarge), canonicalJson(actualLarge))
+                assertEquals(longWord, actualLarge.getString("word"))
+                assertState("large JSONL record remains complete", child)
             }
         }
 
