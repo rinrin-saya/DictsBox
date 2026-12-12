@@ -181,6 +181,32 @@ class ExportStore(private val context: Context) {
         if (protectedReceipts.any { it.uri?.let { old -> OutputReceiptAccess.sameDocument(uri, Uri.parse(old)) } == true }) {
             throw IOException("该文件仍被处理结果引用，请另选保存文件名")
         }
+        val totalEstimatedBytes = payload.entries.sumOf { entry ->
+            when {
+                entry.file.exists() -> entry.file.length()
+                entry.receipt != null -> entry.receipt.sizeBytes
+                else -> 0L
+            }
+        }
+        if (totalEstimatedBytes >= DEFERRED_PATCH_OUTPUT_THRESHOLD_BYTES) {
+            // Pre-verify all sources without staging a duplicate >50 MiB temporary file in cacheDir.
+            for (entry in payload.entries) {
+                if (!entry.file.exists()) {
+                    val receipt = entry.receipt?.takeIf {
+                        entry.outputId != null && it.matches(entry.outputId, entry.revision)
+                    } ?: throw IOException("处理结果不存在，请重新选择要导出的词库")
+                    OutputReceiptAccess.copyVerified(context, receipt, null)
+                }
+            }
+            resolver.openOutputStream(uri, "wt")?.use { out ->
+                writePayload(payload, out)
+                out.flush()
+            } ?: error("无法打开保存位置")
+            return attachReceipts(
+                ExportWriteResult(ExportNaming.safeName(payload.name), "已选文件"), payload,
+                uri = uri, grantUri = OutputReceiptAccess.persistReadGrant(context, uri),
+            )
+        }
         val cache = context.cacheDir
         val staged = File.createTempFile("dict-export-", ".tmp", cache)
         try {
@@ -206,6 +232,11 @@ class ExportStore(private val context: Context) {
         val unverified = mutableListOf<String>()
         for (entry in payload.entries) {
             val id = entry.outputId ?: continue
+            if (entry.lineOverrides.isNotEmpty()) {
+                // Keep the unpatched base output or base receipt intact so future reading edits
+                // can continue overlaying on top of the original base without re-cloning 50 MiB+.
+                continue
+            }
             try {
                 val expected = if (entry.file.exists()) OutputReceiptAccess.digestFile(entry.file) else {
                     val prior = entry.receipt?.takeIf { it.matches(id, entry.revision) } ?: throw IOException("处理结果不存在")
@@ -270,6 +301,28 @@ class ExportStore(private val context: Context) {
     }
 
     private fun writeEntry(entry: ExportEntry, output: OutputStream) {
+        if (entry.lineOverrides.isNotEmpty()) {
+            if (entry.file.exists()) {
+                FileInputStream(entry.file).use { input ->
+                    OutputLinePatcher.streamWithOverrides(input, output, entry.lineOverrides)
+                }
+            } else {
+                val receipt = entry.receipt?.takeIf { entry.outputId != null && it.matches(entry.outputId, entry.revision) }
+                    ?: throw IOException("处理结果不存在，请重新选择要导出的词库")
+                val stagedBase = File.createTempFile("dict-export-", ".tmp", context.cacheDir)
+                try {
+                    FileOutputStream(stagedBase).use { tempOut ->
+                        OutputReceiptAccess.copyVerified(context, receipt, SpaceCheckingOutputStream(tempOut, context.cacheDir))
+                    }
+                    FileInputStream(stagedBase).use { input ->
+                        OutputLinePatcher.streamWithOverrides(input, output, entry.lineOverrides)
+                    }
+                } finally {
+                    runCatching { stagedBase.delete() }
+                }
+            }
+            return
+        }
         if (entry.file.exists()) {
             OutputReceiptAccess.copyFile(entry.file, output)
         } else {

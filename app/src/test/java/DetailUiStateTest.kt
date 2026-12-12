@@ -380,4 +380,66 @@ class DetailUiStateTest {
         }
     }
 
+    @Test fun compactDetailStoreRoundTripsAndFindsEntriesViaBinarySearch() {
+        val tempDir = java.nio.file.Files.createTempDirectory("compact-detail-test").toFile()
+        try {
+            val writer = AmbiguousDetailWriter(tempDir)
+            val batch = org.json.JSONArray()
+            for (i in 1..120) {
+                val lineNo = i * 3
+                val reading = org.json.JSONObject()
+                    .put("character", "行")
+                    .put("index", 1)
+                    .put("used", "háng")
+                    .put("others", org.json.JSONArray(listOf("xíng", "hàng")))
+                    .put("toneUnspecified", false)
+                    .put("replacementValues", org.json.JSONObject().put("háng", "hang").put("xíng", "xing"))
+                batch.put(
+                    org.json.JSONObject()
+                        .put("line", lineNo)
+                        .put("word", "银行$i")
+                        .put("pinyin", "yín háng")
+                        .put("readings", org.json.JSONArray().put(reading)),
+                )
+            }
+            writer.append(batch, "huge.dict.yaml", "file-1", 1234L)
+            writer.close()
+            val summary = writer.summaries().single()
+            assertEquals(120, summary.count)
+            val hit = AmbiguousDetailReader.findEntry(summary, 213, "银行71")
+            assertEquals(213, hit?.line)
+            assertEquals("银行71", hit?.word)
+            assertEquals("多音字：银行71（行）", hit?.message)
+            assertEquals("file-1", hit?.fileId)
+            assertEquals("huge.dict.yaml", hit?.fileName)
+            assertEquals("xing", hit?.readings?.single()?.replacementValues?.get("xíng"))
+            assertNull(AmbiguousDetailReader.findEntry(summary, 213, "错词"))
+            assertNull(AmbiguousDetailReader.findEntry(summary, 214, "银行71"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test fun streamWithOverridesPatchesTargetLinesAndPreservesDelimiters() {
+        val original = "header\r\n银行\tyín;ab háng;cd\t10\r\n重庆\tzhòng qìng\t20\n"
+        val out = java.io.ByteArrayOutputStream()
+        val overrides = listOf(
+            ReadingLineOverride(
+                line = 2,
+                pinyinColumn = 2,
+                wordColumn = 1,
+                auxSeparator = ";",
+                syllableOverrides = mapOf(1 to "xíng"),
+            ),
+        )
+        val digest = OutputLinePatcher.streamWithOverrides(
+            original.byteInputStream(Charsets.UTF_8),
+            out,
+            overrides,
+        )
+        val expected = "header\r\n银行\tyín;ab xíng;cd\t10\r\n重庆\tzhòng qìng\t20\n"
+        assertEquals(expected, out.toString(Charsets.UTF_8.name()))
+        assertEquals(expected.toByteArray(Charsets.UTF_8).size.toLong(), digest.sizeBytes)
+    }
+
 }

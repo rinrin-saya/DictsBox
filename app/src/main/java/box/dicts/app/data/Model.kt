@@ -200,6 +200,17 @@ data class ExternalOutputReceipt(
 internal fun ExternalOutputReceipt.matches(id: String, revision: Long): Boolean =
     isValid() && outputId == id && this.revision == revision
 
+data class ReadingLineOverride(
+    val line: Int,
+    val pinyinColumn: Int,
+    val wordColumn: Int = 1,
+    val auxSeparator: String = ";",
+    val tokenSeparator: String? = null,
+    val alignFlypy: Boolean = false,
+    val expectedWord: String? = null,
+    val syllableOverrides: Map<Int, String> = emptyMap(),
+)
+
 data class ExportEntry(
     val name: String,
     val file: File,
@@ -207,6 +218,7 @@ data class ExportEntry(
     val outputId: String? = null,
     val revision: Long = 0L,
     val receipt: ExternalOutputReceipt? = null,
+    val lineOverrides: List<ReadingLineOverride> = emptyList(),
 )
 
 data class ExportPayload(

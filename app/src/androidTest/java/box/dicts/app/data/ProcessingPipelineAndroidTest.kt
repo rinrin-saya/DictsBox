@@ -85,10 +85,10 @@ class ProcessingPipelineAndroidTest {
                 while (end < data.size && data[end] != 10.toByte()) end++
                 assertTrue("record has a terminating newline", end < data.size)
                 val encoded = String(data, expectedOffset, end - expectedOffset, Charsets.UTF_8)
-                val json = JSONObject(encoded)
-                assertEquals(entry.fileId, json.getString("fileId"))
-                assertEquals(entry.line, json.getInt("line"))
-                assertEquals(entry.word, json.getString("word"))
+                val decoded = AmbiguousDetailReader.decodeEntry(encoded, summary)
+                assertEquals(entry.fileId, decoded.fileId)
+                assertEquals(entry.line, decoded.line)
+                assertEquals(entry.word, decoded.word)
                 expectedOffset = end + 1
             }
             val cacheRoot = context.cacheDir.canonicalPath + File.separator
