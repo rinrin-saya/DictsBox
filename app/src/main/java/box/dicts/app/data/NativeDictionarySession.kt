@@ -5,6 +5,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CancellationException
 
+private const val MAX_JSONL_DETAIL_RECORDS = 1024
+private const val MAX_JSONL_DETAIL_UTF16_BYTES = 512L * 1024L
+
 /**
  * Kotlin owns the one-time Rime prelude and the native handle, not body conversion.
  * Each worker owns a session; clones share only immutable native source tables/plan.
@@ -161,13 +164,14 @@ internal class NativeDictionarySession private constructor(
     }
 
     /** Encoded JSONL is only safe on non-ZIP body workers, never on a prefix/parent. */
-    internal fun takeBodyDetailsJsonl(limit: Int = 256, maxUtf16Bytes: Long = 32L * 1024L): String {
+    internal fun takeBodyDetailsJsonl(limit: Int = 256, maxUtf16Bytes: Long = MAX_JSONL_DETAIL_UTF16_BYTES): String {
         active()
         require(handle != 0L && prefix == null && !zipOutputCoordinates) {
             "JSONL 详情排空仅允许非 ZIP 原生正文工作会话"
         }
         if (limit <= 0 || maxUtf16Bytes <= 0L) return ""
-        require(limit <= 1024) { "JSONL 详情批次超过 1024 条预算" }
+        require(limit <= MAX_JSONL_DETAIL_RECORDS) { "JSONL 详情批次超过 $MAX_JSONL_DETAIL_RECORDS 条预算" }
+        require(maxUtf16Bytes <= MAX_JSONL_DETAIL_UTF16_BYTES) { "JSONL 详情批次超过 UTF-16 字节预算" }
         // Failure is fatal to the current worker; there is no legacy drain/replay fallback.
         return NativeDictionaryNative.takeBodyDetailsJsonl(handle, limit, maxUtf16Bytes)
     }

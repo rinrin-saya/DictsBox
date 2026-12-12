@@ -17,6 +17,7 @@ using Strings = std::vector<S>;
 using JsonFields = std::vector<std::pair<S, S>>;
 constexpr std::size_t kInputLimit = 256 * 1024;
 constexpr std::size_t kOutputLimit = 2 * 1024 * 1024;
+constexpr std::size_t kMaxDetailBatchBytes = 512 * 1024;
 struct PendingJava {};
 struct Failure : std::runtime_error { using std::runtime_error::runtime_error; };
 struct Context {

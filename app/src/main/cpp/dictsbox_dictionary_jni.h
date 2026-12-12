@@ -204,7 +204,9 @@ Java_box_dicts_app_data_NativeDictionaryNative_takeBodyDetailsJsonl(JNIEnv* env,
         if (session->zip) throw std::invalid_argument("ZIP details require coordinate adjustment");
         if (limit <= 0 || maxUtf16Bytes <= 0) return toJava(env, S());
         if (limit > 1024) throw std::invalid_argument("Native JSONL detail batch exceeds 1024 records");
-        if (static_cast<uint64_t>(maxUtf16Bytes) > std::numeric_limits<std::size_t>::max())
+        if (static_cast<unsigned long long>(maxUtf16Bytes) > kMaxDetailBatchBytes)
+            throw std::invalid_argument("Native JSONL detail batch exceeds its byte budget");
+        if (static_cast<unsigned long long>(maxUtf16Bytes) > std::numeric_limits<std::size_t>::max())
             throw std::invalid_argument("Native JSONL detail budget is too large");
         int count = 0;
         const S encoded = session->peekDetailsJsonl(limit, static_cast<std::size_t>(maxUtf16Bytes), count);
