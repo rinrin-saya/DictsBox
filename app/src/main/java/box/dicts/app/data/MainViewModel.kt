@@ -1506,7 +1506,7 @@ class MainViewModel(
                             preserveArtifacts = true
                             val snapshotStarted = System.nanoTime()
                             val snapshotSaved = writeSessionSnapshot(next)
-                            Log.i("DictsBoxTiming", "stage=sessionSnapshot elapsedMs=" + (System.nanoTime() - snapshotStarted) / 1_000_000.0 + " success=" + snapshotSaved)
+                            val snapshotNanos = System.nanoTime() - snapshotStarted
                             if (!snapshotSaved) {
                                 queuePaused = true
                                 automaticExportId = null
@@ -1527,6 +1527,8 @@ class MainViewModel(
                                 processedPinyin = resultsByFile.values.sumOf { it.pinyinAdded }) }
                             if (item.autoCandidate && durableOutputs.size == 1 && result.ambiguousCount == 0) automaticExportId = item.fileId
                             disposableInput = inputFiles.remove(item.fileId)?.file
+                            // Observe only after all original commit/ownership state is stable.
+                            Log.i("DictsBoxTiming", "stage=sessionSnapshot elapsedMs=" + snapshotNanos / 1_000_000.0 + " success=true")
                         }
                     }
                 } catch (e: CancellationException) {

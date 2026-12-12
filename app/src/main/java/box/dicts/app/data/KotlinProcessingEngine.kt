@@ -612,9 +612,9 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                 append(" workerStagesAreSummed=true")
                 append(" nativePlanInitMs=").append(ms(nativePlanInit))
                 append(" nativeConvertMs=").append(ms(nativeConvert))
-                append(" bodyWriteMs=").append(ms(bodyWrite))
+                append(" bodyWriteAndCloseMs=").append(ms(bodyWrite))
                 append(" detailBridgeMs=").append(ms(detailBridge))
-                append(" detailWriterCallsMs=").append(ms(detailWrite))
+                append(" detailWriteAndCloseMs=").append(ms(detailWrite))
                 append(" reportEventsMs=").append(ms(reportEvents))
                 append(" awaitMs=").append(ms(await))
                 append(" orderedOutputCopyMs=").append(ms(outputCopy))
@@ -1034,8 +1034,12 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                 val activeDetailFile = newOutputFile(".txt")
                 detailFile = activeDetailFile
                 detailFileRef.set(activeDetailFile)
-                var nativeConvertNanos = 0L; var bodyWriteNanos = 0L
-                var detailBridgeNanos = 0L; var detailWriteNanos = 0L
+                var nativeConvertNanos = 0L
+                var bodyWriteNanos = 0L
+                var detailBridgeNanos = 0L
+                var detailWriteNanos = 0L
+                var detailCloseStarted = 0L
+                var bodyCloseStarted = 0L
                 val rawOutput = BufferedOutputStream(
                     SerializedSpaceCheckingOutputStream(FileOutputStream(outputFile), outputFile.parentFile!!, rowOutputLock),
                     READ_BUFFER_CHARS,
@@ -1098,8 +1102,12 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                             }
                             first = end
                         }
+                        detailCloseStarted = System.nanoTime()
                     }
+                    detailWriteNanos += System.nanoTime() - detailCloseStarted
+                    bodyCloseStarted = System.nanoTime()
                 }
+                bodyWriteNanos += System.nanoTime() - bodyCloseStarted
                 workerCheckActive()
                 val reportStarted = System.nanoTime()
                 val rowReport = session.report()
