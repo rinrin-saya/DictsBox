@@ -5,8 +5,9 @@ import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.content.ContextWrapper
-import android.database.Cursor
 import android.content.pm.ProviderInfo
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.Environment
@@ -87,7 +88,7 @@ class SourceDirectoryAndroidTest {
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor = open()
         }
         provider.attachInfo(context, ProviderInfo().apply {
-            authority = "fixture.local.documents;fixture.documents"
+            authority = "fixture.local.documents;fixture.documents;fixture.private.documents"
             applicationInfo = context.applicationInfo
             exported = false
             grantUriPermissions = true
@@ -201,6 +202,7 @@ class SourceDirectoryAndroidTest {
         assertEquals("dicts", resolved?.relativePath)
         assertNull(resolved?.localDirectoryPath)
     }
+
     @Test fun opaquePrivateProviderIdsResolveOnlyWhenFoundInsideGrantedTree() {
         val authority = "fixture.private.documents"
         val treeUri = DocumentsContract.buildTreeDocumentUri(authority, "opaque-root-id")
