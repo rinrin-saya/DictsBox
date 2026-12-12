@@ -1,12 +1,12 @@
-# 构建已签名的 Release APK；master 推送只构建，只有手动 Release 才发版。
+# 构建已签名的 Release APK；master/c++ 推送只构建，只有 master 手动 Release 才发版。
 #
 # 版本号规则：
-#   推送 master：只构建，versionName 不变，versionCode +1，产物上传 workflow artifact
+#   推送 master/c++：只构建，versionName 不变，versionCode +1，产物上传 workflow artifact
 #   手动 Release（Actions → DictsBox APK → Run workflow，publish_release=true）：
 #     versionName 末段 +1（到 9 进位中段，2.3.9 -> 2.4.0），versionCode +1，并发布 GitHub Release
 #
 # 触发方式：
-#   - push 到 master：自动构建，只上传 artifact
+#   - push 到 master 或 c++：自动构建，只上传 artifact
 #   - workflow_dispatch：publish_release=true 时按发布处理（仅 master 有效），false 时等同一次普通构建
 # 版本号回写提交会推回触发本次运行的分支。
 #
@@ -38,6 +38,7 @@ on:
   push:
     branches:
       - master
+      - c++
     # 版本号回写只改 version.properties，不触发新的构建，避免自我循环。
     paths-ignore:
       - version.properties
@@ -53,7 +54,7 @@ jobs:
   build-signed:
     if: >-
       github.actor != 'github-actions[bot]' &&
-      github.ref == 'refs/heads/master'
+      (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/c++')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -68,6 +69,7 @@ jobs:
           INPUT_PUBLISH: ${{ github.event.inputs.publish_release }}
           INPUT_DRAFT: ${{ github.event.inputs.draft }}
           INPUT_KEY_ALIAS: ${{ github.event.inputs.key_alias }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "push" ]; then
@@ -80,6 +82,12 @@ jobs:
             PUBLISH="${INPUT_PUBLISH:-false}"
             DRAFT="${INPUT_DRAFT:-false}"
             echo "workflow_dispatch: publish=${PUBLISH} draft=${DRAFT}"
+          fi
+          if [ "$REF_NAME" != "master" ]; then
+            # c++ 只验证构建，不允许创建正式 GitHub Release。
+            PUBLISH=false
+            DRAFT=false
+            echo "non-master branch: build only, no GitHub Release"
           fi
           KEY_ALIAS="${INPUT_KEY_ALIAS:-ksm}"
           echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
@@ -107,8 +115,10 @@ jobs:
           fi
           test -x "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" --install "platforms;android-37.2" "build-tools;37.0.0"
+          "$SDKMANAGER" --install "platforms;android-37.2" "build-tools;37.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
           echo "$ANDROID_HOME/build-tools/37.0.0" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/cmake/3.22.1/bin" >> "$GITHUB_PATH"
 
       - name: Set up Node.js 24 for Kotlin pinyin assets
         uses: actions/setup-node@v6
