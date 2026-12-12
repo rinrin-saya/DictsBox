@@ -16,6 +16,18 @@ class OutputReceiptTest{
     assertEquals(ExportConflictMode.RENAME, exportConflictMode(ExportConflictMode.OVERWRITE, true))
     assertEquals(ExportConflictMode.RENAME, exportConflictMode(ExportConflictMode.RENAME, true))
     assertEquals(ExportConflictMode.OVERWRITE, exportConflictMode(ExportConflictMode.OVERWRITE, false))
+    assertEquals("custom.dict.yaml", selectExportTargetName(
+        requestedName = "custom.dict.yaml",
+        conflictMode = ExportConflictMode.OVERWRITE,
+        existingNames = setOf("custom.dict.yaml"),
+        protectedNames = setOf("other.dict.yaml"),
+    ))
+    assertEquals("custom (1).dict.yaml", selectExportTargetName(
+        requestedName = "custom.dict.yaml",
+        conflictMode = ExportConflictMode.OVERWRITE,
+        existingNames = setOf("custom.dict.yaml"),
+        protectedNames = setOf("custom.dict.yaml"),
+    ))
 }
 @Test fun receiptRoundTripAndRevisionMatch(){val f=tmp.newFile().apply{writeText("data")};val d=OutputReceiptAccess.digestFile(f);val r=ExternalOutputReceipt("owner:0",2,null,f.canonicalPath,null,null,f.name,d.sizeBytes,d.sha256);assertTrue(r.matches("owner:0",2));assertFalse(r.matches("owner:0",1));assertEquals(r,ExternalOutputReceipt.fromJsonObject(r.toJsonObject()))}
 @Test fun invalidLocationAndChangedBytesAreRejected(){val f=tmp.newFile().apply{writeText("old")};val d=OutputReceiptAccess.digestFile(f);val r=ExternalOutputReceipt("owner:0",0,null,f.canonicalPath,null,null,f.name,d.sizeBytes,d.sha256);assertFalse(r.copy(uri="content://provider/x").isValid());assertFalse(r.copy(archiveEntry="../x").isValid());assertTrue(OutputReceiptAccess.fileMatches(f,r));f.writeText("new");assertFalse(OutputReceiptAccess.fileMatches(f,r))}
