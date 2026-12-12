@@ -567,7 +567,24 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
     private class ProcessingTimings {
         var chunks=0; var nativeConvert=0L; var bodyWrite=0L; var detailBridge=0L; var detailWrite=0L; var reportEvents=0L; var await=0L; var outputCopy=0L; var detailPersist=0L
         fun add(t:ChunkTimings){chunks++;nativeConvert+=t.nativeConvert;bodyWrite+=t.bodyWrite;detailBridge+=t.detailBridge;detailWrite+=t.detailWrite;reportEvents+=t.reportEvents}
-        fun log(file:String,totalMs:Double){fun ms(n:Long)=n/1_000_000.0;Log.i("DictsBoxTiming","file="+file.replace('\n',' ').replace('\r',' ')+" totalMs="+totalMs+" chunks="+chunks+" workerStagesAreSummed=true nativeConvertMs="+ms(nativeConvert)+" bodyWriteMs="+ms(bodyWrite)+" detailBridgeMs="+ms(detailBridge)+" detailWriteMs="+ms(detailWrite)+" reportEventsMs="+ms(reportEvents)+" awaitMs="+ms(await)+" orderedOutputCopyMs="+ms(outputCopy)+" orderedDetailPersistMs="+ms(detailPersist))}
+        fun log(file: String, totalMs: Double) {
+            fun ms(nanos: Long) = nanos / 1_000_000.0
+            val message = buildString {
+                append("file=").append(file.replace('\n', ' ').replace('\r', ' '))
+                append(" totalMs=").append(totalMs)
+                append(" chunks=").append(chunks)
+                append(" workerStagesAreSummed=true")
+                append(" nativeConvertMs=").append(ms(nativeConvert))
+                append(" bodyWriteMs=").append(ms(bodyWrite))
+                append(" detailBridgeMs=").append(ms(detailBridge))
+                append(" detailWriteMs=").append(ms(detailWrite))
+                append(" reportEventsMs=").append(ms(reportEvents))
+                append(" awaitMs=").append(ms(await))
+                append(" orderedOutputCopyMs=").append(ms(outputCopy))
+                append(" orderedDetailPersistMs=").append(ms(detailPersist))
+            }
+            Log.i("DictsBoxTiming", message)
+        }
     }
     private data class ProcessedChunk(val outputFile:File,val report:JSONObject,val detailFile:File,val events:List<KotlinSessionEvent>,val outputLineCount:Int,val inputUnits:Long,val submittedAtNanos:Long,val completedAtNanos:Long,val timings:ChunkTimings)
 
