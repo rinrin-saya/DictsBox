@@ -961,13 +961,59 @@ class MainViewModel(
         }
     }
 
+    private fun candidateSourceTreeUris(uri: Uri, snapshot: DictUiState = _state.value): List<String> {
+        val authority = uri.authority?.takeIf { uri.scheme == "content" && it.isNotBlank() } ?: return emptyList()
+        val persistedTrees = runCatching {
+            appContext.contentResolver.persistedUriPermissions.mapNotNull { permission ->
+                val tree = permission.uri
+                if (permission.isWritePermission && tree.scheme == "content" &&
+                    tree.authority == authority && DocumentsContract.isTreeUri(tree)
+                ) tree.toString() else null
+            }
+        }.getOrDefault(emptyList())
+        val configuredTrees = listOfNotNull(snapshot.sourceDirectoryUri, snapshot.exportDirectoryUri).filter { candidate ->
+            runCatching {
+                val tree = Uri.parse(candidate)
+                tree.scheme == "content" && tree.authority == authority && DocumentsContract.isTreeUri(tree)
+            }.getOrDefault(false)
+        }
+        return (persistedTrees + configuredTrees).distinct()
+    }
+
+    private fun grantedTreeSourceDirectoryFor(
+        resolver: ContentResolver,
+        uri: Uri,
+        treeUris: Iterable<String> = candidateSourceTreeUris(uri),
+    ): SourceDirectoryLocation? {
+        if (uri.scheme != "content" || uri.authority.isNullOrBlank()) return null
+        val authority = uri.authority
+        var best: SourceDirectoryLocation? = null
+        var bestDepth = -1
+        for (candidate in treeUris.distinct()) {
+            val treeUri = runCatching { Uri.parse(candidate) }.getOrNull() ?: continue
+            if (treeUri.scheme != "content" || treeUri.authority != authority) continue
+            val resolved = sourceDirectoryFor(resolver, candidate, uri) ?: continue
+            val depth = runCatching { DocumentsContract.getTreeDocumentId(treeUri).length }.getOrDefault(0)
+            if (best == null || depth > bestDepth) {
+                best = resolved
+                bestDepth = depth
+            }
+        }
+        return best
+    }
+
     /** Link provider opens to the caller's cancellation; never reopen unknown URIs at cold start. */
-    private suspend fun cancellableLocalSourceDirectoryFor(resolver: ContentResolver, uri: Uri): SourceDirectoryLocation? =
+    private suspend fun cancellableLocalSourceDirectoryFor(
+        resolver: ContentResolver,
+        uri: Uri,
+        snapshot: DictUiState = _state.value,
+    ): SourceDirectoryLocation? =
         suspendCancellableCoroutine { continuation ->
             val signal = CancellationSignal()
             continuation.invokeOnCancellation { signal.cancel() }
             try {
                 val source = localSourceDirectoryFor(resolver, uri, signal)
+                    ?: grantedTreeSourceDirectoryFor(resolver, uri, candidateSourceTreeUris(uri, snapshot))
                 if (continuation.isActive) continuation.resume(source)
             } catch (error: Exception) {
                 if (continuation.isActive) continuation.resumeWithException(error)
@@ -1078,7 +1124,7 @@ class MainViewModel(
                     uris.mapNotNull { uri ->
                         try {
                             val sourceDirectory = if (sourceTreeUri != null) sourceDirectories[uri.toString()]
-                                else cancellableLocalSourceDirectoryFor(resolver, uri)
+                                else cancellableLocalSourceDirectoryFor(resolver, uri, importSettings)
                             if (sourceTreeUri != null && sourceDirectory == null) {
                                 throw IllegalArgumentException("所选文件不在授权目录内，无法确定原文件夹")
                             }
@@ -1881,7 +1927,7 @@ class MainViewModel(
             val uri = sourceFile.uri ?: return@map entry
             coroutineContext.ensureActive()
             val source = recoveredSources[id]?.second
-                ?: cancellableLocalSourceDirectoryFor(appContext.contentResolver, Uri.parse(uri)) ?: return@map entry
+                ?: cancellableLocalSourceDirectoryFor(appContext.contentResolver, Uri.parse(uri), snapshot) ?: return@map entry
             recoveredSources[id] = uri to source
             entry.copy(sourceDirectory = source)
         }) else target
@@ -1929,8 +1975,13 @@ class MainViewModel(
                 var unavailable: ExternalOutputUnavailable? = null
                 for (entry in exportTarget.entries) {
                     val source = requireNotNull(entry.sourceDirectory)
+                    val fallbackTreeName = when (source.treeUri) {
+                        snapshot.exportDirectoryUri -> snapshot.exportDirectoryName
+                        snapshot.sourceDirectoryUri -> snapshot.sourceDirectoryName
+                        else -> snapshot.sourceDirectoryName.takeUnless { it == "未选择" }.orEmpty()
+                    }
                     val rootName = runCatching { exportStore.directoryName(Uri.parse(source.treeUri)) }
-                        .getOrNull()?.takeIf { it.isNotBlank() } ?: snapshot.sourceDirectoryName
+                        .getOrNull()?.takeIf { it.isNotBlank() } ?: fallbackTreeName
                     val directoryName = listOf(rootName, source.relativePath)
                         .filter { it.isNotBlank() }.joinToString("/")
                     val single = exportTarget.copy(
