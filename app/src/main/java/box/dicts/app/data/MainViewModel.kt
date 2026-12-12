@@ -1972,16 +1972,17 @@ class MainViewModel(
     }
 
     private suspend fun saveConfiguredExport(original: ExportPayload, snapshot: DictUiState, sourceWriteback: Boolean) {
-        val (target, hasReferencedOutputs, sourceCandidates) = withContext(Dispatchers.Main.immediate) {
+        val (target, protectedReceipts, sourceCandidates) = withContext(Dispatchers.Main.immediate) {
             val refreshed = currentExportPayload(original) ?: return@withContext null
-            val protected = outputsByFile.values.any { outputs -> outputs.any { it.receipt != null } }
+            val receipts = outputsByFile.values.flatten().mapNotNull { output ->
+                output.receipt?.takeIf { it.matches(output.outputId, output.revision) }
+            }.distinct()
             val sources = if (sourceWriteback) _state.value.files.flatMap { file ->
                 file.id?.let { outputsByFile[it] }.orEmpty().map { it.file.absolutePath to file }
             }.toMap() else emptyMap()
-            Triple(refreshed, protected, sources)
+            Triple(refreshed, receipts, sources)
         } ?: return
-        val conflictMode = exportConflictMode(snapshot.exportConflictMode, hasReferencedOutputs)
-        val protectedOverwriteWarning = hasReferencedOutputs && snapshot.exportConflictMode == ExportConflictMode.OVERWRITE
+        val conflictMode = snapshot.exportConflictMode
         val recoveredSources = linkedMapOf<String, Pair<String, SourceDirectoryLocation>>()
         val recoveredTarget = if (sourceWriteback) target.copy(entries = target.entries.map { entry ->
             if (entry.sourceDirectory != null) return@map entry
@@ -2028,6 +2029,7 @@ class MainViewModel(
                     directoryUri = snapshot.exportDirectoryUri,
                     directoryName = snapshot.exportDirectoryName,
                     conflictMode = conflictMode,
+                    protectedReceipts = protectedReceipts,
                 )
             } else {
                 val savedResults = mutableListOf<ExportWriteResult>()
@@ -2061,6 +2063,7 @@ class MainViewModel(
                                 payload = single,
                                 directoryPath = localDirectoryPath,
                                 conflictMode = conflictMode,
+                                protectedReceipts = protectedReceipts,
                             )
                         } else {
                             exportStore.save(
@@ -2069,6 +2072,7 @@ class MainViewModel(
                                 directoryName = directoryName,
                                 conflictMode = conflictMode,
                                 destinationDocumentId = source.parentDocumentId,
+                                protectedReceipts = protectedReceipts,
                             )
                         }
                         savedResults += savedFile
@@ -2101,11 +2105,6 @@ class MainViewModel(
                     receipts = receipts, unavailableOutput = unavailable?.receipt,
                 )
             }
-        }.map { saved ->
-            if (!protectedOverwriteWarning) saved else saved.copy(
-                cleanupWarning = listOfNotNull(saved.cleanupWarning, "为保护仍被引用的处理结果，重名文件将自动加序号")
-                    .joinToString("；"),
-            )
         }.onSuccess { saved ->
             val cleanup = commitExportResult(exportTarget, saved)
             withContext(Dispatchers.Main.immediate) {
