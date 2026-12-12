@@ -605,8 +605,8 @@ class NativeDictionaryAndroidTest {
             // A frozen coordinator still owns a prefix handle and cannot use the worker API.
             expectFailure<IllegalArgumentException> { parent.actual.takeBodyDetailsJsonl() }
             worker(parent, 1).use { child ->
-                compareBatch("worker JSONL details", child, listOf("银行", unusualWord, "重庆"))
-                assertEquals(3, child.actual.pendingDetailCount)
+                compareBatch("worker JSONL details", child, listOf("银行", unusualWord, "重庆", "银行"))
+                assertEquals(4, child.actual.pendingDetailCount)
                 val firstExpected = child.expected.takeDetails(1)
                 val firstActual = child.actual.takeDetails(1)
                 assertEquals(canonicalJson(firstExpected), canonicalJson(firstActual))
@@ -636,7 +636,7 @@ class NativeDictionaryAndroidTest {
                 val tailActual = child.actual.takeDetails(1)
                 assertEquals(canonicalJson(tailExpected), canonicalJson(tailActual))
                 assertState("legacy drain after JSONL", child)
-                assertEquals(3, child.actual.report().getInt("polyphonic"))
+                assertEquals(4, child.actual.report().getInt("polyphonic"))
                 assertEquals(1, child.actual.pendingDetailCount)
                 val finalJsonl = child.actual.takeBodyDetailsJsonl(limit = 1, maxUtf16Bytes = 8 * 1024)
                 assertEquals(1, finalJsonl.count { it == '\n' })
