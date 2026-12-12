@@ -217,7 +217,12 @@ jobs:
             echo "c++ branch: using Gradle debug certificate fallback; repository signing secrets are not exposed"
           fi
 
-          ./gradlew :app:assembleRelease --no-daemon
+          GRADLE_TASKS=(:app:assembleRelease)
+          if [ "$GITHUB_REF_NAME" = "c++" ]; then
+            # Compile new native detail-pipeline Android tests without requiring an emulator.
+            GRADLE_TASKS=(:app:compileDebugAndroidTestKotlin :app:assembleRelease)
+          fi
+          ./gradlew "${GRADLE_TASKS[@]}" --no-daemon
 
       - name: Verify APK and write checksum
         shell: bash
