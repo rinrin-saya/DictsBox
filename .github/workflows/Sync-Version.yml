@@ -1,0 +1,79 @@
+# 自动从 master 同步 version.properties 到当前分支（hide-about-homepage）。
+#
+# 触发方式：
+#   - push 到 hide-about-homepage 时检查并同步（忽略仅改 version.properties 的提交，避免自我循环）
+#   - 定时每 30 分钟检查一次与 master 的 version.properties 差异
+#   - 手动触发（gh workflow run Sync-Version.yml --ref hide-about-homepage）
+
+name: Sync Version from Master
+
+on:
+  push:
+    branches:
+      - "hide-about-homepage"
+    paths-ignore:
+      - version.properties
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-version-from-master-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-version:
+    if: >-
+      github.actor != 'github-actions[bot]' &&
+      github.ref == 'refs/heads/hide-about-homepage'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out current branch
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Sync version.properties from master
+        shell: bash
+        env:
+          TARGET_BRANCH: "hide-about-homepage"
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin master
+          git show origin/master:version.properties > version.properties.master
+
+          if [ -f version.properties ] && cmp -s version.properties version.properties.master; then
+            rm -f version.properties.master
+            echo "[${TARGET_BRANCH}] version.properties is already up to date with master."
+            exit 0
+          fi
+
+          mv version.properties.master version.properties
+          VERSION_CODE="$(grep ^versionCode= version.properties | cut -d= -f2 || true)"
+          VERSION_NAME="$(grep ^versionName= version.properties | cut -d= -f2 || true)"
+          echo "[${TARGET_BRANCH}] updating version.properties -> ${VERSION_NAME} (${VERSION_CODE})"
+
+          git config user.name "LikeLucia"
+          git config user.email "201879627+LikeLucia@users.noreply.github.com"
+          git add version.properties
+          if git diff --cached --quiet; then
+            echo "[${TARGET_BRANCH}] no staged changes."
+            exit 0
+          fi
+
+          git commit -m "chore: sync version.properties to ${VERSION_NAME} (${VERSION_CODE}) from master"
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${TARGET_BRANCH}"; then
+              exit 0
+            fi
+            echo "push rejected (attempt $attempt), rebasing onto latest ${TARGET_BRANCH}"
+            git pull --rebase --autostash origin "${TARGET_BRANCH}"
+            git show origin/master:version.properties > version.properties
+            git add version.properties
+          done
+          echo "::error::Failed to push version.properties sync to ${TARGET_BRANCH} after 3 attempts"
+          exit 1
