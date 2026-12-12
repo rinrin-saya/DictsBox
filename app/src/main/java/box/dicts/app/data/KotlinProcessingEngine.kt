@@ -809,11 +809,18 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
 
         fun completeOldest() {
             val task = pending.peekFirst() ?: return
+            val waitStarted = System.nanoTime()
             val completed = awaitChunk(task, checkActive)
+            timings.await += System.nanoTime() - waitStarted
             checkActive()
+            timings.add(completed.timings)
             synchronized(rowOutputLock) { writer.flush() }
+            val copyStarted = System.nanoTime()
             FileInputStream(completed.outputFile).use { copyStream(it, output, checkActive) }
+            timings.outputCopy += System.nanoTime() - copyStarted
+            val detailStarted = System.nanoTime()
             appendChunkDetails(completed.detailFile, outputLineOffset)
+            timings.detailPersist += System.nanoTime() - detailStarted
             outputLineOffset += completed.outputLineCount
             report.add(completed.report, completed.events, deferredSpecial = options.specialFormat != null)
             if (completed.outputFile.exists() && !completed.outputFile.delete()) {
@@ -956,6 +963,8 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                 val activeDetailFile = newOutputFile(".txt")
                 detailFile = activeDetailFile
                 detailFileRef.set(activeDetailFile)
+                var nativeConvertNanos = 0L; var bodyWriteNanos = 0L
+                var detailBridgeNanos = 0L; var detailWriteNanos = 0L
                 val rawOutput = BufferedOutputStream(
                     SerializedSpaceCheckingOutputStream(FileOutputStream(outputFile), outputFile.parentFile!!, rowOutputLock),
                     READ_BUFFER_CHARS,
@@ -978,7 +987,10 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                                 end++
                             }
                             // A large legal line is processed alone, never truncated.
+                            val convertStarted = System.nanoTime()
                             val converted = session.convertLines(Array(end - first) { lines[first + it].raw })
+                            nativeConvertNanos += System.nanoTime() - convertStarted
+                            val bodyWriteStarted = System.nanoTime()
                             for (index in converted.indices) {
                                 workerCheckActive()
                                 val value = converted[index]
@@ -986,21 +998,29 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                                 writer.write(value)
                                 writer.write(lines[first + index].delimiter)
                             }
+                            bodyWriteNanos += System.nanoTime() - bodyWriteStarted
                             while (session.pendingDetailCount > 0) {
                                 workerCheckActive()
+                                val bridgeStarted = System.nanoTime()
                                 if (zipEntryName == null) {
                                     val jsonl = session.takeBodyDetailsJsonl(POLYPHONIC_BATCH, NATIVE_BATCH_MAX_UTF16_BYTES)
+                                    detailBridgeNanos += System.nanoTime() - bridgeStarted
                                     if (jsonl.isEmpty()) break
+                                    val writeStarted = System.nanoTime()
                                     detailWriter.write(jsonl)
+                                    detailWriteNanos += System.nanoTime() - writeStarted
                                 } else {
                                     val batch = session.takeDetails(POLYPHONIC_BATCH)
+                                    detailBridgeNanos += System.nanoTime() - bridgeStarted
                                     if (batch.length() == 0) break
                                     repeat(batch.length()) { index -> batch.optJSONObject(index)?.optJSONObject("zipTarget")?.put("entryName", zipEntryName) }
+                                    val writeStarted = System.nanoTime()
                                     for (index in 0 until batch.length()) {
                                         val detail = batch.optJSONObject(index) ?: continue
                                         detailWriter.write(detail.toString())
                                         detailWriter.write("\n")
                                     }
+                                    detailWriteNanos += System.nanoTime() - writeStarted
                                 }
                             }
                             first = end
@@ -1008,8 +1028,10 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                     }
                 }
                 workerCheckActive()
+                val reportStarted = System.nanoTime()
                 val rowReport = session.report()
                 val events = session.takeDeferredEvents()
+                val reportNanos = System.nanoTime() - reportStarted
                 val result = ProcessedChunk(
                     outputFile = outputFile,
                     report = rowReport,
@@ -1019,6 +1041,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                     inputUnits = chunkInputUnits,
                     submittedAtNanos = submittedAtNanos,
                     completedAtNanos = System.nanoTime(),
+                    timings = ChunkTimings(nativeConvertNanos, bodyWriteNanos, detailBridgeNanos, detailWriteNanos, reportNanos),
                 )
                 successful = true
                 result
