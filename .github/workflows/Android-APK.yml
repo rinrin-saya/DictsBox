@@ -38,7 +38,7 @@ on:
   push:
     branches:
       - master
-      - c++
+      - 'c\+\+'
     # 版本号回写只改 version.properties，不触发新的构建，避免自我循环。
     paths-ignore:
       - version.properties
