@@ -363,11 +363,13 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
             source = activeSource
             val lineInput = activeSource
             var lastProgressAt = 0L
-            fun reportProgress(force: Boolean = false) {
+            var lineProgressFraction = 0f
+            fun reportProgress(fraction: Float = lineProgressFraction, force: Boolean = false) {
+                lineProgressFraction = fraction.coerceIn(lineProgressFraction, 0.99f)
                 val now = System.nanoTime()
                 if (!force && now - lastProgressAt < PROGRESS_INTERVAL_NS) return
                 lastProgressAt = now
-                onProgress((activeSource.count.toFloat() / totalBytes).coerceIn(0f, 0.99f))
+                onProgress(lineProgressFraction)
             }
             onProgress(0f)
             val out = BufferedOutputStream(
@@ -379,7 +381,9 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                     pinyin, lineInput, options, out, checkActive, closeInput = true,
                     fileName = file.name, fileId = file.id,
                     fileModifiedAt = file.file.lastModified(), detailWriter = writer, timings = timings, auxiliaryTable = auxiliaryTable,
-                ) { reportProgress() }
+                    sourceByteTotal = totalBytes,
+                    sourceBytesRead = { activeSource.count },
+                ) { fraction -> reportProgress(fraction) }
                 val flushStarted = System.nanoTime()
                 out.flush()
                 out.close()
@@ -486,21 +490,45 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                         continue
                     }
                     // Decompress one dictionary entry under the existing ZIP budget before parallel row reads.
+                    val entryStartBytes = activeSource.count
                     val stagedEntry = newOutputFile(".txt")
                     var stagingFailure: Throwable? = null
                     try {
                         BufferedOutputStream(
                             SpaceCheckingOutputStream(FileOutputStream(stagedEntry), stagedEntry.parentFile!!),
                             READ_BUFFER_CHARS,
-                        ).use { stagedOutput -> copyStream(boundedEntry, stagedOutput, checkActive) { reportProgress() } }
+                        ).use { stagedOutput ->
+                            copyStream(boundedEntry, stagedOutput, checkActive) {
+                                val now = System.nanoTime()
+                                if (now - lastProgressAt >= PROGRESS_INTERVAL_NS) {
+                                    lastProgressAt = now
+                                    val stagedCompressed = (activeSource.count - entryStartBytes).coerceAtLeast(0L)
+                                    val effectiveBytes = entryStartBytes + (stagedCompressed * 0.12f).toLong()
+                                    onProgress((effectiveBytes.toFloat() / totalBytes).coerceIn(0f, 0.99f))
+                                }
+                            }
+                        }
                         activeZipIn.closeEntry()
+                        val entrySpanBytes = (activeSource.count - entryStartBytes).coerceAtLeast(0L)
+                        val stagedTotalBytes = stagedEntry.length().coerceAtLeast(1L)
                         activeZipOut.putNextEntry(ZipEntry(name))
                         val report = FileInputStream(stagedEntry).use { stagedInput ->
+                            val countedStaged = CountingInputStream(stagedInput.buffered(READ_BUFFER_CHARS))
                             processLines(
-                                pinyin, stagedInput, options, activeZipOut, checkActive, closeInput = true,
+                                pinyin, countedStaged, options, activeZipOut, checkActive, closeInput = true,
                                 fileName = file.name + " / " + name, fileId = file.id + "/" + entries,
                                 fileModifiedAt = file.file.lastModified(), detailWriter = writer, timings = timings, auxiliaryTable = auxiliaryTable, zipEntryName = name,
-                            ) { reportProgress() }
+                                sourceByteTotal = stagedTotalBytes,
+                                sourceBytesRead = { countedStaged.count },
+                            ) { entryFraction ->
+                                val now = System.nanoTime()
+                                if (now - lastProgressAt >= PROGRESS_INTERVAL_NS) {
+                                    lastProgressAt = now
+                                    val weightedEntry = (0.12f + 0.88f * entryFraction.coerceIn(0f, 1f)).coerceIn(0f, 1f)
+                                    val effectiveBytes = entryStartBytes + (entrySpanBytes.toDouble() * weightedEntry).toLong()
+                                    onProgress((effectiveBytes.toFloat() / totalBytes).coerceIn(0f, 0.99f))
+                                }
+                            }
                         }
                         activeZipOut.closeEntry()
                         totalLines = Math.addExact(totalLines, report.optInt("no", 0))
@@ -800,7 +828,9 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         timings: ProcessingTimings,
         auxiliaryTable: Map<String, String>,
         zipEntryName: String? = null,
-        onProgress: () -> Unit,
+        sourceByteTotal: Long = 1L,
+        sourceBytesRead: () -> Long = { 0L },
+        onProgress: (Float) -> Unit,
     ): JSONObject {
         val session = NativeDictionarySession(appContext.assets, options, pinyin, checkActive, auxiliaryTable)
         session.zipOutputCoordinates = zipEntryName != null
@@ -818,9 +848,21 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         var prefixReportAdded = false
         var currentLines = ArrayList<ChunkLine>()
         var currentInputUnits = 0L
+        var totalSubmittedUnits = 0L
+        var completedUnits = 0L
+        var readerFinished = false
         var linesSinceProgress = 0
         var outputLineOffset = 0
         var successful = false
+
+        fun emitLineProgress() {
+            if (totalSubmittedUnits <= 0L || completedUnits <= 0L) return
+            val safeTotalBytes = sourceByteTotal.coerceAtLeast(1L)
+            val bytesRead = sourceBytesRead().coerceIn(0L, safeTotalBytes)
+            val readFraction = if (readerFinished) 1f else (bytesRead.toFloat() / safeTotalBytes.toFloat()).coerceIn(0f, 1f)
+            val completedRatio = (completedUnits.toDouble() / totalSubmittedUnits.toDouble()).toFloat().coerceIn(0f, 1f)
+            onProgress((readFraction * completedRatio).coerceIn(0f, 0.99f))
+        }
 
         fun writePrefix(converted: String?, delimiter: String) {
             if (converted == null) return
@@ -900,8 +942,9 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
             }
             pending.removeFirst()
             inUse[task.slot] = false
+            completedUnits += completed.inputUnits
             adaptive.observe(completed)
-            onProgress()
+            emitLineProgress()
         }
 
         fun submitCurrentChunk() {
@@ -943,9 +986,16 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                 reader.forEachLine { raw, delimiter ->
                     checkActive()
                     val lineNumber = ++sourceLine
+                    val units = (raw.length.toLong() + delimiter.length).coerceAtLeast(1L) * 2L
                     if (!bodyStarted && !session.isBodyCandidate(raw)) {
                         writePrefix(session.convertLine(raw, delimiter), delimiter)
                         drainPrefixDetails()
+                        totalSubmittedUnits += units
+                        completedUnits += units
+                        if (++linesSinceProgress >= 64) {
+                            linesSinceProgress = 0
+                            emitLineProgress()
+                        }
                     } else {
                         if (!bodyStarted) {
                             val planStarted = System.nanoTime()
@@ -955,8 +1005,9 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                             report.add(session.report(), emptyList(), deferredSpecial = false)
                             prefixReportAdded = true
                             bodyStarted = true
+                            // Reset active rate baseline right after one-time C++ plan initialization.
+                            if (completedUnits == 0L) onProgress(0f)
                         }
-                        val units = (raw.length.toLong() + delimiter.length) * 2L
                         if (currentLines.isNotEmpty() &&
                             (currentLines.size >= ROW_CHUNK_MAX_LINES || currentInputUnits + units > ROW_CHUNK_MAX_UTF16_BYTES)
                         ) {
@@ -964,15 +1015,13 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                         }
                         currentLines.add(ChunkLine(raw, delimiter, lineNumber, units))
                         currentInputUnits += units
+                        totalSubmittedUnits += units
                         if (currentLines.size >= ROW_CHUNK_MAX_LINES || currentInputUnits >= ROW_CHUNK_MAX_UTF16_BYTES) {
                             submitCurrentChunk()
                         }
                     }
-                    if (++linesSinceProgress >= 64) {
-                        linesSinceProgress = 0
-                        onProgress()
-                    }
                 }
+                readerFinished = true
             } finally {
                 if (closeInput) reader.close()
             }
@@ -981,7 +1030,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
             if (!prefixReportAdded) report.add(session.report(), emptyList(), deferredSpecial = false)
             checkActive()
             synchronized(rowOutputLock) { writer.flush() }
-            onProgress()
+            onProgress(0.99f)
             successful = true
             return report.toJson()
         } finally {

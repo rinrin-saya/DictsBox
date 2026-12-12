@@ -1459,7 +1459,7 @@ class MainViewModel(
                 } ?: options
                 activeFileId = item.fileId
                 // 进度与预计用时都只针对当前文件：每个文件单独从 0 开始。
-                val itemStartedAt = SystemClock.elapsedRealtime()
+                val timeEstimator = ProcessingTimeEstimator()
                 _state.update {
                     it.copy(
                         processingFile = file.name,
@@ -1483,12 +1483,16 @@ class MainViewModel(
                             if (itemJob.isActive) {
                                 val itemFraction = fraction.coerceIn(0f, 1f)
                                 val now = SystemClock.elapsedRealtime()
+                                if (itemFraction <= 0f) {
+                                    timeEstimator.onActivePhaseStarted(now)
+                                }
+                                val estimated = timeEstimator.update(now, itemFraction)
                                 _state.update {
                                     it.copy(
                                         progress = itemFraction,
                                         // 当前文件剩余时间；UI 在进度回调之间按单调时钟倒计时。
-                                        estimatedSeconds = estimateRemainingSeconds(now - itemStartedAt, itemFraction),
-                                        estimateUpdatedAt = if (itemFraction > 0f) now else 0L,
+                                        estimatedSeconds = estimated,
+                                        estimateUpdatedAt = if (estimated > 0) now else 0L,
                                     )
                                 }
                             }
