@@ -1804,6 +1804,8 @@ class MainViewModel(
         val auxSeparator = format?.auxiliarySeparator ?: state.auxSeparator
         val tokenSeparator = format?.pinyinSeparator
         val alignFlypy = format?.alignFlypy == true
+        val summary = resultsByFile[ownerId]?.ambiguousFiles?.firstOrNull { it.fileId == ownerId }
+        val fallbackLines = resultsByFile[ownerId]?.ambiguousLines.orEmpty()
         val grouped = linkedMapOf<Int, LinkedHashMap<Int, String>>()
         for ((key, value) in overrides) {
             val separator = key.indexOf(':')
@@ -1811,7 +1813,14 @@ class MainViewModel(
             val line = key.substring(0, separator).toIntOrNull() ?: continue
             val syllableIndex = key.substring(separator + 1).toIntOrNull() ?: continue
             if (line < 1 || syllableIndex < 0 || value.isBlank()) continue
-            grouped.getOrPut(line) { LinkedHashMap() }[syllableIndex] = value
+            val entry = if (summary != null) {
+                runCatching { AmbiguousDetailReader.findEntryByLine(summary, line) }.getOrNull()
+            } else {
+                fallbackLines.firstOrNull { it.fileId == ownerId && it.line == line }
+            }
+            val reading = entry?.readings?.firstOrNull { it.index == syllableIndex }
+            val actualReplacement = reading?.replacementValues?.get(value) ?: value
+            grouped.getOrPut(line) { LinkedHashMap() }[syllableIndex] = actualReplacement
         }
         return grouped.entries.sortedBy { it.key }.map { (line, syllables) ->
             ReadingLineOverride(
