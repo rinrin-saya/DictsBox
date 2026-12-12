@@ -1447,8 +1447,8 @@ class MainViewModel(
                                 }
                             }
                         }
-                        Log.i("DictsBoxTiming", "stage=engineOutcome elapsedMs=" + (System.nanoTime() - engineStageStarted) / 1_000_000.0)
                         processOutcome = outcome
+                        Log.i("DictsBoxTiming", "stage=engineOutcome elapsedMs=" + (System.nanoTime() - engineStageStarted) / 1_000_000.0)
                         coroutineContext.ensureActive()
                         withContext(Dispatchers.IO) {
                             if (!sessionOutputDirectory.isDirectory && !sessionOutputDirectory.mkdirs()) {

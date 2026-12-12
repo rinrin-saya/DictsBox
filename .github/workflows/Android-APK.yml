@@ -10,11 +10,10 @@
 #   - workflow_dispatch：publish_release=true 时按发布处理（仅 master 有效），false 时等同一次普通构建
 # 版本号回写提交会推回触发本次运行的分支。
 #
-# master 构建与手动 Release 需要仓库 Secrets：
+# 需要的仓库 Secrets：
 #   KEYSTORE_BASE64: release keystore 的 base64 内容
 #   DICT_STORE_PASS: keystore 密码
 #   DICT_KEY_PASS: key 密码，未设置时与 DICT_STORE_PASS 相同
-# c++ 构建使用 Gradle debug 证书，不读取这些 Secrets。
 
 name: DictsBox APK
 
@@ -190,9 +189,9 @@ jobs:
       - name: Build and sign release APK
         shell: bash
         env:
-          KEYSTORE_BASE64: ${{ github.ref == 'refs/heads/master' && secrets.KEYSTORE_BASE64 || '' }}
-          DICT_STORE_PASS: ${{ github.ref == 'refs/heads/master' && secrets.DICT_STORE_PASS || '' }}
-          DICT_KEY_PASS: ${{ github.ref == 'refs/heads/master' && secrets.DICT_KEY_PASS || '' }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          DICT_STORE_PASS: ${{ secrets.DICT_STORE_PASS }}
+          DICT_KEY_PASS: ${{ secrets.DICT_KEY_PASS }}
           DICT_KEY_ALIAS: ${{ steps.mode.outputs.key_alias }}
           RELEASE_VERSION_NAME: ${{ steps.version.outputs.name }}
           RELEASE_VERSION_CODE: ${{ steps.version.outputs.code }}
@@ -201,25 +200,22 @@ jobs:
           KEYSTORE="$RUNNER_TEMP/release-keystore.p12"
           trap 'rm -f "$KEYSTORE"' EXIT
 
+          : "${KEYSTORE_BASE64:?KEYSTORE_BASE64 repository secret is not set}"
+          : "${DICT_STORE_PASS:?DICT_STORE_PASS repository secret is not set}"
           : "${DICT_KEY_ALIAS:?key alias is empty}"
 
-          if [ "$GITHUB_REF_NAME" = "master" ]; then
-            : "${KEYSTORE_BASE64:?KEYSTORE_BASE64 repository secret is not set}"
-            : "${DICT_STORE_PASS:?DICT_STORE_PASS repository secret is not set}"
-            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
-            test -s "$KEYSTORE"
-            chmod 600 "$KEYSTORE"
-            export RELEASE_KEYSTORE_PATH="$KEYSTORE"
-            export RELEASE_STORE_PASSWORD="$DICT_STORE_PASS"
-            export RELEASE_KEY_ALIAS="$DICT_KEY_ALIAS"
-            export RELEASE_KEY_PASSWORD="${DICT_KEY_PASS:-$DICT_STORE_PASS}"
-          else
-            echo "c++ branch: using Gradle debug certificate fallback; repository signing secrets are not exposed"
-          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          test -s "$KEYSTORE"
+          chmod 600 "$KEYSTORE"
+
+          export RELEASE_KEYSTORE_PATH="$KEYSTORE"
+          export RELEASE_STORE_PASSWORD="$DICT_STORE_PASS"
+          export RELEASE_KEY_ALIAS="$DICT_KEY_ALIAS"
+          export RELEASE_KEY_PASSWORD="${DICT_KEY_PASS:-$DICT_STORE_PASS}"
 
           GRADLE_TASKS=(:app:assembleRelease)
           if [ "$GITHUB_REF_NAME" = "c++" ]; then
-            # Compile new native detail-pipeline Android tests without requiring an emulator.
+            # Compile Android regression tests; execution still requires a device.
             GRADLE_TASKS=(:app:compileDebugAndroidTestKotlin :app:assembleRelease)
           fi
           ./gradlew "${GRADLE_TASKS[@]}" --no-daemon
