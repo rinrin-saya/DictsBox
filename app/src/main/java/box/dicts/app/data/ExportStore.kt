@@ -64,7 +64,7 @@ class ExportStore(private val context: Context) {
     ): List<ExternalOutputReceipt> {
         if (protectedReceipts.isEmpty()) return emptyList()
         return protectedReceipts.filter { receipt ->
-            receipt.isValid() && (receipt.archiveEntry != null || payload.entries.none { entry ->
+            receipt.isValid() && payload.entries.none { entry ->
                 if (entry.outputId != receipt.outputId) return@none false
                 if (entry.lineOverrides.isEmpty()) return@none true
 
@@ -75,7 +75,7 @@ class ExportStore(private val context: Context) {
                     runCatching { File(path).canonicalFile == localBase.canonicalFile }.getOrDefault(true)
                 } ?: false
                 !sameFile
-            })
+            }
         }
     }
 
