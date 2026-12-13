@@ -214,7 +214,7 @@ class MainViewModel(
                 val restored = output.copy(result = result ?: output.result, receipt = receipt)
                 when {
                     OutputReceiptAccess.isManagedOutput(sessionOutputDirectory, restored) -> {
-                        val durable = restored.copy(sizeBytes = restored.file.length())
+                        val durable = restored.copy(sizeBytes = restored.sizeBytes.takeIf { it > 0L } ?: restored.file.length())
                         if (receipt != null) releaseDuplicate(durable)
                         durable
                     }
@@ -1575,9 +1575,30 @@ class MainViewModel(
                             val durableStageStarted = System.nanoTime()
                             outcome.outputs.mapIndexed { index, output ->
                                 coroutineContext.ensureActive()
+                                val logicalBytes = output.file.length()
                                 val durable = File(sessionOutputDirectory, item.fileId + "-" + index + "-v0-" + UUID.randomUUID() + ".bin")
                                 stagedDurableFiles.add(durable)
-                                if (!output.file.renameTo(durable)) {
+                                val isZipOutput = output.name.endsWith(".zip", ignoreCase = true) ||
+                                    output.file.name.endsWith(".zip", ignoreCase = true)
+                                if (!isZipOutput && logicalBytes >= 64 * 1024L) {
+                                    output.file.inputStream().use { source ->
+                                        FileOutputStream(durable).use { sink ->
+                                            ManagedOutputStreamCodec.openGzipOutput(
+                                                SpaceCheckingOutputStream(sink, sessionOutputDirectory),
+                                            ).use { gzOut ->
+                                                val buffer = ByteArray(64 * 1024)
+                                                while (true) {
+                                                    coroutineContext.ensureActive()
+                                                    val read = source.read(buffer)
+                                                    if (read < 0) break
+                                                    gzOut.write(buffer, 0, read)
+                                                }
+                                            }
+                                            sink.fd.sync()
+                                        }
+                                    }
+                                    runCatching { output.file.delete() }
+                                } else if (!output.file.renameTo(durable)) {
                                     output.file.inputStream().use { source ->
                                         FileOutputStream(durable).use { sink ->
                                             val out = SpaceCheckingOutputStream(sink, sessionOutputDirectory)
@@ -1591,7 +1612,7 @@ class MainViewModel(
                                         }
                                     }
                                 }
-                                output.copy(file=durable,sizeBytes=durable.length(),outputId="${item.fileId}:$index-${UUID.randomUUID()}",revision=0L,receipt=null)
+                                output.copy(file=durable,sizeBytes=logicalBytes,outputId="${item.fileId}:$index-${UUID.randomUUID()}",revision=0L,receipt=null)
                             }.also {
                                 Log.i("DictsBoxTiming", "stage=durableOutputStage elapsedMs=" + (System.nanoTime() - durableStageStarted) / 1_000_000.0)
                             }
@@ -1954,11 +1975,11 @@ class MainViewModel(
     }
 
     private fun isDeferredLargeOutput(output: ProcessOutput): Boolean {
-        val estimatedSize = when {
-            output.file.exists() -> output.file.length()
-            output.receipt != null -> output.receipt.sizeBytes
-            else -> output.sizeBytes
-        }
+        val estimatedSize = maxOf(
+            output.sizeBytes,
+            if (output.file.exists()) output.file.length() else 0L,
+            output.receipt?.sizeBytes ?: 0L,
+        )
         return estimatedSize >= DEFERRED_PATCH_OUTPUT_THRESHOLD_BYTES
     }
 

@@ -19,7 +19,14 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.util.LinkedHashMap
+import java.io.DataInputStream
 import java.util.zip.CRC32
+import java.util.zip.Deflater
+import java.util.zip.DeflaterOutputStream
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -68,6 +75,48 @@ internal class SpaceCheckingOutputStream(
 }
 
 /** Writes full-detail records incrementally; memory retains only one detail batch and group offsets. */
+private const val DETAIL_BLOCK_INDEX_TAG = 1L shl 62
+private const val DETAIL_BLOCK_OFFSET_SHIFT = 16
+private const val DETAIL_BLOCK_OFFSET_MASK = (1L shl 46) - 1L
+private const val DETAIL_IN_BLOCK_MASK = 0xFFFFL
+private const val DETAIL_BLOCK_FLUSH_THRESHOLD_BYTES = 32 * 1024
+private const val DETAIL_BLOCK_MAX_UNCOMPRESSED_BYTES = 63 * 1024
+
+internal object ManagedOutputStreamCodec {
+    fun isGzip(file: File): Boolean {
+        if (!file.isFile || file.length() < 2L) return false
+        return runCatching {
+            FileInputStream(file).use { input ->
+                val b0 = input.read()
+                val b1 = input.read()
+                b0 == 0x1f && b1 == 0x8b
+            }
+        }.getOrDefault(false)
+    }
+
+    fun openInput(file: File): InputStream {
+        val raw = FileInputStream(file)
+        return try {
+            val buffered = BufferedInputStream(raw, 64 * 1024)
+            buffered.mark(2)
+            val b0 = buffered.read()
+            val b1 = buffered.read()
+            buffered.reset()
+            if (b0 == 0x1f && b1 == 0x8b) GZIPInputStream(buffered, 64 * 1024) else buffered
+        } catch (error: Throwable) {
+            runCatching { raw.close() }
+            throw error
+        }
+    }
+
+    fun openGzipOutput(sink: OutputStream): GZIPOutputStream =
+        object : GZIPOutputStream(sink, 64 * 1024) {
+            init {
+                def.setLevel(Deflater.BEST_SPEED)
+            }
+        }
+}
+
 internal class AmbiguousDetailWriter(private val directory: File) : AutoCloseable {
     private data class MutableGroup(
         val fileId: String,
@@ -82,6 +131,10 @@ internal class AmbiguousDetailWriter(private val directory: File) : AutoCloseabl
     private var dataOutput: OutputStream? = null
     private var indexOutput: DataOutputStream? = null
     private val groups = LinkedHashMap<String, MutableGroup>()
+    private val blockBuffer = ByteArrayOutputStream(36 * 1024)
+    private val pendingInBlockOffsets = IntArray(4096)
+    private var pendingInBlockCount = 0
+    private var activeGroupId: String? = null
     private var dataLength = 0L
     private var recordCount = 0
     private var closed = false
@@ -136,9 +189,15 @@ internal class AmbiguousDetailWriter(private val directory: File) : AutoCloseabl
         zipTarget: JSONObject?,
         customMessage: String? = null,
     ): JSONObject {
+        val singleCharWord = word.isNotEmpty() && word.codePointCount(0, word.length) == 1 && readings.length() == 1
         val compactReadings = JSONArray()
+        var singleReadingUsed = ""
         repeat(readings.length()) { index ->
             val reading = readings.optJSONObject(index) ?: return@repeat
+            val character = reading.optString("character")
+            val readingIndex = reading.optInt("index", -1)
+            val used = reading.optString("used")
+            if (index == 0) singleReadingUsed = used
             val others = reading.optJSONArray("others") ?: JSONArray()
             val toneUnspecified = reading.optBoolean("toneUnspecified")
             val replacementJson = reading.optJSONObject("replacementValues")
@@ -157,10 +216,11 @@ internal class AmbiguousDetailWriter(private val directory: File) : AutoCloseabl
             val identityReplacements = replacementJson != null && replacementJson.length() > 0 && !hasEffectiveReplacements
             val unavailable = reading.optJSONArray("unavailableOthers")
             val hasUnavailable = unavailable != null && unavailable.length() > 0
+            val omitCharacter = singleCharWord && character == word && readingIndex == 0
             compactReadings.put(JSONArray().apply {
-                put(reading.optString("character"))
-                put(reading.optInt("index", -1))
-                put(reading.optString("used"))
+                put(if (omitCharacter) "" else character)
+                put(readingIndex)
+                put(used)
                 put(others)
                 val flags = (if (toneUnspecified) 1 else 0) or (if (identityReplacements) 2 else 0)
                 if (flags != 0 || hasEffectiveReplacements || hasUnavailable) {
@@ -174,10 +234,11 @@ internal class AmbiguousDetailWriter(private val directory: File) : AutoCloseabl
                 }
             })
         }
+        val omitPinyin = singleCharWord && pinyin == singleReadingUsed
         return JSONObject().apply {
             put("l", line)
             put("w", word)
-            if (pinyin.isNotEmpty()) put("p", pinyin)
+            if (pinyin.isNotEmpty() && !omitPinyin) put("p", pinyin)
             put("r", compactReadings)
             if (zipTarget != null) put("z", zipTarget)
             if (!customMessage.isNullOrBlank()) put("m", customMessage)
@@ -187,18 +248,76 @@ internal class AmbiguousDetailWriter(private val directory: File) : AutoCloseabl
     private fun writeRecord(item: JSONObject, fileName: String, fileId: String, modifiedAt: Long) {
         check(!closed) { "多音字明细写入器已关闭" }
         ensureOpen()
-        val out = requireNotNull(dataOutput)
-        val idx = requireNotNull(indexOutput)
+        if (activeGroupId != null && activeGroupId != fileId) {
+            flushBlock()
+        }
+        activeGroupId = fileId
         val group = groups.getOrPut(fileId) { MutableGroup(fileId, fileName, recordCount, 0, modifiedAt) }
         val bytes = item.toString().toByteArray(StandardCharsets.UTF_8)
         if (bytes.size > MAX_DETAIL_RECORD_BYTES) throw ProcessingException("多音字明细记录超过 16 MiB，已停止并清除临时文件")
-        val offset = dataLength
-        out.write(bytes)
-        out.write(10)
-        dataLength += bytes.size + 1L
-        idx.writeLong(offset)
+        val recordTotal = bytes.size + 1
+        if (recordTotal > DETAIL_BLOCK_MAX_UNCOMPRESSED_BYTES) {
+            flushBlock()
+            val out = requireNotNull(dataOutput)
+            val idx = requireNotNull(indexOutput)
+            val offset = dataLength
+            out.write(bytes)
+            out.write(10)
+            dataLength += recordTotal.toLong()
+            idx.writeLong(offset)
+            group.count++
+            recordCount++
+            return
+        }
+        if (blockBuffer.size() + recordTotal > DETAIL_BLOCK_MAX_UNCOMPRESSED_BYTES ||
+            pendingInBlockCount >= pendingInBlockOffsets.size
+        ) {
+            flushBlock()
+        }
+        pendingInBlockOffsets[pendingInBlockCount++] = blockBuffer.size()
+        blockBuffer.write(bytes)
+        blockBuffer.write(10)
         group.count++
         recordCount++
+        if (blockBuffer.size() >= DETAIL_BLOCK_FLUSH_THRESHOLD_BYTES) {
+            flushBlock()
+        }
+    }
+
+    private fun flushBlock() {
+        if (pendingInBlockCount == 0) return
+        val out = requireNotNull(dataOutput)
+        val idx = requireNotNull(indexOutput)
+        val rawBytes = blockBuffer.toByteArray()
+        val compressedBuffer = ByteArrayOutputStream(rawBytes.size / 2 + 64)
+        val deflater = Deflater(Deflater.BEST_SPEED, true)
+        try {
+            DeflaterOutputStream(compressedBuffer, deflater, 8 * 1024).use { defOut ->
+                defOut.write(rawBytes)
+            }
+        } finally {
+            deflater.end()
+        }
+        val compressed = compressedBuffer.toByteArray()
+        val blockStart = dataLength
+        val header = byteArrayOf(
+            ((compressed.size ushr 24) and 0xFF).toByte(),
+            ((compressed.size ushr 16) and 0xFF).toByte(),
+            ((compressed.size ushr 8) and 0xFF).toByte(),
+            (compressed.size and 0xFF).toByte(),
+        )
+        out.write(header)
+        out.write(compressed)
+        dataLength += 4L + compressed.size.toLong()
+        for (i in 0 until pendingInBlockCount) {
+            val inBlock = pendingInBlockOffsets[i].toLong() and DETAIL_IN_BLOCK_MASK
+            val encodedOffset = DETAIL_BLOCK_INDEX_TAG or
+                ((blockStart and DETAIL_BLOCK_OFFSET_MASK) shl DETAIL_BLOCK_OFFSET_SHIFT) or
+                inBlock
+            idx.writeLong(encodedOffset)
+        }
+        blockBuffer.reset()
+        pendingInBlockCount = 0
     }
 
     fun summaries(): List<AmbiguousFileSummary> = groups.values.map { group ->
@@ -226,6 +345,7 @@ internal class AmbiguousDetailWriter(private val directory: File) : AutoCloseabl
         if (closed) return
         closed = true
         try {
+            if (dataOutput != null) flushBlock()
             dataOutput?.flush()
             indexOutput?.flush()
         } finally {
@@ -294,15 +414,19 @@ internal object OutputLinePatcher {
             val sink = if (directAtomicWrite) {
                 requireNotNull(atomic).startWrite().also { atomicStream = it }
             } else FileOutputStream(requireNotNull(temp)).also { temporaryStream = it }
+            val compressOutput = directAtomicWrite && ManagedOutputStreamCodec.isGzip(inputFile)
+            val checkedSink = SpaceCheckingOutputStream(sink, parent)
+            val encodedSink: OutputStream = if (compressOutput) {
+                ManagedOutputStreamCodec.openGzipOutput(checkedSink)
+            } else {
+                BufferedOutputStream(checkedSink, 64 * 1024)
+            }
             val writer = BufferedWriter(
-                OutputStreamWriter(
-                    BufferedOutputStream(SpaceCheckingOutputStream(sink, parent), 64 * 1024),
-                    StandardCharsets.UTF_8,
-                ),
+                OutputStreamWriter(encodedSink, StandardCharsets.UTF_8),
                 64 * 1024,
             )
             fun patchLines(destination: BufferedWriter) {
-                FileInputStream(inputFile).use { input ->
+                ManagedOutputStreamCodec.openInput(inputFile).use { input ->
                     var lineNumber = 0
                     // Reuse the engine's bounded block reader, including its mixed-newline and cancellation handling.
                     BufferedLineReader(
@@ -324,6 +448,8 @@ internal object OutputLinePatcher {
             if (directAtomicWrite) {
                 patchLines(writer)
                 writer.flush()
+                if (encodedSink is GZIPOutputStream) encodedSink.finish()
+                encodedSink.flush()
             } else {
                 writer.use { patchLines(it) }
                 temporaryStream = null
@@ -709,6 +835,90 @@ internal object OutputLinePatcher {
 data class AmbiguousDetailPage(val entries: List<AmbiguousEntry>, val nextOffset: Int?)
 
 internal object AmbiguousDetailReader {
+    private class BlockDecodeCache {
+        var blockOffset: Long = -1L
+        var decompressed: ByteArray = ByteArray(0)
+    }
+
+    private fun readBlockAt(file: FileInputStream, blockOffset: Long, cache: BlockDecodeCache): ByteArray {
+        if (cache.blockOffset == blockOffset) return cache.decompressed
+        file.channel.position(blockOffset)
+        val header = ByteArray(4)
+        var readHeader = 0
+        while (readHeader < 4) {
+            val r = file.read(header, readHeader, 4 - readHeader)
+            if (r < 0) throw java.io.EOFException("多音字明细压缩块头不完整")
+            readHeader += r
+        }
+        val compressedLength = ((header[0].toInt() and 0xFF) shl 24) or
+            ((header[1].toInt() and 0xFF) shl 16) or
+            ((header[2].toInt() and 0xFF) shl 8) or
+            (header[3].toInt() and 0xFF)
+        if (compressedLength <= 0 || compressedLength > MAX_DETAIL_RECORD_BYTES) {
+            throw java.io.IOException("多音字明细压缩块长度无效")
+        }
+        val compressed = ByteArray(compressedLength)
+        var totalRead = 0
+        while (totalRead < compressedLength) {
+            val r = file.read(compressed, totalRead, compressedLength - totalRead)
+            if (r < 0) throw java.io.EOFException("多音字明细压缩块不完整")
+            totalRead += r
+        }
+        val out = ByteArrayOutputStream(compressedLength * 3)
+        val inflater = Inflater(true)
+        try {
+            InflaterInputStream( compressed.inputStream(), inflater, 8 * 1024).use { infIn ->
+                val buf = ByteArray(8 * 1024)
+                while (true) {
+                    val n = infIn.read(buf)
+                    if (n < 0) break
+                    if (out.size() + n > MAX_DETAIL_RECORD_BYTES) error("多音字明细解压超过 16 MiB")
+                    out.write(buf, 0, n)
+                }
+            }
+        } finally {
+            inflater.end()
+        }
+        val bytes = out.toByteArray()
+        cache.blockOffset = blockOffset
+        cache.decompressed = bytes
+        return bytes
+    }
+
+    private fun readRecordAtPointer(file: FileInputStream, pointer: Long, cache: BlockDecodeCache): ByteArray {
+        if ((pointer and DETAIL_BLOCK_INDEX_TAG) != 0L) {
+            val blockOffset = (pointer ushr DETAIL_BLOCK_OFFSET_SHIFT) and DETAIL_BLOCK_OFFSET_MASK
+            val inBlockOffset = (pointer and DETAIL_IN_BLOCK_MASK).toInt()
+            val block = readBlockAt(file, blockOffset, cache)
+            if (inBlockOffset < 0 || inBlockOffset >= block.size) throw java.io.EOFException("多音字明细块内偏移越界")
+            var end = inBlockOffset
+            while (end < block.size && block[end] != 10.toByte()) end++
+            if (end >= block.size) throw java.io.EOFException("多音字明细块内记录缺少换行")
+            return block.copyOfRange(inBlockOffset, end)
+        }
+        file.channel.position(pointer)
+        return readRecord(BufferedInputStream(file, 4096))
+    }
+
+    fun readAllEntries(summary: AmbiguousFileSummary, checkActive: () -> Unit = {}): List<AmbiguousEntry> {
+        if (summary.count <= 0) return emptyList()
+        val result = ArrayList<AmbiguousEntry>(summary.count)
+        RandomAccessFile(summary.indexPath, "r").use { index ->
+            index.seek(summary.startIndex.toLong() * JSONL_INDEX_RECORD_BYTES)
+            val indexInput = DataInputStream(BufferedInputStream(FileInputStream(index.fd), 32 * 1024))
+            FileInputStream(summary.dataPath).use { file ->
+                val cache = BlockDecodeCache()
+                repeat(summary.count) {
+                    checkActive()
+                    val pointer = indexInput.readLong()
+                    val bytes = readRecordAtPointer(file, pointer, cache)
+                    result.add(decodeEntry(String(bytes, StandardCharsets.UTF_8), summary))
+                }
+            }
+        }
+        return result
+    }
+
     fun readPage(
         summary: AmbiguousFileSummary,
         offset: Int,
@@ -722,29 +932,42 @@ internal object AmbiguousDetailReader {
         val exact = q.drop(1).takeIf { q.startsWith("l", true) && it.isNotEmpty() && it.all(Char::isDigit) }
         val firstRecord = if (q.isEmpty()) offset else 0
         if (firstRecord >= summary.count) return AmbiguousDetailPage(emptyList(), null)
-        val dataOffset = RandomAccessFile(summary.indexPath, "r").use { index ->
-            index.seek((summary.startIndex.toLong() + firstRecord) * JSONL_INDEX_RECORD_BYTES)
-            index.readLong()
-        }
         val found = ArrayList<AmbiguousEntry>(limit)
         var matched = firstRecord
         var pageBytes = 0
-        FileInputStream(summary.dataPath).use { file ->
-            file.channel.position(dataOffset)
-            val input = BufferedInputStream(file, 64 * 1024)
-            for (local in firstRecord until summary.count) {
-                checkActive()
-                val bytes = readRecord(input)
-                // Unfiltered pages start directly at their index offset. Search scans the group
-                // with a bounded buffer, without materializing prior matches or a whole-file index.
-                val entry = decodeEntry(String(bytes, StandardCharsets.UTF_8), summary)
-                if (!matches(entry, q, numeric, exact)) continue
-                if (matched++ < offset) continue
-                if (found.size == limit || (found.isNotEmpty() && pageBytes + bytes.size > PAGE_BYTES)) {
-                    return AmbiguousDetailPage(found, offset + found.size)
+        RandomAccessFile(summary.indexPath, "r").use { index ->
+            index.seek((summary.startIndex.toLong() + firstRecord) * JSONL_INDEX_RECORD_BYTES)
+            val indexInput = DataInputStream(BufferedInputStream(FileInputStream(index.fd), 32 * 1024))
+            FileInputStream(summary.dataPath).use { file ->
+                val cache = BlockDecodeCache()
+                var plainStream: BufferedInputStream? = null
+                var plainExpectedOffset = -1L
+                for (local in firstRecord until summary.count) {
+                    checkActive()
+                    val pointer = indexInput.readLong()
+                    val bytes = if ((pointer and DETAIL_BLOCK_INDEX_TAG) != 0L) {
+                        readRecordAtPointer(file, pointer, cache)
+                    } else {
+                        if (plainStream == null || plainExpectedOffset != pointer) {
+                            file.channel.position(pointer)
+                            plainStream = BufferedInputStream(file, 64 * 1024)
+                            plainExpectedOffset = pointer
+                        }
+                        readRecord(requireNotNull(plainStream)).also {
+                            plainExpectedOffset += it.size + 1L
+                        }
+                    }
+                    // Unfiltered pages start directly at their index offset. Search scans the group
+                    // with a bounded buffer, without materializing prior matches or a whole-file index.
+                    val entry = decodeEntry(String(bytes, StandardCharsets.UTF_8), summary)
+                    if (!matches(entry, q, numeric, exact)) continue
+                    if (matched++ < offset) continue
+                    if (found.size == limit || (found.isNotEmpty() && pageBytes + bytes.size > PAGE_BYTES)) {
+                        return AmbiguousDetailPage(found, offset + found.size)
+                    }
+                    found.add(entry)
+                    pageBytes += bytes.size
                 }
-                found.add(entry)
-                pageBytes += bytes.size
             }
         }
         return AmbiguousDetailPage(found, null)
@@ -772,12 +995,13 @@ internal object AmbiguousDetailReader {
         if (line < 1 || summary.count <= 0) return null
         RandomAccessFile(summary.indexPath, "r").use { index ->
             FileInputStream(summary.dataPath).use { file ->
+                val cache = BlockDecodeCache()
                 fun readAt(localIndex: Int): AmbiguousEntry {
                     checkActive()
                     index.seek((summary.startIndex.toLong() + localIndex) * JSONL_INDEX_RECORD_BYTES)
-                    val offset = index.readLong()
-                    file.channel.position(offset)
-                    val entry = decodeEntry(String(readRecord(BufferedInputStream(file, 4096)), StandardCharsets.UTF_8), summary)
+                    val pointer = index.readLong()
+                    val bytes = readRecordAtPointer(file, pointer, cache)
+                    val entry = decodeEntry(String(bytes, StandardCharsets.UTF_8), summary)
                     if (entry.fileId != summary.fileId) throw java.io.IOException("多音字详情与词库不匹配")
                     return entry
                 }
@@ -817,13 +1041,13 @@ internal object AmbiguousDetailReader {
                 }
                 if (summary.count <= 64 || !monotonic) {
                     index.seek(summary.startIndex.toLong() * JSONL_INDEX_RECORD_BYTES)
-                    val dataOffset = index.readLong()
-                    file.channel.position(dataOffset)
-                    val input = BufferedInputStream(file, 64 * 1024)
+                    val indexInput = DataInputStream(BufferedInputStream(FileInputStream(index.fd), 32 * 1024))
                     var found: AmbiguousEntry? = null
                     repeat(summary.count) {
                         checkActive()
-                        val entry = decodeEntry(String(readRecord(input), StandardCharsets.UTF_8), summary)
+                        val pointer = indexInput.readLong()
+                        val bytes = readRecordAtPointer(file, pointer, cache)
+                        val entry = decodeEntry(String(bytes, StandardCharsets.UTF_8), summary)
                         if (entry.fileId != summary.fileId) throw java.io.IOException("多音字详情与词库不匹配")
                         if (entry.line == line) {
                             if (found != null || (expectedWord != null && entry.word != expectedWord)) return null
@@ -853,12 +1077,11 @@ internal object AmbiguousDetailReader {
         if (item.has("l") && item.has("w") && item.has("r")) {
             val line = item.optInt("l")
             val word = item.optString("w")
-            val pinyin = item.optString("p")
             val readingsArray = item.optJSONArray("r") ?: JSONArray()
             val characters = LinkedHashSet<String>()
             val readings = List(readingsArray.length()) { i ->
                 val tuple = readingsArray.optJSONArray(i) ?: JSONArray()
-                val character = tuple.optString(0)
+                val character = tuple.optString(0).ifEmpty { if (readingsArray.length() == 1) word else "" }
                 if (character.isNotEmpty()) characters.add(character)
                 val index = tuple.optInt(1, -1)
                 val used = tuple.optString(2)
@@ -895,6 +1118,11 @@ internal object AmbiguousDetailReader {
                     replacementValues = replacementValues,
                     unavailableOthers = unavailable,
                 )
+            }
+            val pinyin = if (item.has("p")) item.optString("p") else {
+                if (readings.size == 1 && word.isNotEmpty() && word.codePointCount(0, word.length) == 1) {
+                    readings.first().used
+                } else ""
             }
             val fileName = item.optString("fileName").ifEmpty { summary?.fileName.orEmpty() }
             val fileId = item.optString("fileId").ifEmpty { summary?.fileId ?: fileName }

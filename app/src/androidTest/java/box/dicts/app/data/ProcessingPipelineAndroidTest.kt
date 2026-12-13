@@ -71,25 +71,18 @@ class ProcessingPipelineAndroidTest {
             val indexFile = File(summary.indexPath)
             val dataFile = File(summary.dataPath)
             assertEquals("one 8-byte index offset per detail", summary.count.toLong() * 8L, indexFile.length())
-            val indexOffsets = java.io.RandomAccessFile(indexFile, "r").use { index ->
-                index.seek(summary.startIndex.toLong() * 8L)
-                List(summary.count) { index.readLong() }
-            }
-            val data = dataFile.readBytes()
             val page = AmbiguousDetailReader.readPage(summary, 0, summary.count.coerceAtMost(500), "")
             assertEquals(summary.count.coerceAtMost(500), page.entries.size)
-            var expectedOffset = 0
+            val allEntries = AmbiguousDetailReader.readAllEntries(summary)
+            assertEquals(summary.count, allEntries.size)
             page.entries.forEachIndexed { index, entry ->
-                assertEquals("index points at the next UTF-8 record byte", expectedOffset.toLong(), indexOffsets[index])
-                var end = expectedOffset
-                while (end < data.size && data[end] != 10.toByte()) end++
-                assertTrue("record has a terminating newline", end < data.size)
-                val encoded = String(data, expectedOffset, end - expectedOffset, Charsets.UTF_8)
-                val decoded = AmbiguousDetailReader.decodeEntry(encoded, summary)
+                val decoded = allEntries[index]
                 assertEquals(entry.fileId, decoded.fileId)
                 assertEquals(entry.line, decoded.line)
                 assertEquals(entry.word, decoded.word)
-                expectedOffset = end + 1
+                val found = AmbiguousDetailReader.findEntry(summary, entry.line, entry.word)
+                assertNotNull(found)
+                assertEquals(entry.pinyin, found?.pinyin)
             }
             val cacheRoot = context.cacheDir.canonicalPath + File.separator
             outcome.outputs.forEach { assertTrue("Generated output must count as Android cache", it.file.canonicalPath.startsWith(cacheRoot)) }

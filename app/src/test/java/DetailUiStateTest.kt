@@ -420,6 +420,44 @@ class DetailUiStateTest {
         }
     }
 
+    @Test fun compressedManagedOutputRoundTripsThroughCopyAndLinePatcher() {
+        val tempDir = java.nio.file.Files.createTempDirectory("gzip-output-test").toFile()
+        try {
+            val source = java.io.File(tempDir, "owner-0-v0-test.bin")
+            val destination = java.io.File(tempDir, "owner-0-v1-test.bin")
+            val original = "header\r\n银行\tyín;ab háng;cd\t10\r\n行\tháng;ef\t20\n"
+            java.io.FileOutputStream(source).use { fos ->
+                ManagedOutputStreamCodec.openGzipOutput(fos).use { gz ->
+                    gz.write(original.toByteArray(Charsets.UTF_8))
+                }
+            }
+            assertTrue(ManagedOutputStreamCodec.isGzip(source))
+            val copied = java.io.ByteArrayOutputStream()
+            val digest = OutputReceiptAccess.copyFile(source, copied)
+            assertEquals(original, copied.toString(Charsets.UTF_8.name()))
+            assertEquals(original.toByteArray(Charsets.UTF_8).size.toLong(), digest.sizeBytes)
+            assertTrue(OutputLinePatcher.replaceReading(
+                output = destination,
+                source = source,
+                line = 2,
+                pinyinColumn = 2,
+                wordColumn = 1,
+                syllableIndex = 1,
+                reading = "xíng",
+                auxSeparator = ";",
+                replacementValue = "xíng",
+                expectedValue = "háng",
+                expectedWord = "银行",
+            ))
+            assertTrue(ManagedOutputStreamCodec.isGzip(destination))
+            val patchedOut = java.io.ByteArrayOutputStream()
+            OutputReceiptAccess.copyFile(destination, patchedOut)
+            assertEquals("header\r\n银行\tyín;ab xíng;cd\t10\r\n行\tháng;ef\t20\n", patchedOut.toString(Charsets.UTF_8.name()))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
     @Test fun streamWithOverridesPatchesTargetLinesAndPreservesDelimiters() {
         val original = "header\r\n银行\tyín;ab háng;cd\t10\r\n重庆\tzhòng qìng\t20\n"
         val out = java.io.ByteArrayOutputStream()

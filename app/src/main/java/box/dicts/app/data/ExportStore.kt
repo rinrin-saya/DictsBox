@@ -329,7 +329,7 @@ class ExportStore(private val context: Context) {
     private fun writeEntry(entry: ExportEntry, output: OutputStream) {
         if (entry.lineOverrides.isNotEmpty()) {
             if (entry.file.exists()) {
-                FileInputStream(entry.file).use { input ->
+                ManagedOutputStreamCodec.openInput(entry.file).use { input ->
                     OutputLinePatcher.streamWithOverrides(input, output, entry.lineOverrides)
                 }
             } else {
