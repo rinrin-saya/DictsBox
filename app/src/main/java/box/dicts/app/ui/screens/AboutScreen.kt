@@ -97,7 +97,7 @@ fun AboutScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             item(key = "top-scroll-space") {
-                Spacer(Modifier.fillParentMaxHeight(0.05f))
+                Spacer(Modifier.height(144.dp))
             }
             item(key = "hero") {
                 Column(

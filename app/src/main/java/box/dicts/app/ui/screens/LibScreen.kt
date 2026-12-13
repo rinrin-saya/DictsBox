@@ -9,16 +9,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -449,7 +448,7 @@ internal fun FileDescriptionLine(time: String?, meta: String) {
             key(description) {
                 Text(
                     description.replace('\n', ' ').replace('\r', ' '),
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE),
                     fontSize = 11.sp,
                     color = color,
                     maxLines = 1,
@@ -462,7 +461,7 @@ internal fun FileDescriptionLine(time: String?, meta: String) {
         val prefix = if (fixed.isNotEmpty()) items[0].measure(loose) else null
         val separator = if (prefix != null) items[1].measure(loose) else null
         val start = (prefix?.width ?: 0) + (separator?.width ?: 0)
-        // 窄屏或多徽标时，若连短说明或最小滑动区域都放不下，仅将说明移到下一行。
+        // 窄屏或多徽标时，若连短说明或最小滚动区域都放不下，仅将说明移到下一行。
         val text = items.last()
         val below = prefix != null && width - start < minOf(48.dp.roundToPx(), text.maxIntrinsicWidth(Constraints.Infinity))
         val x = if (below) 0 else start
