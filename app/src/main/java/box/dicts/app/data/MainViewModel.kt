@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -13,6 +14,7 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.os.SystemClock
 import android.util.AtomicFile
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -46,6 +48,7 @@ import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+private const val MAX_SOURCE_DIRECTORY_SEARCH_DOCUMENTS = 10_000
 private const val MAX_RIME_HEADER_SCAN_CHARS = 2 * 1024 * 1024
 private const val MAX_RIME_HEADER_LINE_CHARS = 256 * 1024
 private val RIME_HEADER_NAME_REGEX = Regex("^name\\s*:\\s*(.*?)\\s*$")
@@ -211,7 +214,7 @@ class MainViewModel(
                 val restored = output.copy(result = result ?: output.result, receipt = receipt)
                 when {
                     OutputReceiptAccess.isManagedOutput(sessionOutputDirectory, restored) -> {
-                        val durable = restored.copy(sizeBytes = restored.file.length())
+                        val durable = restored.copy(sizeBytes = restored.sizeBytes.takeIf { it > 0L } ?: restored.file.length())
                         if (receipt != null) releaseDuplicate(durable)
                         durable
                     }
@@ -236,12 +239,12 @@ class MainViewModel(
                     cacheWasCleared = true
                     lostOutputIds.add(id)
                     restoredFile.copy(status = FileStatus.FAILED, hasOutput = false, polyphonicHandled = false,
-                        meta = formatSize(restoredFile.sizeBytes) + " · 处理缓存已清理，请重新导入处理")
+                        meta = formatSize(restoredFile.sizeBytes) + " · 缓存已清理，请重新导入")
                 }
                 (restoredFile.status == FileStatus.PENDING || restoredFile.status == FileStatus.FAILED) &&
                     id !in restoredInputs -> restoredFile.copy(
                     status = FileStatus.FAILED,
-                    meta = if (restoredFile.meta.contains("重新导入")) restoredFile.meta
+                    meta = if (restoredFile.meta.contains("重新导入") || restoredFile.meta.contains("缓存已清理")) restoredFile.meta
                         else restoredFile.meta + " · 输入文件缺失，请重新导入",
                 )
                 else -> restoredFile
@@ -294,7 +297,7 @@ class MainViewModel(
                     canContinueQueue = restoredQueue.isNotEmpty(),
                     message = when {
                         restoredQueue.isNotEmpty() -> "处理已中断，请在首页队列菜单中继续处理"
-                        cacheWasCleared -> "部分处理缓存已清理；未导出结果请重新导入处理"
+                        cacheWasCleared -> "处理缓存已清理，请重新导入"
                         else -> current.message
                     },
                     autoExportPending = false,
@@ -928,14 +931,19 @@ class MainViewModel(
         resolver: ContentResolver,
         sourceTreeUri: String,
         selectedUri: Uri,
+        signal: CancellationSignal? = null,
     ): SourceDirectoryLocation? {
+        signal?.throwIfCanceled()
         return try {
             val treeUri = Uri.parse(sourceTreeUri)
+            if (treeUri.scheme != "content" || selectedUri.scheme != "content" ||
+                treeUri.authority != selectedUri.authority || !DocumentsContract.isTreeUri(treeUri)) return null
             val treeDocumentId = DocumentsContract.getTreeDocumentId(treeUri)
             val selectedDocumentId = DocumentsContract.getDocumentId(selectedUri)
             val treeAwareUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, selectedDocumentId)
             val pathIds = runCatching { DocumentsContract.findDocumentPath(resolver, treeAwareUri)?.path.orEmpty() }
                 .getOrDefault(emptyList())
+            signal?.throwIfCanceled()
             if (pathIds.size >= 2 && pathIds.first() == treeDocumentId && pathIds.last() == selectedDocumentId) {
                 val parentDocumentId = pathIds[pathIds.lastIndex - 1]
                 val relativePath = pathIds.drop(1).dropLast(1).mapNotNull { documentId ->
@@ -947,26 +955,137 @@ class MainViewModel(
             } else {
                 // ExternalStorageProvider IDs contain a relative path; use it when findDocumentPath is unsupported.
                 val prefix = if (treeDocumentId.endsWith(":")) treeDocumentId else treeDocumentId + "/"
-                if (!selectedDocumentId.startsWith(prefix)) return null
-                val components = selectedDocumentId.removePrefix(prefix).trim('/').split('/').filter { it.isNotEmpty() }
-                if (components.isEmpty()) return null
-                val parentComponents = components.dropLast(1)
-                val parentDocumentId = if (parentComponents.isEmpty()) treeDocumentId
-                    else prefix + parentComponents.joinToString("/")
-                SourceDirectoryLocation(sourceTreeUri, parentDocumentId, parentComponents.joinToString("/"))
+                if (selectedDocumentId.startsWith(prefix)) {
+                    val components = selectedDocumentId.removePrefix(prefix).trim('/').split('/').filter { it.isNotEmpty() }
+                    if (components.isEmpty()) return null
+                    val parentComponents = components.dropLast(1)
+                    val parentDocumentId = if (parentComponents.isEmpty()) treeDocumentId
+                        else prefix + parentComponents.joinToString("/")
+                    SourceDirectoryLocation(sourceTreeUri, parentDocumentId, parentComponents.joinToString("/"))
+                } else {
+                    sourceDirectoryByChildren(resolver, treeUri, selectedDocumentId, signal)
+                }
             }
+        } catch (error: OperationCanceledException) {
+            throw error
         } catch (_: Exception) {
             null
         }
     }
 
+    /** Resolve opaque provider IDs only by finding the selected file under the granted tree. */
+    private fun sourceDirectoryByChildren(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        selectedDocumentId: String,
+        signal: CancellationSignal?,
+    ): SourceDirectoryLocation? {
+        val treeDocumentId = DocumentsContract.getTreeDocumentId(treeUri)
+        if (selectedDocumentId == treeDocumentId) return null
+        val pending = ArrayDeque<Pair<String, String>>()
+        pending.addLast(treeDocumentId to "")
+        val visited = mutableSetOf(treeDocumentId)
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        )
+        var examined = 0
+        while (pending.isNotEmpty()) {
+            signal?.throwIfCanceled()
+            val (parentId, relativePath) = pending.removeFirst()
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+            try {
+                resolver.query(childrenUri, columns, null, null, null, signal)?.use { cursor ->
+                    val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val typeColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    while (cursor.moveToNext()) {
+                        signal?.throwIfCanceled()
+                        if (++examined > MAX_SOURCE_DIRECTORY_SEARCH_DOCUMENTS) return null
+                        val childId = cursor.getString(idColumn)?.takeIf { it.isNotBlank() } ?: continue
+                        val isDirectory = cursor.getString(typeColumn) == DocumentsContract.Document.MIME_TYPE_DIR
+                        if (childId == selectedDocumentId && !isDirectory) {
+                            return SourceDirectoryLocation(treeUri.toString(), parentId, relativePath)
+                        }
+                        if (isDirectory && visited.add(childId)) {
+                            val name = cursor.getString(nameColumn).orEmpty()
+                            val path = listOf(relativePath, name).filter { it.isNotBlank() }.joinToString("/")
+                            pending.addLast(childId to path)
+                        }
+                    }
+                }
+            } catch (error: OperationCanceledException) {
+                throw error
+            } catch (_: Exception) {
+                signal?.throwIfCanceled()
+            }
+        }
+        signal?.throwIfCanceled()
+        return null
+    }
+
+    private fun candidateSourceTreeUris(uri: Uri, snapshot: DictUiState = _state.value): List<String> {
+        val authority = uri.authority?.takeIf { uri.scheme == "content" && it.isNotBlank() } ?: return emptyList()
+        val persistedTrees = runCatching {
+            appContext.contentResolver.persistedUriPermissions.mapNotNull { permission ->
+                val tree = permission.uri
+                if (permission.isWritePermission && tree.scheme == "content" &&
+                    tree.authority == authority && DocumentsContract.isTreeUri(tree)
+                ) tree.toString() else null
+            }
+        }.getOrDefault(emptyList())
+        val configuredTrees = listOfNotNull(snapshot.sourceDirectoryUri, snapshot.exportDirectoryUri).filter { candidate ->
+            runCatching {
+                val tree = Uri.parse(candidate)
+                tree.scheme == "content" && tree.authority == authority && DocumentsContract.isTreeUri(tree)
+            }.getOrDefault(false)
+        }
+        return (persistedTrees + configuredTrees).distinct()
+    }
+
+    private fun grantedTreeSourceDirectoryFor(
+        resolver: ContentResolver,
+        uri: Uri,
+        treeUris: Iterable<String> = candidateSourceTreeUris(uri),
+    ): SourceDirectoryLocation? = grantedTreeSourceDirectoryFor(resolver, uri, treeUris, null)
+
+    private fun grantedTreeSourceDirectoryFor(
+        resolver: ContentResolver,
+        uri: Uri,
+        treeUris: Iterable<String>,
+        signal: CancellationSignal?,
+    ): SourceDirectoryLocation? {
+        if (uri.scheme != "content" || uri.authority.isNullOrBlank()) return null
+        val authority = uri.authority
+        var best: SourceDirectoryLocation? = null
+        var bestDepth = -1
+        for (candidate in treeUris.distinct()) {
+            signal?.throwIfCanceled()
+            val treeUri = runCatching { Uri.parse(candidate) }.getOrNull() ?: continue
+            if (treeUri.scheme != "content" || treeUri.authority != authority) continue
+            val resolved = sourceDirectoryFor(resolver, candidate, uri, signal) ?: continue
+            val depth = runCatching { DocumentsContract.getTreeDocumentId(treeUri).length }.getOrDefault(0)
+            if (best == null || depth > bestDepth) {
+                best = resolved
+                bestDepth = depth
+            }
+        }
+        return best
+    }
+
     /** Link provider opens to the caller's cancellation; never reopen unknown URIs at cold start. */
-    private suspend fun cancellableLocalSourceDirectoryFor(resolver: ContentResolver, uri: Uri): SourceDirectoryLocation? =
+    private suspend fun cancellableLocalSourceDirectoryFor(
+        resolver: ContentResolver,
+        uri: Uri,
+        snapshot: DictUiState = _state.value,
+    ): SourceDirectoryLocation? =
         suspendCancellableCoroutine { continuation ->
             val signal = CancellationSignal()
             continuation.invokeOnCancellation { signal.cancel() }
             try {
                 val source = localSourceDirectoryFor(resolver, uri, signal)
+                    ?: grantedTreeSourceDirectoryFor(resolver, uri, candidateSourceTreeUris(uri, snapshot), signal)
                 if (continuation.isActive) continuation.resume(source)
             } catch (error: Exception) {
                 if (continuation.isActive) continuation.resumeWithException(error)
@@ -1077,7 +1196,7 @@ class MainViewModel(
                     uris.mapNotNull { uri ->
                         try {
                             val sourceDirectory = if (sourceTreeUri != null) sourceDirectories[uri.toString()]
-                                else cancellableLocalSourceDirectoryFor(resolver, uri)
+                                else cancellableLocalSourceDirectoryFor(resolver, uri, importSettings)
                             if (sourceTreeUri != null && sourceDirectory == null) {
                                 throw IllegalArgumentException("所选文件不在授权目录内，无法确定原文件夹")
                             }
@@ -1412,7 +1531,7 @@ class MainViewModel(
                 } ?: options
                 activeFileId = item.fileId
                 // 进度与预计用时都只针对当前文件：每个文件单独从 0 开始。
-                val itemStartedAt = SystemClock.elapsedRealtime()
+                val timeEstimator = ProcessingTimeEstimator()
                 _state.update {
                     it.copy(
                         processingFile = file.name,
@@ -1431,31 +1550,59 @@ class MainViewModel(
                 activeItemJob = itemJob
                 try {
                     val durableOutputs = withContext(itemJob) {
+                        val engineStageStarted = System.nanoTime()
                         val outcome = processor.process(input, itemOptions) { fraction ->
                             if (itemJob.isActive) {
                                 val itemFraction = fraction.coerceIn(0f, 1f)
                                 val now = SystemClock.elapsedRealtime()
+                                if (itemFraction <= 0f) {
+                                    timeEstimator.onActivePhaseStarted(now)
+                                }
+                                val estimated = timeEstimator.update(now, itemFraction)
                                 _state.update {
                                     it.copy(
                                         progress = itemFraction,
                                         // 当前文件剩余时间；UI 在进度回调之间按单调时钟倒计时。
-                                        estimatedSeconds = estimateRemainingSeconds(now - itemStartedAt, itemFraction),
-                                        estimateUpdatedAt = if (itemFraction > 0f) now else 0L,
+                                        estimatedSeconds = estimated,
+                                        estimateUpdatedAt = if (estimated > 0) now else 0L,
                                     )
                                 }
                             }
                         }
                         processOutcome = outcome
+                        Log.i("DictsBoxTiming", "stage=engineOutcome elapsedMs=" + (System.nanoTime() - engineStageStarted) / 1_000_000.0)
                         coroutineContext.ensureActive()
                         withContext(Dispatchers.IO) {
                             if (!sessionOutputDirectory.isDirectory && !sessionOutputDirectory.mkdirs()) {
                                 throw ProcessingException("无法保存处理结果")
                             }
+                            val durableStageStarted = System.nanoTime()
                             outcome.outputs.mapIndexed { index, output ->
                                 coroutineContext.ensureActive()
+                                val logicalBytes = output.file.length()
                                 val durable = File(sessionOutputDirectory, item.fileId + "-" + index + "-v0-" + UUID.randomUUID() + ".bin")
                                 stagedDurableFiles.add(durable)
-                                if (!output.file.renameTo(durable)) {
+                                val isZipOutput = output.name.endsWith(".zip", ignoreCase = true) ||
+                                    output.file.name.endsWith(".zip", ignoreCase = true)
+                                if (!isZipOutput && logicalBytes >= 64 * 1024L) {
+                                    output.file.inputStream().use { source ->
+                                        FileOutputStream(durable).use { sink ->
+                                            ManagedOutputStreamCodec.openGzipOutput(
+                                                SpaceCheckingOutputStream(sink, sessionOutputDirectory),
+                                            ).use { gzOut ->
+                                                val buffer = ByteArray(64 * 1024)
+                                                while (true) {
+                                                    coroutineContext.ensureActive()
+                                                    val read = source.read(buffer)
+                                                    if (read < 0) break
+                                                    gzOut.write(buffer, 0, read)
+                                                }
+                                            }
+                                            sink.fd.sync()
+                                        }
+                                    }
+                                    runCatching { output.file.delete() }
+                                } else if (!output.file.renameTo(durable)) {
                                     output.file.inputStream().use { source ->
                                         FileOutputStream(durable).use { sink ->
                                             val out = SpaceCheckingOutputStream(sink, sessionOutputDirectory)
@@ -1469,7 +1616,9 @@ class MainViewModel(
                                         }
                                     }
                                 }
-                                output.copy(file=durable,sizeBytes=durable.length(),outputId="${item.fileId}:$index-${UUID.randomUUID()}",revision=0L,receipt=null)
+                                output.copy(file=durable,sizeBytes=logicalBytes,outputId="${item.fileId}:$index-${UUID.randomUUID()}",revision=0L,receipt=null)
+                            }.also {
+                                Log.i("DictsBoxTiming", "stage=durableOutputStage elapsedMs=" + (System.nanoTime() - durableStageStarted) / 1_000_000.0)
                             }
                         }
                     }
@@ -1498,7 +1647,10 @@ class MainViewModel(
                                 processingQueue = prior.processingQueue.orEmpty().filterNot { it.fileId == item.fileId })
                             // If publication is uncertain, keep every file until a later valid recovery sweep.
                             preserveArtifacts = true
-                            if (!writeSessionSnapshot(next)) {
+                            val snapshotStarted = System.nanoTime()
+                            val snapshotSaved = writeSessionSnapshot(next)
+                            val snapshotNanos = System.nanoTime() - snapshotStarted
+                            if (!snapshotSaved) {
                                 queuePaused = true
                                 automaticExportId = null
                                 _state.update { it.copy(message = "结果尚未保存，输入和候选结果已保留；请修复存储后继续处理") }
@@ -1518,6 +1670,8 @@ class MainViewModel(
                                 processedPinyin = resultsByFile.values.sumOf { it.pinyinAdded }) }
                             if (item.autoCandidate && durableOutputs.size == 1 && result.ambiguousCount == 0) automaticExportId = item.fileId
                             disposableInput = inputFiles.remove(item.fileId)?.file
+                            // Observe only after all original commit/ownership state is stable.
+                            Log.i("DictsBoxTiming", "stage=sessionSnapshot elapsedMs=" + snapshotNanos / 1_000_000.0 + " success=true")
                         }
                     }
                 } catch (e: CancellationException) {
@@ -1781,17 +1935,76 @@ class MainViewModel(
         return prepareExport(outputs, fileId = ids.singleOrNull(), selectionSnapshot = selectionSnapshot)
     }
 
+    private fun buildLineOverridesForOwner(ownerId: String): List<ReadingLineOverride> {
+        val overrides = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[ownerId]?.toMap().orEmpty() }
+        if (overrides.isEmpty()) return emptyList()
+        val state = _state.value
+        val ownerFile = state.files.firstOrNull { it.id == ownerId } ?: return emptyList()
+        if (ownerFile.name.endsWith(".zip", ignoreCase = true)) return emptyList()
+        val format = ownerFile.specialFormat
+        val pinyinColumn = format?.codeColumn ?: state.pinyinColumn
+        val wordColumn = format?.wordColumn ?: state.wordColumn
+        val auxSeparator = format?.auxiliarySeparator ?: state.auxSeparator
+        val tokenSeparator = format?.pinyinSeparator
+        val alignFlypy = format?.alignFlypy == true
+        val summary = resultsByFile[ownerId]?.ambiguousFiles?.firstOrNull { it.fileId == ownerId }
+        val fallbackLines = resultsByFile[ownerId]?.ambiguousLines.orEmpty()
+        val grouped = linkedMapOf<Int, LinkedHashMap<Int, String>>()
+        for ((key, value) in overrides) {
+            val separator = key.indexOf(':')
+            if (separator <= 0) continue
+            val line = key.substring(0, separator).toIntOrNull() ?: continue
+            val syllableIndex = key.substring(separator + 1).toIntOrNull() ?: continue
+            if (line < 1 || syllableIndex < 0 || value.isBlank()) continue
+            val entry = if (summary != null) {
+                runCatching { AmbiguousDetailReader.findEntryByLine(summary, line) }.getOrNull()
+            } else {
+                fallbackLines.firstOrNull { it.fileId == ownerId && it.line == line }
+            }
+            val reading = entry?.readings?.firstOrNull { it.index == syllableIndex }
+            val actualReplacement = reading?.replacementValues?.get(value) ?: value
+            grouped.getOrPut(line) { LinkedHashMap() }[syllableIndex] = actualReplacement
+        }
+        return grouped.entries.sortedBy { it.key }.map { (line, syllables) ->
+            ReadingLineOverride(
+                line = line,
+                pinyinColumn = pinyinColumn,
+                wordColumn = wordColumn,
+                auxSeparator = auxSeparator,
+                tokenSeparator = tokenSeparator,
+                alignFlypy = alignFlypy,
+                syllableOverrides = syllables,
+            )
+        }
+    }
+
+    private fun isDeferredLargeOutput(output: ProcessOutput): Boolean {
+        val estimatedSize = maxOf(
+            output.sizeBytes,
+            if (output.file.exists()) output.file.length() else 0L,
+            output.receipt?.sizeBytes ?: 0L,
+        )
+        return estimatedSize >= DEFERRED_PATCH_OUTPUT_THRESHOLD_BYTES
+    }
+
     private fun prepareExport(
         outputs: List<Pair<ProcessOutput, SourceDirectoryLocation?>>,
         fileId: String?,
         selectionSnapshot: Set<String>?,
     ): ExportPayload? {
         if (outputs.isEmpty()) return null
+        fun toEntry(name: String, output: ProcessOutput, sourceDirectory: SourceDirectoryLocation?): ExportEntry {
+            val owner = parseOutputIdentity(output.outputId)?.ownerFileId
+            val lineOverrides = if (owner != null && isDeferredLargeOutput(output)) {
+                buildLineOverridesForOwner(owner)
+            } else emptyList()
+            return ExportEntry(name, output.file, sourceDirectory, output.outputId, output.revision, output.receipt, lineOverrides)
+        }
         val payload = if (outputs.size == 1) {
             val (output, sourceDirectory) = outputs.first()
             val name = ExportNaming.safeName(output.name)
             ExportPayload(
-                name,listOf(ExportEntry(name,output.file,sourceDirectory,output.outputId,output.revision,output.receipt)),
+                name, listOf(toEntry(name, output, sourceDirectory)),
                 fileId = fileId, selectionSnapshot = selectionSnapshot,
             )
         } else {
@@ -1799,7 +2012,7 @@ class MainViewModel(
             ExportPayload(
                 "dict-batch.zip",
                 outputs.map { (output, sourceDirectory) ->
-                    ExportEntry(uniqueEntryName(ExportNaming.safeName(output.name),used),output.file,sourceDirectory,output.outputId,output.revision,output.receipt)
+                    toEntry(uniqueEntryName(ExportNaming.safeName(output.name), used), output, sourceDirectory)
                 },
                 selectionSnapshot = selectionSnapshot,
             )
@@ -1833,7 +2046,11 @@ class MainViewModel(
                 _state.update { it.copy(message = "处理结果已变化，请重新选择导出") }
                 return null
             }
-            entry.copy(file = output.file, receipt = output.receipt)
+            val owner = parseOutputIdentity(output.outputId)?.ownerFileId
+            val lineOverrides = if (owner != null && isDeferredLargeOutput(output)) {
+                buildLineOverridesForOwner(owner)
+            } else emptyList()
+            entry.copy(file = output.file, receipt = output.receipt, lineOverrides = lineOverrides)
         }
         return target.copy(entries = entries)
     }
@@ -1852,16 +2069,17 @@ class MainViewModel(
     }
 
     private suspend fun saveConfiguredExport(original: ExportPayload, snapshot: DictUiState, sourceWriteback: Boolean) {
-        val (target, hasReferencedOutputs, sourceCandidates) = withContext(Dispatchers.Main.immediate) {
+        val (target, protectedReceipts, sourceCandidates) = withContext(Dispatchers.Main.immediate) {
             val refreshed = currentExportPayload(original) ?: return@withContext null
-            val protected = outputsByFile.values.any { outputs -> outputs.any { it.receipt != null } }
+            val receipts = outputsByFile.values.flatten().mapNotNull { output ->
+                output.receipt?.takeIf { it.matches(output.outputId, output.revision) }
+            }.distinct()
             val sources = if (sourceWriteback) _state.value.files.flatMap { file ->
                 file.id?.let { outputsByFile[it] }.orEmpty().map { it.file.absolutePath to file }
             }.toMap() else emptyMap()
-            Triple(refreshed, protected, sources)
+            Triple(refreshed, receipts, sources)
         } ?: return
-        val conflictMode = exportConflictMode(snapshot.exportConflictMode, hasReferencedOutputs)
-        val protectedOverwriteWarning = hasReferencedOutputs && snapshot.exportConflictMode == ExportConflictMode.OVERWRITE
+        val conflictMode = snapshot.exportConflictMode
         val recoveredSources = linkedMapOf<String, Pair<String, SourceDirectoryLocation>>()
         val recoveredTarget = if (sourceWriteback) target.copy(entries = target.entries.map { entry ->
             if (entry.sourceDirectory != null) return@map entry
@@ -1870,7 +2088,7 @@ class MainViewModel(
             val uri = sourceFile.uri ?: return@map entry
             coroutineContext.ensureActive()
             val source = recoveredSources[id]?.second
-                ?: cancellableLocalSourceDirectoryFor(appContext.contentResolver, Uri.parse(uri)) ?: return@map entry
+                ?: cancellableLocalSourceDirectoryFor(appContext.contentResolver, Uri.parse(uri), snapshot) ?: return@map entry
             recoveredSources[id] = uri to source
             entry.copy(sourceDirectory = source)
         }) else target
@@ -1908,6 +2126,7 @@ class MainViewModel(
                     directoryUri = snapshot.exportDirectoryUri,
                     directoryName = snapshot.exportDirectoryName,
                     conflictMode = conflictMode,
+                    protectedReceipts = protectedReceipts,
                 )
             } else {
                 val savedResults = mutableListOf<ExportWriteResult>()
@@ -1918,8 +2137,13 @@ class MainViewModel(
                 var unavailable: ExternalOutputUnavailable? = null
                 for (entry in exportTarget.entries) {
                     val source = requireNotNull(entry.sourceDirectory)
+                    val fallbackTreeName = when (source.treeUri) {
+                        snapshot.exportDirectoryUri -> snapshot.exportDirectoryName
+                        snapshot.sourceDirectoryUri -> snapshot.sourceDirectoryName
+                        else -> snapshot.sourceDirectoryName.takeUnless { it == "未选择" }.orEmpty()
+                    }
                     val rootName = runCatching { exportStore.directoryName(Uri.parse(source.treeUri)) }
-                        .getOrNull()?.takeIf { it.isNotBlank() } ?: snapshot.sourceDirectoryName
+                        .getOrNull()?.takeIf { it.isNotBlank() } ?: fallbackTreeName
                     val directoryName = listOf(rootName, source.relativePath)
                         .filter { it.isNotBlank() }.joinToString("/")
                     val single = exportTarget.copy(
@@ -1936,6 +2160,7 @@ class MainViewModel(
                                 payload = single,
                                 directoryPath = localDirectoryPath,
                                 conflictMode = conflictMode,
+                                protectedReceipts = protectedReceipts,
                             )
                         } else {
                             exportStore.save(
@@ -1944,6 +2169,7 @@ class MainViewModel(
                                 directoryName = directoryName,
                                 conflictMode = conflictMode,
                                 destinationDocumentId = source.parentDocumentId,
+                                protectedReceipts = protectedReceipts,
                             )
                         }
                         savedResults += savedFile
@@ -1976,11 +2202,6 @@ class MainViewModel(
                     receipts = receipts, unavailableOutput = unavailable?.receipt,
                 )
             }
-        }.map { saved ->
-            if (!protectedOverwriteWarning) saved else saved.copy(
-                cleanupWarning = listOfNotNull(saved.cleanupWarning, "为保护仍被引用的处理结果，重名文件将自动加序号")
-                    .joinToString("；"),
-            )
         }.onSuccess { saved ->
             val cleanup = commitExportResult(exportTarget, saved)
             withContext(Dispatchers.Main.immediate) {
@@ -2254,7 +2475,7 @@ class MainViewModel(
         _state.update { current ->
             val previews = current.readingPreviews.toMutableMap()
             previews[fileId] = previews[fileId].orEmpty() + ("$line:$syllableIndex" to reading)
-            current.copy(readingPreviews = previews, message = "读音替换请求已排队")
+            current.copy(readingPreviews = previews)
         }
         if (!readingEditQueueRunning) {
             readingEditQueueRunning = true
@@ -2410,6 +2631,52 @@ class MainViewModel(
                 if (replacementValue != null && replacementValue != replacement) return@withLock false
                 Triple(target, replacement, expected)
             } else null
+            if (zipDetail == null && isDeferredLargeOutput(output)) {
+                // For >50 MiB dictionaries, persist readingOverrides without cloning the 50 MiB+ output file.
+                val summaryForFile = resultsByFile[owner]?.ambiguousFiles?.firstOrNull { it.fileId == fileId }
+                val word = expectedWord?.takeIf { it.isNotBlank() } ?: return@withLock false
+                val entry = if (summaryForFile != null) {
+                    AmbiguousDetailReader.findEntry(summaryForFile, line, word, checkActive)
+                } else {
+                    resultsByFile[owner]?.ambiguousLines?.firstOrNull { it.fileId == fileId && it.line == line && it.word == word }
+                } ?: return@withLock false
+                val overrides = synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[fileId]?.toMap().orEmpty() }
+                val projected = listOf(entry).withReadingOverrides(overrides, alignFlypy = format?.alignFlypy == true).single()
+                if (projected.readings.none { it.index == syllableIndex }) return@withLock false
+                val targetValue = replacementValue ?: reading
+                if (targetValue.isBlank()) return@withLock false
+                return@withLock withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    activeContext.ensureActive()
+                    if (_state.value.processing || !outputIsCurrent()) false else {
+                        sessionMutationMutex.withLock {
+                            val priorOutputs = outputsByFile[owner] ?: return@withLock false
+                            if (!isTrackedFile(owner) || priorOutputs.getOrNull(outputIndex) !== output) return@withLock false
+                            val oldFile = _state.value.files.firstOrNull { it.id == owner } ?: return@withLock false
+                            val newFile = oldFile.copy(
+                                polyphonicHandled = true,
+                                hasOutput = true,
+                                processedAt = if (oldFile.processedAt > 0L) oldFile.processedAt else System.currentTimeMillis(),
+                                meta = formatSize(oldFile.sizeBytes) + " · 已处理",
+                            )
+                            val prior = currentSessionSnapshot()
+                            val nextOverrides = prior.readingOverrides[fileId].orEmpty() + ("$line:$syllableIndex" to reading)
+                            val next = prior.copy(
+                                files = prior.files.map { if (it.id == owner) newFile else it },
+                                readingOverrides = prior.readingOverrides + (fileId to nextOverrides),
+                            )
+                            if (!writeSessionSnapshot(next)) return@withLock false
+                            synchronized(ambiguousReadingOverrides) { ambiguousReadingOverrides[fileId] = LinkedHashMap(nextOverrides) }
+                            _state.update { state ->
+                                state.copy(
+                                    files = state.files.map { if (it.id == owner) newFile else it },
+                                    readingEditRevision = state.readingEditRevision + 1,
+                                )
+                            }
+                            true
+                        }
+                    }
+                }
+            }
             val patchManagedOutput = zipDetail == null && OutputReceiptAccess.isManagedOutput(sessionOutputDirectory, output)
             val (candidate, revision) = try {
                 if (patchManagedOutput) createEditCandidate(owner, outputIndex, output)

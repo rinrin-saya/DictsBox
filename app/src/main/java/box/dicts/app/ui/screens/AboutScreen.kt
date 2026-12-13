@@ -96,12 +96,14 @@ fun AboutScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            item(key = "top-scroll-space") {
+                Spacer(Modifier.height(144.dp))
+            }
             item(key = "hero") {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Spacer(Modifier.height(144.dp))
                     Box(
                         modifier = Modifier
                             .size(100.dp)
@@ -168,7 +170,7 @@ fun AboutScreen(
             }
             item(key = "scroll-space") {
                 // 内容不足一屏时保留可拖动余量，避免 About 页完全无法滚动。
-                Spacer(Modifier.fillParentMaxHeight(0.6f))
+                Spacer(Modifier.fillParentMaxHeight(0.05f))
             }
         }
 
