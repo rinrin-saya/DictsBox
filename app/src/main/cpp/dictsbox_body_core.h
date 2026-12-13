@@ -242,4 +242,37 @@ inline S Session::takeDetails(int limit) {
     for (std::size_t i = 0; i < count; ++i) { check(); out.push_back(std::move(details.front())); details.pop_front(); if (!polySamples.empty()) polySamples.pop_front(); }
     return jarray(out);
 }
+// Keep encoded worker records intact until JNI has successfully materialized the batch.
+inline S Session::peekDetailsJsonl(int limit, std::size_t maxUtf16Bytes, int& count) {
+    check();
+    count = 0;
+    if (limit <= 0 || maxUtf16Bytes == 0 || details.empty()) return {};
+    if (polySamples.size() != details.size()) throw Failure("Native detail/sample queue mismatch");
+    const std::size_t budgetUnits = maxUtf16Bytes / sizeof(char16_t);
+    S out;
+    for (const auto& detail : details) {
+        if (count >= limit) break;
+        check();
+        if (detail.size() >= out.max_size()) throw Failure("Native detail record size overflow");
+        const std::size_t recordUnits = detail.size() + 1; // Include the JSONL newline.
+        // A legal first record may exceed the batch budget, but is never split
+        // or truncated. The final store retains its own per-record byte limit.
+        if (count > 0 && (recordUnits > budgetUnits || out.size() > budgetUnits - recordUnits)) break;
+        if (recordUnits > out.max_size() - out.size()) throw Failure("Native detail batch size overflow");
+        out.append(detail);
+        out.push_back(u'\n');
+        ++count;
+    }
+    return out;
+}
+inline void Session::consumeDetails(int count) {
+    check();
+    if (count < 0 || static_cast<std::size_t>(count) > details.size() ||
+        static_cast<std::size_t>(count) > polySamples.size()) throw Failure("Native detail/sample queue mismatch");
+    // No throwing work between the paired pops: both queues advance together.
+    for (int i = 0; i < count; ++i) {
+        details.pop_front();
+        polySamples.pop_front();
+    }
+}
 } // namespace dictsbox_body
