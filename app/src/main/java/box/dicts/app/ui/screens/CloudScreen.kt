@@ -512,7 +512,7 @@ private fun SyncPanel(state: CloudUiState, expanded: Boolean, onHeaderClick: () 
                             }
                             if (state.uploading && state.uploadTotalFiles > 0) {
                                 CloudHint("${state.uploadedFiles}/${state.uploadTotalFiles}",
-                                    Modifier.offset(y = 3.dp).semantics { contentDescription = "已上传文件数量" })
+                                    Modifier.offset(x = (-2).dp, y = 3.dp).semantics { contentDescription = "已上传文件数量" })
                             }
                         }
                         if (state.uploading) {
