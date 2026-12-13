@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -47,6 +48,7 @@ import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+private const val MAX_SOURCE_DIRECTORY_SEARCH_DOCUMENTS = 10_000
 private const val MAX_RIME_HEADER_SCAN_CHARS = 2 * 1024 * 1024
 private const val MAX_RIME_HEADER_LINE_CHARS = 256 * 1024
 private val RIME_HEADER_NAME_REGEX = Regex("^name\\s*:\\s*(.*?)\\s*$")
@@ -929,14 +931,19 @@ class MainViewModel(
         resolver: ContentResolver,
         sourceTreeUri: String,
         selectedUri: Uri,
+        signal: CancellationSignal? = null,
     ): SourceDirectoryLocation? {
+        signal?.throwIfCanceled()
         return try {
             val treeUri = Uri.parse(sourceTreeUri)
+            if (treeUri.scheme != "content" || selectedUri.scheme != "content" ||
+                treeUri.authority != selectedUri.authority || !DocumentsContract.isTreeUri(treeUri)) return null
             val treeDocumentId = DocumentsContract.getTreeDocumentId(treeUri)
             val selectedDocumentId = DocumentsContract.getDocumentId(selectedUri)
             val treeAwareUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, selectedDocumentId)
             val pathIds = runCatching { DocumentsContract.findDocumentPath(resolver, treeAwareUri)?.path.orEmpty() }
                 .getOrDefault(emptyList())
+            signal?.throwIfCanceled()
             if (pathIds.size >= 2 && pathIds.first() == treeDocumentId && pathIds.last() == selectedDocumentId) {
                 val parentDocumentId = pathIds[pathIds.lastIndex - 1]
                 val relativePath = pathIds.drop(1).dropLast(1).mapNotNull { documentId ->
@@ -948,17 +955,74 @@ class MainViewModel(
             } else {
                 // ExternalStorageProvider IDs contain a relative path; use it when findDocumentPath is unsupported.
                 val prefix = if (treeDocumentId.endsWith(":")) treeDocumentId else treeDocumentId + "/"
-                if (!selectedDocumentId.startsWith(prefix)) return null
-                val components = selectedDocumentId.removePrefix(prefix).trim('/').split('/').filter { it.isNotEmpty() }
-                if (components.isEmpty()) return null
-                val parentComponents = components.dropLast(1)
-                val parentDocumentId = if (parentComponents.isEmpty()) treeDocumentId
-                    else prefix + parentComponents.joinToString("/")
-                SourceDirectoryLocation(sourceTreeUri, parentDocumentId, parentComponents.joinToString("/"))
+                if (selectedDocumentId.startsWith(prefix)) {
+                    val components = selectedDocumentId.removePrefix(prefix).trim('/').split('/').filter { it.isNotEmpty() }
+                    if (components.isEmpty()) return null
+                    val parentComponents = components.dropLast(1)
+                    val parentDocumentId = if (parentComponents.isEmpty()) treeDocumentId
+                        else prefix + parentComponents.joinToString("/")
+                    SourceDirectoryLocation(sourceTreeUri, parentDocumentId, parentComponents.joinToString("/"))
+                } else {
+                    sourceDirectoryByChildren(resolver, treeUri, selectedDocumentId, signal)
+                }
             }
+        } catch (error: OperationCanceledException) {
+            throw error
         } catch (_: Exception) {
             null
         }
+    }
+
+    /** Resolve opaque provider IDs only by finding the selected file under the granted tree. */
+    private fun sourceDirectoryByChildren(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        selectedDocumentId: String,
+        signal: CancellationSignal?,
+    ): SourceDirectoryLocation? {
+        val treeDocumentId = DocumentsContract.getTreeDocumentId(treeUri)
+        if (selectedDocumentId == treeDocumentId) return null
+        val pending = ArrayDeque<Pair<String, String>>()
+        pending.addLast(treeDocumentId to "")
+        val visited = mutableSetOf(treeDocumentId)
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        )
+        var examined = 0
+        while (pending.isNotEmpty()) {
+            signal?.throwIfCanceled()
+            val (parentId, relativePath) = pending.removeFirst()
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+            try {
+                resolver.query(childrenUri, columns, null, null, null, signal)?.use { cursor ->
+                    val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val typeColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    while (cursor.moveToNext()) {
+                        signal?.throwIfCanceled()
+                        if (++examined > MAX_SOURCE_DIRECTORY_SEARCH_DOCUMENTS) return null
+                        val childId = cursor.getString(idColumn)?.takeIf { it.isNotBlank() } ?: continue
+                        val isDirectory = cursor.getString(typeColumn) == DocumentsContract.Document.MIME_TYPE_DIR
+                        if (childId == selectedDocumentId && !isDirectory) {
+                            return SourceDirectoryLocation(treeUri.toString(), parentId, relativePath)
+                        }
+                        if (isDirectory && visited.add(childId)) {
+                            val name = cursor.getString(nameColumn).orEmpty()
+                            val path = listOf(relativePath, name).filter { it.isNotBlank() }.joinToString("/")
+                            pending.addLast(childId to path)
+                        }
+                    }
+                }
+            } catch (error: OperationCanceledException) {
+                throw error
+            } catch (_: Exception) {
+                signal?.throwIfCanceled()
+            }
+        }
+        signal?.throwIfCanceled()
+        return null
     }
 
     private fun candidateSourceTreeUris(uri: Uri, snapshot: DictUiState = _state.value): List<String> {
@@ -984,15 +1048,23 @@ class MainViewModel(
         resolver: ContentResolver,
         uri: Uri,
         treeUris: Iterable<String> = candidateSourceTreeUris(uri),
+    ): SourceDirectoryLocation? = grantedTreeSourceDirectoryFor(resolver, uri, treeUris, null)
+
+    private fun grantedTreeSourceDirectoryFor(
+        resolver: ContentResolver,
+        uri: Uri,
+        treeUris: Iterable<String>,
+        signal: CancellationSignal?,
     ): SourceDirectoryLocation? {
         if (uri.scheme != "content" || uri.authority.isNullOrBlank()) return null
         val authority = uri.authority
         var best: SourceDirectoryLocation? = null
         var bestDepth = -1
         for (candidate in treeUris.distinct()) {
+            signal?.throwIfCanceled()
             val treeUri = runCatching { Uri.parse(candidate) }.getOrNull() ?: continue
             if (treeUri.scheme != "content" || treeUri.authority != authority) continue
-            val resolved = sourceDirectoryFor(resolver, candidate, uri) ?: continue
+            val resolved = sourceDirectoryFor(resolver, candidate, uri, signal) ?: continue
             val depth = runCatching { DocumentsContract.getTreeDocumentId(treeUri).length }.getOrDefault(0)
             if (best == null || depth > bestDepth) {
                 best = resolved
@@ -1013,7 +1085,7 @@ class MainViewModel(
             continuation.invokeOnCancellation { signal.cancel() }
             try {
                 val source = localSourceDirectoryFor(resolver, uri, signal)
-                    ?: grantedTreeSourceDirectoryFor(resolver, uri, candidateSourceTreeUris(uri, snapshot))
+                    ?: grantedTreeSourceDirectoryFor(resolver, uri, candidateSourceTreeUris(uri, snapshot), signal)
                 if (continuation.isActive) continuation.resume(source)
             } catch (error: Exception) {
                 if (continuation.isActive) continuation.resumeWithException(error)
