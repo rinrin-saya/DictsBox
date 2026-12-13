@@ -8,7 +8,6 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
-import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -67,23 +66,6 @@ class ProcessingPipelineAndroidTest {
             outcome.result.ambiguousFiles.forEach { detailFiles += File(it.dataPath); detailFiles += File(it.indexPath) }
             assertTrue(outcome.result.ambiguousCount > 0)
             assertTrue(outcome.result.ambiguousFiles.sumOf { it.count } > 0)
-            val summary = outcome.result.ambiguousFiles.single()
-            val indexFile = File(summary.indexPath)
-            val dataFile = File(summary.dataPath)
-            assertEquals("one 8-byte index offset per detail", summary.count.toLong() * 8L, indexFile.length())
-            val page = AmbiguousDetailReader.readPage(summary, 0, summary.count.coerceAtMost(500), "")
-            assertEquals(summary.count.coerceAtMost(500), page.entries.size)
-            val allEntries = AmbiguousDetailReader.readAllEntries(summary)
-            assertEquals(summary.count, allEntries.size)
-            page.entries.forEachIndexed { index, entry ->
-                val decoded = allEntries[index]
-                assertEquals(entry.fileId, decoded.fileId)
-                assertEquals(entry.line, decoded.line)
-                assertEquals(entry.word, decoded.word)
-                val found = AmbiguousDetailReader.findEntry(summary, entry.line, entry.word)
-                assertNotNull(found)
-                assertEquals(entry.pinyin, found?.pinyin)
-            }
             val cacheRoot = context.cacheDir.canonicalPath + File.separator
             outcome.outputs.forEach { assertTrue("Generated output must count as Android cache", it.file.canonicalPath.startsWith(cacheRoot)) }
             outcome.result.ambiguousFiles.forEach {

@@ -589,117 +589,9 @@ class NativeDictionaryAndroidTest {
                 assertSame(cancellation, expectFailure<CancellationException> { expected.convertLine("银行") })
                 assertSame(cancellation, expectFailure<CancellationException> { child.convertLines(arrayOf("银行")) })
                 assertSame(cancellation, expectFailure<CancellationException> { child.report() })
-                assertSame(cancellation, expectFailure<CancellationException> { child.takeBodyDetailsJsonl() })
                 compareBatch("parent still active", parent, listOf("银行"))
                 child.close()
                 child.close()
-            }
-        }
-    }
-
-    @Test fun nonZipWorkerJsonlDrainIsBoundedLosslessAndCanMixWithLegacyDrain() {
-        val unusualWord = "银\"行\\" + 1.toChar() + "😀"
-        sessions(ProcessOptions(mode = ProcessMode.PINYIN_ONLY), zip = false).use { parent ->
-            expectFailure<IllegalArgumentException> { parent.actual.takeBodyDetailsJsonl() }
-            freeze(parent)
-            // A frozen coordinator still owns a prefix handle and cannot use the worker API.
-            expectFailure<IllegalArgumentException> { parent.actual.takeBodyDetailsJsonl() }
-            worker(parent, 1).use { child ->
-                compareBatch("worker JSONL details", child, listOf("银行", unusualWord, "重庆", "银行"))
-                assertEquals(4, child.actual.pendingDetailCount)
-                val reportBeforeNoOpDrains = canonicalJson(child.actual.report())
-                assertEquals("zero item limit consumes nothing", "", child.actual.takeBodyDetailsJsonl(0, 8))
-                assertEquals("negative item limit consumes nothing", "", child.actual.takeBodyDetailsJsonl(-1, 8))
-                assertEquals("zero byte budget consumes nothing", "", child.actual.takeBodyDetailsJsonl(1, 0))
-                assertEquals("negative byte budget consumes nothing", "", child.actual.takeBodyDetailsJsonl(1, -1))
-                assertEquals(4, child.actual.pendingDetailCount)
-                assertEquals(reportBeforeNoOpDrains, canonicalJson(child.actual.report()))
-                val firstExpected = child.expected.takeDetails(1)
-                val firstActual = child.actual.takeDetails(1)
-                assertEquals(canonicalJson(firstExpected), canonicalJson(firstActual))
-                assertState("legacy drain before JSONL", child)
-
-                // Even an 8-byte batch budget must return one whole first record.
-                val encoded = child.actual.takeBodyDetailsJsonl(limit = 8, maxUtf16Bytes = 8)
-                assertTrue("JSONL batch ends at a record boundary", encoded.endsWith("\n"))
-                assertFalse("JSONL batch has no blank records", encoded.contains("\n\n"))
-                assertEquals("one complete oversized record", 1, encoded.count { it == '\n' })
-                val records = encoded.dropLast(1).split('\n')
-                val expected = child.expected.takeDetails(records.size)
-                assertEquals(records.size, expected.length())
-                records.forEachIndexed { index, record ->
-                    assertEquals(canonicalJson(expected.getJSONObject(index)), canonicalJson(JSONObject(record)))
-                }
-                val returnedWord = JSONObject(records.single()).getString("word")
-                assertEquals(unusualWord, returnedWord)
-                val slash = 92.toChar()
-                assertTrue("quote is JSON escaped", encoded.contains(slash.toString() + "\""))
-                assertTrue("backslash is JSON escaped", encoded.contains(slash.toString() + slash))
-                assertTrue("control character is JSON escaped", encoded.contains(slash.toString() + "u0001"))
-                assertTrue("supplementary characters keep escaped surrogate pairs", encoded.contains(slash.toString() + "ud83d" + slash + "ude00"))
-                assertState("JSONL drain keeps readings and samples synchronized", child)
-
-                val tailExpected = child.expected.takeDetails(1)
-                val tailActual = child.actual.takeDetails(1)
-                assertEquals(canonicalJson(tailExpected), canonicalJson(tailActual))
-                assertState("legacy drain after JSONL", child)
-                assertEquals(4, child.actual.report().getInt("polyphonic"))
-                assertEquals(1, child.actual.pendingDetailCount)
-                val finalJsonl = child.actual.takeBodyDetailsJsonl(limit = 1, maxUtf16Bytes = 8 * 1024)
-                assertEquals(1, finalJsonl.count { it == '\n' })
-                val finalExpected = child.expected.takeDetails(1)
-                assertEquals(canonicalJson(finalExpected.getJSONObject(0)), canonicalJson(JSONObject(finalJsonl.dropLast(1))))
-                assertEquals(0, child.actual.pendingDetailCount)
-                assertEquals("empty queue returns empty JSONL", "", child.actual.takeBodyDetailsJsonl())
-                assertState("fully drained JSONL worker", child)
-
-                val longWord = "银行".repeat(1024)
-                compareBatch("large complete detail record", child, listOf(longWord))
-                assertEquals(1, child.actual.pendingDetailCount)
-                val largeJsonl = child.actual.takeBodyDetailsJsonl(limit = 1, maxUtf16Bytes = 8L * 1024L)
-                assertTrue("real detail record exceeds the configured batch budget", largeJsonl.length.toLong() * 2L > 8L * 1024L)
-                assertEquals(1, largeJsonl.count { it == '\n' })
-                val expectedLarge = child.expected.takeDetails(1).getJSONObject(0)
-                val actualLarge = JSONObject(largeJsonl.dropLast(1))
-                assertEquals(canonicalJson(expectedLarge), canonicalJson(actualLarge))
-                assertEquals(longWord, actualLarge.getString("word"))
-                assertState("large JSONL record remains complete", child)
-
-                for ((limit, byteBudget) in listOf(7 to 512L * 1024L, 256 to 2048L)) {
-                    compareBatch("multi-record JSONL batches", child, List(41) { "银行" })
-                    var drained = 0
-                    while (child.actual.pendingDetailCount > 0) {
-                        val pending = child.actual.pendingDetailCount
-                        val jsonl = child.actual.takeBodyDetailsJsonl(limit, byteBudget)
-                        assertTrue(jsonl.endsWith("\n"))
-                        val batchRows = jsonl.dropLast(1).split('\n')
-                        assertTrue(batchRows.size in 1..limit)
-                        if (limit == 7) assertEquals(minOf(7, pending), batchRows.size)
-                        if (batchRows.size > 1) assertTrue(jsonl.length.toLong() * 2L <= byteBudget)
-                        val expectedBatch = child.expected.takeDetails(batchRows.size)
-                        assertEquals(batchRows.size, expectedBatch.length())
-                        batchRows.forEachIndexed { index, row ->
-                            assertEquals(canonicalJson(expectedBatch.getJSONObject(index)), canonicalJson(JSONObject(row)))
-                        }
-                        drained += batchRows.size
-                        assertState("bounded JSONL batch keeps sample queue aligned", child)
-                    }
-                    assertEquals(41, drained)
-                }
-                expectFailure<IllegalArgumentException> { child.actual.takeBodyDetailsJsonl(1025) }
-                expectFailure<IllegalArgumentException> { child.actual.takeBodyDetailsJsonl(1, 512L * 1024L + 1) }
-                assertState("rejected oversized JSONL budgets do not consume state", child)
-            }
-        }
-
-        sessions(ProcessOptions(mode = ProcessMode.PINYIN_ONLY), zip = true).use { parent ->
-            freeze(parent)
-            worker(parent, 1).use { child ->
-                compareBatch("ZIP worker stays on object drain", child, listOf("银行"))
-                val before = canonicalJson(child.actual.report())
-                expectFailure<IllegalArgumentException> { child.actual.takeBodyDetailsJsonl() }
-                assertEquals(before, canonicalJson(child.actual.report()))
-                assertEquals(1, child.actual.pendingDetailCount)
             }
         }
     }
@@ -769,7 +661,6 @@ class NativeDictionaryAndroidTest {
                     { pair.actual.convertLines(arrayOf("你好")); Unit },
                     { pair.actual.report(); Unit },
                     { pair.actual.takeDetails(); Unit },
-                    { pair.actual.takeBodyDetailsJsonl(); Unit },
                     { pair.actual.takeDeferredEvents(); Unit },
                     { pair.actual.pendingDetailCount; Unit },
                     { pair.actual.outputLineCount; Unit },

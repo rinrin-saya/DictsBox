@@ -114,26 +114,6 @@ enum class ExportConflictMode(val label: String) {
 internal fun exportConflictMode(requested: ExportConflictMode, hasReferencedOutputs: Boolean): ExportConflictMode =
     if (hasReferencedOutputs && requested == ExportConflictMode.OVERWRITE) ExportConflictMode.RENAME else requested
 
-internal fun selectExportTargetName(
-    requestedName: String,
-    conflictMode: ExportConflictMode,
-    existingNames: Collection<String>,
-    directoryNames: Collection<String> = emptySet(),
-    protectedNames: Collection<String> = emptySet(),
-): String {
-    val safeName = ExportNaming.safeName(requestedName)
-    val occupied = existingNames + directoryNames + protectedNames
-    return when (conflictMode) {
-        ExportConflictMode.OVERWRITE ->
-            if (safeName in directoryNames || safeName in protectedNames) {
-                ExportNaming.uniqueName(safeName, occupied)
-            } else {
-                safeName
-            }
-        ExportConflictMode.RENAME -> ExportNaming.uniqueName(safeName, occupied)
-    }
-}
-
 enum class MultiFileExportMode(val label: String) {
     ASK("每次询问"),
     FILE("文件"),
@@ -220,17 +200,6 @@ data class ExternalOutputReceipt(
 internal fun ExternalOutputReceipt.matches(id: String, revision: Long): Boolean =
     isValid() && outputId == id && this.revision == revision
 
-data class ReadingLineOverride(
-    val line: Int,
-    val pinyinColumn: Int,
-    val wordColumn: Int = 1,
-    val auxSeparator: String = ";",
-    val tokenSeparator: String? = null,
-    val alignFlypy: Boolean = false,
-    val expectedWord: String? = null,
-    val syllableOverrides: Map<Int, String> = emptyMap(),
-)
-
 data class ExportEntry(
     val name: String,
     val file: File,
@@ -238,7 +207,6 @@ data class ExportEntry(
     val outputId: String? = null,
     val revision: Long = 0L,
     val receipt: ExternalOutputReceipt? = null,
-    val lineOverrides: List<ReadingLineOverride> = emptyList(),
 )
 
 data class ExportPayload(

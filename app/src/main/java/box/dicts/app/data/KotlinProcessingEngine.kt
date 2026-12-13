@@ -1,7 +1,6 @@
 package box.dicts.app.data
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.ensureActive
@@ -244,15 +243,12 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                         // Record ownership inside this boundary: cancellation while returning
                         // must still clean up files from a just-completed native operation.
                         runInterruptible {
-                            val preparationStarted = System.nanoTime()
                             val activePinyin = ensureLoaded(checkActive)
                             checkActive()
                             // One immutable table snapshot for the whole input, including every ZIP entry.
                             val auxiliaryTable = if (options.mode == ProcessMode.PINYIN_ONLY || options.mode == ProcessMode.AUX_STRIP) {
                                 emptyMap()
                             } else auxTables.snapshotMap(options.auxType, options.customAuxFingerprint, checkActive)
-                            val preparationMillis = (System.nanoTime() - preparationStarted) / 1_000_000.0
-                            Log.i("DictsBoxTiming", "stage=initializationAndAuxSnapshot elapsedMs=" + preparationMillis)
                             val outcome = if (file.name.endsWith(".zip", ignoreCase = true)) {
                                 processZip(activePinyin, file, options, auxiliaryTable, started, onProgress, checkActive)
                             } else processText(activePinyin, file, options, auxiliaryTable, started, onProgress, checkActive)
@@ -357,19 +353,16 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         try {
             val writer = AmbiguousDetailWriter(ProcessingArtifactCache(appContext).details)
             detailWriter = writer
-            val timings = ProcessingTimings()
             val totalBytes = file.file.length().coerceAtLeast(1L)
             val activeSource = CountingInputStream(FileInputStream(file.file).buffered(READ_BUFFER_CHARS))
             source = activeSource
             val lineInput = activeSource
             var lastProgressAt = 0L
-            var lineProgressFraction = 0f
-            fun reportProgress(fraction: Float = lineProgressFraction, force: Boolean = false) {
-                lineProgressFraction = fraction.coerceIn(lineProgressFraction, 0.99f)
+            fun reportProgress(force: Boolean = false) {
                 val now = System.nanoTime()
                 if (!force && now - lastProgressAt < PROGRESS_INTERVAL_NS) return
                 lastProgressAt = now
-                onProgress(lineProgressFraction)
+                onProgress((activeSource.count.toFloat() / totalBytes).coerceIn(0f, 0.99f))
             }
             onProgress(0f)
             val out = BufferedOutputStream(
@@ -380,18 +373,13 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                 val report = processLines(
                     pinyin, lineInput, options, out, checkActive, closeInput = true,
                     fileName = file.name, fileId = file.id,
-                    fileModifiedAt = file.file.lastModified(), detailWriter = writer, timings = timings, auxiliaryTable = auxiliaryTable,
-                    sourceByteTotal = totalBytes,
-                    sourceBytesRead = { activeSource.count },
-                ) { fraction -> reportProgress(fraction) }
-                val flushStarted = System.nanoTime()
+                    fileModifiedAt = file.file.lastModified(), detailWriter = writer, auxiliaryTable = auxiliaryTable,
+                ) { reportProgress() }
                 out.flush()
                 out.close()
                 writer.close()
-                timings.finalFlush += System.nanoTime() - flushStarted
                 reportProgress(force = true)
                 val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
-                timings.log("text", elapsed * 1000.0)
                 val result = buildResult(file.name, report, elapsed, writer.summaries())
                 checkActive()
                 val outcome = ProcessOutcome(result, listOf(ProcessOutput(file.name, outputFile, outputFile.length(), result)))
@@ -428,7 +416,6 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         try {
             val writer = AmbiguousDetailWriter(ProcessingArtifactCache(appContext).details)
             detailWriter = writer
-            val timings = ProcessingTimings()
             val totalBytes = file.file.length().coerceAtLeast(1L)
             val activeSource = CountingInputStream(FileInputStream(file.file).buffered(READ_BUFFER_CHARS))
             source = activeSource
@@ -490,45 +477,21 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                         continue
                     }
                     // Decompress one dictionary entry under the existing ZIP budget before parallel row reads.
-                    val entryStartBytes = activeSource.count
                     val stagedEntry = newOutputFile(".txt")
                     var stagingFailure: Throwable? = null
                     try {
                         BufferedOutputStream(
                             SpaceCheckingOutputStream(FileOutputStream(stagedEntry), stagedEntry.parentFile!!),
                             READ_BUFFER_CHARS,
-                        ).use { stagedOutput ->
-                            copyStream(boundedEntry, stagedOutput, checkActive) {
-                                val now = System.nanoTime()
-                                if (now - lastProgressAt >= PROGRESS_INTERVAL_NS) {
-                                    lastProgressAt = now
-                                    val stagedCompressed = (activeSource.count - entryStartBytes).coerceAtLeast(0L)
-                                    val effectiveBytes = entryStartBytes + (stagedCompressed * 0.12f).toLong()
-                                    onProgress((effectiveBytes.toFloat() / totalBytes).coerceIn(0f, 0.99f))
-                                }
-                            }
-                        }
+                        ).use { stagedOutput -> copyStream(boundedEntry, stagedOutput, checkActive) { reportProgress() } }
                         activeZipIn.closeEntry()
-                        val entrySpanBytes = (activeSource.count - entryStartBytes).coerceAtLeast(0L)
-                        val stagedTotalBytes = stagedEntry.length().coerceAtLeast(1L)
                         activeZipOut.putNextEntry(ZipEntry(name))
                         val report = FileInputStream(stagedEntry).use { stagedInput ->
-                            val countedStaged = CountingInputStream(stagedInput.buffered(READ_BUFFER_CHARS))
                             processLines(
-                                pinyin, countedStaged, options, activeZipOut, checkActive, closeInput = true,
+                                pinyin, stagedInput, options, activeZipOut, checkActive, closeInput = true,
                                 fileName = file.name + " / " + name, fileId = file.id + "/" + entries,
-                                fileModifiedAt = file.file.lastModified(), detailWriter = writer, timings = timings, auxiliaryTable = auxiliaryTable, zipEntryName = name,
-                                sourceByteTotal = stagedTotalBytes,
-                                sourceBytesRead = { countedStaged.count },
-                            ) { entryFraction ->
-                                val now = System.nanoTime()
-                                if (now - lastProgressAt >= PROGRESS_INTERVAL_NS) {
-                                    lastProgressAt = now
-                                    val weightedEntry = (0.12f + 0.88f * entryFraction.coerceIn(0f, 1f)).coerceIn(0f, 1f)
-                                    val effectiveBytes = entryStartBytes + (entrySpanBytes.toDouble() * weightedEntry).toLong()
-                                    onProgress((effectiveBytes.toFloat() / totalBytes).coerceIn(0f, 0.99f))
-                                }
-                            }
+                                fileModifiedAt = file.file.lastModified(), detailWriter = writer, auxiliaryTable = auxiliaryTable, zipEntryName = name,
+                            ) { reportProgress() }
                         }
                         activeZipOut.closeEntry()
                         totalLines = Math.addExact(totalLines, report.optInt("no", 0))
@@ -554,12 +517,10 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                     }
                 }
                 if (entries == 0) throw ProcessingException("ZIP 中没有可读取的条目")
-                val flushStarted = System.nanoTime()
                 activeZipOut.finish()
                 activeOut.flush()
                 activeZipOut.close()
                 writer.close()
-                timings.finalFlush += System.nanoTime() - flushStarted
             } finally {
                 runCatching { zipOut?.close() }
                 runCatching { out?.close() }
@@ -567,7 +528,6 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
             }
             checkActive()
             val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
-            timings.log("zip", elapsed * 1000.0)
             val summaries = writer.summaries()
             val result = ProcessResult(
                 totalLines = totalLines,
@@ -598,62 +558,6 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
 
     private data class ChunkLine(val raw: String, val delimiter: String, val sourceLine: Int, val inputUnits: Long)
 
-    private data class ChunkTimings(
-        val nativeConvert: Long,
-        val bodyWrite: Long,
-        val detailBridge: Long,
-        val detailWrite: Long,
-        val reportEvents: Long,
-    )
-
-    /** Worker stage sums overlap; coordinator timers and total wall time are separate. */
-    private class ProcessingTimings {
-        var chunks = 0
-        var nativePlanInit = 0L
-        var nativeConvert = 0L
-        var bodyWrite = 0L
-        var detailBridge = 0L
-        var detailWrite = 0L
-        var reportEvents = 0L
-        var await = 0L
-        var outputCopy = 0L
-        var detailPersist = 0L
-        var reportReduction = 0L
-        var finalFlush = 0L
-
-        fun add(chunk: ChunkTimings) {
-            chunks++
-            nativeConvert += chunk.nativeConvert
-            bodyWrite += chunk.bodyWrite
-            detailBridge += chunk.detailBridge
-            detailWrite += chunk.detailWrite
-            reportEvents += chunk.reportEvents
-        }
-
-        fun log(kind: String, totalMs: Double) {
-            fun ms(nanos: Long) = nanos / 1_000_000.0
-            // Do not write dictionary filenames or contents into performance logs.
-            val message = buildString {
-                append("kind=").append(kind)
-                append(" totalMs=").append(totalMs)
-                append(" chunks=").append(chunks)
-                append(" workerStagesAreSummed=true")
-                append(" nativePlanInitMs=").append(ms(nativePlanInit))
-                append(" nativeConvertMs=").append(ms(nativeConvert))
-                append(" bodyWriteAndCloseMs=").append(ms(bodyWrite))
-                append(" detailBridgeMs=").append(ms(detailBridge))
-                append(" detailWriteAndCloseMs=").append(ms(detailWrite))
-                append(" reportEventsMs=").append(ms(reportEvents))
-                append(" awaitMs=").append(ms(await))
-                append(" orderedOutputCopyMs=").append(ms(outputCopy))
-                append(" orderedDetailPersistMs=").append(ms(detailPersist))
-                append(" reportReductionMs=").append(ms(reportReduction))
-                append(" finalFlushMs=").append(ms(finalFlush))
-            }
-            Log.i("DictsBoxTiming", message)
-        }
-    }
-
     private data class ProcessedChunk(
         val outputFile: File,
         val report: JSONObject,
@@ -663,7 +567,6 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         val inputUnits: Long,
         val submittedAtNanos: Long,
         val completedAtNanos: Long,
-        val timings: ChunkTimings,
     )
 
     private class ChunkTask(
@@ -825,12 +728,9 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         fileId: String,
         fileModifiedAt: Long,
         detailWriter: AmbiguousDetailWriter,
-        timings: ProcessingTimings,
         auxiliaryTable: Map<String, String>,
         zipEntryName: String? = null,
-        sourceByteTotal: Long = 1L,
-        sourceBytesRead: () -> Long = { 0L },
-        onProgress: (Float) -> Unit,
+        onProgress: () -> Unit,
     ): JSONObject {
         val session = NativeDictionarySession(appContext.assets, options, pinyin, checkActive, auxiliaryTable)
         session.zipOutputCoordinates = zipEntryName != null
@@ -848,21 +748,9 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
         var prefixReportAdded = false
         var currentLines = ArrayList<ChunkLine>()
         var currentInputUnits = 0L
-        var totalSubmittedUnits = 0L
-        var completedUnits = 0L
-        var readerFinished = false
         var linesSinceProgress = 0
         var outputLineOffset = 0
         var successful = false
-
-        fun emitLineProgress() {
-            if (totalSubmittedUnits <= 0L || completedUnits <= 0L) return
-            val safeTotalBytes = sourceByteTotal.coerceAtLeast(1L)
-            val bytesRead = sourceBytesRead().coerceIn(0L, safeTotalBytes)
-            val readFraction = if (readerFinished) 1f else (bytesRead.toFloat() / safeTotalBytes.toFloat()).coerceIn(0f, 1f)
-            val completedRatio = (completedUnits.toDouble() / totalSubmittedUnits.toDouble()).toFloat().coerceIn(0f, 1f)
-            onProgress((readFraction * completedRatio).coerceIn(0f, 0.99f))
-        }
 
         fun writePrefix(converted: String?, delimiter: String) {
             if (converted == null) return
@@ -918,22 +806,13 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
 
         fun completeOldest() {
             val task = pending.peekFirst() ?: return
-            val waitStarted = System.nanoTime()
             val completed = awaitChunk(task, checkActive)
-            timings.await += System.nanoTime() - waitStarted
             checkActive()
-            timings.add(completed.timings)
             synchronized(rowOutputLock) { writer.flush() }
-            val copyStarted = System.nanoTime()
             FileInputStream(completed.outputFile).use { copyStream(it, output, checkActive) }
-            timings.outputCopy += System.nanoTime() - copyStarted
-            val detailStarted = System.nanoTime()
             appendChunkDetails(completed.detailFile, outputLineOffset)
-            timings.detailPersist += System.nanoTime() - detailStarted
             outputLineOffset += completed.outputLineCount
-            val reductionStarted = System.nanoTime()
             report.add(completed.report, completed.events, deferredSpecial = options.specialFormat != null)
-            timings.reportReduction += System.nanoTime() - reductionStarted
             if (completed.outputFile.exists() && !completed.outputFile.delete()) {
                 throw java.io.IOException("无法清理有序输出块临时文件")
             }
@@ -942,9 +821,8 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
             }
             pending.removeFirst()
             inUse[task.slot] = false
-            completedUnits += completed.inputUnits
             adaptive.observe(completed)
-            emitLineProgress()
+            onProgress()
         }
 
         fun submitCurrentChunk() {
@@ -986,28 +864,18 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                 reader.forEachLine { raw, delimiter ->
                     checkActive()
                     val lineNumber = ++sourceLine
-                    val units = (raw.length.toLong() + delimiter.length).coerceAtLeast(1L) * 2L
                     if (!bodyStarted && !session.isBodyCandidate(raw)) {
                         writePrefix(session.convertLine(raw, delimiter), delimiter)
                         drainPrefixDetails()
-                        totalSubmittedUnits += units
-                        completedUnits += units
-                        if (++linesSinceProgress >= 64) {
-                            linesSinceProgress = 0
-                            emitLineProgress()
-                        }
                     } else {
                         if (!bodyStarted) {
-                            val planStarted = System.nanoTime()
                             session.prepareForChunks()
-                            timings.nativePlanInit += System.nanoTime() - planStarted
                             outputLineOffset = session.outputLineCount
                             report.add(session.report(), emptyList(), deferredSpecial = false)
                             prefixReportAdded = true
                             bodyStarted = true
-                            // Reset active rate baseline right after one-time C++ plan initialization.
-                            if (completedUnits == 0L) onProgress(0f)
                         }
+                        val units = (raw.length.toLong() + delimiter.length) * 2L
                         if (currentLines.isNotEmpty() &&
                             (currentLines.size >= ROW_CHUNK_MAX_LINES || currentInputUnits + units > ROW_CHUNK_MAX_UTF16_BYTES)
                         ) {
@@ -1015,13 +883,15 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                         }
                         currentLines.add(ChunkLine(raw, delimiter, lineNumber, units))
                         currentInputUnits += units
-                        totalSubmittedUnits += units
                         if (currentLines.size >= ROW_CHUNK_MAX_LINES || currentInputUnits >= ROW_CHUNK_MAX_UTF16_BYTES) {
                             submitCurrentChunk()
                         }
                     }
+                    if (++linesSinceProgress >= 64) {
+                        linesSinceProgress = 0
+                        onProgress()
+                    }
                 }
-                readerFinished = true
             } finally {
                 if (closeInput) reader.close()
             }
@@ -1030,7 +900,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
             if (!prefixReportAdded) report.add(session.report(), emptyList(), deferredSpecial = false)
             checkActive()
             synchronized(rowOutputLock) { writer.flush() }
-            onProgress(0.99f)
+            onProgress()
             successful = true
             return report.toJson()
         } finally {
@@ -1083,12 +953,6 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                 val activeDetailFile = newOutputFile(".txt")
                 detailFile = activeDetailFile
                 detailFileRef.set(activeDetailFile)
-                var nativeConvertNanos = 0L
-                var bodyWriteNanos = 0L
-                var detailBridgeNanos = 0L
-                var detailWriteNanos = 0L
-                var detailCloseStarted = 0L
-                var bodyCloseStarted = 0L
                 val rawOutput = BufferedOutputStream(
                     SerializedSpaceCheckingOutputStream(FileOutputStream(outputFile), outputFile.parentFile!!, rowOutputLock),
                     READ_BUFFER_CHARS,
@@ -1111,10 +975,7 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                                 end++
                             }
                             // A large legal line is processed alone, never truncated.
-                            val convertStarted = System.nanoTime()
                             val converted = session.convertLines(Array(end - first) { lines[first + it].raw })
-                            nativeConvertNanos += System.nanoTime() - convertStarted
-                            val bodyWriteStarted = System.nanoTime()
                             for (index in converted.indices) {
                                 workerCheckActive()
                                 val value = converted[index]
@@ -1122,46 +983,26 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                                 writer.write(value)
                                 writer.write(lines[first + index].delimiter)
                             }
-                            bodyWriteNanos += System.nanoTime() - bodyWriteStarted
                             while (session.pendingDetailCount > 0) {
                                 workerCheckActive()
-                                val bridgeStarted = System.nanoTime()
-                                if (zipEntryName == null) {
-                                    val jsonl = session.takeBodyDetailsJsonl(POLYPHONIC_BATCH, MAX_DETAIL_BATCH_UTF16_BYTES)
-                                    detailBridgeNanos += System.nanoTime() - bridgeStarted
-                                    check(jsonl.isNotEmpty()) { "原生详情排空未取得进展" }
-                                    val writeStarted = System.nanoTime()
-                                    detailWriter.write(jsonl)
-                                    detailWriteNanos += System.nanoTime() - writeStarted
-                                } else {
-                                    val batch = session.takeDetails(POLYPHONIC_BATCH)
-                                    detailBridgeNanos += System.nanoTime() - bridgeStarted
-                                    if (batch.length() == 0) break
-                                    repeat(batch.length()) { index ->
-                                        batch.optJSONObject(index)?.optJSONObject("zipTarget")?.put("entryName", zipEntryName)
-                                    }
-                                    val writeStarted = System.nanoTime()
-                                    for (index in 0 until batch.length()) {
-                                        val detail = batch.optJSONObject(index) ?: continue
-                                        detailWriter.write(detail.toString())
-                                        detailWriter.write("\n")
-                                    }
-                                    detailWriteNanos += System.nanoTime() - writeStarted
+                                val batch = session.takeDetails(POLYPHONIC_BATCH)
+                                if (batch.length() == 0) break
+                                if (zipEntryName != null) repeat(batch.length()) { index ->
+                                    batch.optJSONObject(index)?.optJSONObject("zipTarget")?.put("entryName", zipEntryName)
+                                }
+                                for (index in 0 until batch.length()) {
+                                    val detail = batch.optJSONObject(index) ?: continue
+                                    detailWriter.write(detail.toString())
+                                    detailWriter.write("\n")
                                 }
                             }
                             first = end
                         }
-                        detailCloseStarted = System.nanoTime()
                     }
-                    detailWriteNanos += System.nanoTime() - detailCloseStarted
-                    bodyCloseStarted = System.nanoTime()
                 }
-                bodyWriteNanos += System.nanoTime() - bodyCloseStarted
                 workerCheckActive()
-                val reportStarted = System.nanoTime()
                 val rowReport = session.report()
                 val events = session.takeDeferredEvents()
-                val reportNanos = System.nanoTime() - reportStarted
                 val result = ProcessedChunk(
                     outputFile = outputFile,
                     report = rowReport,
@@ -1171,7 +1012,6 @@ class KotlinProcessingEngine(context: Context) : ProcessingEngine {
                     inputUnits = chunkInputUnits,
                     submittedAtNanos = submittedAtNanos,
                     completedAtNanos = System.nanoTime(),
-                    timings = ChunkTimings(nativeConvertNanos, bodyWriteNanos, detailBridgeNanos, detailWriteNanos, reportNanos),
                 )
                 successful = true
                 result
