@@ -31,7 +31,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -316,6 +315,7 @@ private fun ImportCard(onImport: () -> Unit) {
 @Composable
 private fun HomeStatusCard(state: DictUiState) {
     val p = DictTheme.palette
+    val result = state.result
     val active = state.processing
     val progress = if (active) state.progress.coerceIn(0f, 1f) else 0f
     val percent = (progress * 100).toInt()
@@ -364,6 +364,8 @@ private fun HomeStatusCard(state: DictUiState) {
                 }
                 Spacer(Modifier.width(12.dp))
                 Text(if (active) "正在处理" else if (state.queuePaused && state.queueFiles.isNotEmpty()) "等待继续处理" else "待导入词库", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.text)
+                Spacer(Modifier.weight(1f))
+                Text("${formatNumber(if (active) result.totalLines else 0)} 行", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.accent)
             }
             Box(
                 modifier = Modifier
@@ -516,14 +518,15 @@ private fun RecentCard(files: List<DictFile>, onOpenFile: (String) -> Unit) {
     DictCard(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp),
-    ) {
+            .padding(horizontal = 24.dp)
+            .height((maxOf(files.size, 1) * 54).dp)
+                ) {
         if (files.isEmpty()) {
-            Box(Modifier.fillMaxWidth().height(54.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("暂无处理记录", fontSize = 12.5.sp, color = p.text3)
             }
         } else {
-            Column(Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxSize()) {
                 files.forEachIndexed { index, file ->
                     key(file.id ?: index) {
                         RecentRow(
@@ -564,6 +567,7 @@ private fun RecentRow(
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .height(54.dp)
             .clickable(
                 interactionSource = interaction,
                 indication = indication,
@@ -571,9 +575,8 @@ private fun RecentRow(
     ) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 54.dp)
-                .padding(start = 8.dp, end = 17.dp, top = 4.dp, bottom = 4.dp),
+                .fillMaxSize()
+                .padding(start = 8.dp, end = 17.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -586,19 +589,19 @@ private fun RecentRow(
                 Icon(MiuixIcons.Symbol.File.toImageVector(), contentDescription = null, modifier = Modifier.size(18.dp), tint = p.onTint)
             }
             Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    name,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = p.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Column {
+                Text(name, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = p.text)
                 Spacer(Modifier.height(4.dp))
-                FileDescriptionLine(time = formatModifiedTime(processedAt), meta = meta)
+                // 时间放在状态文案前面，与词库页同格式 yy-MM-dd HH:mm:ss；未知时不显示。
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    formatModifiedTime(processedAt)?.let { time ->
+                        Text(time, fontSize = 11.sp, color = p.text2)
+                        Text(" · ", fontSize = 11.sp, color = p.text2)
+                    }
+                    Text(meta, fontSize = 11.sp, color = p.text2)
+                }
             }
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.weight(1f))
             recentBadge(status)?.let { (label, highlighted) ->
                 StatusBadge(label, highlighted)
                 Spacer(Modifier.width(8.dp))

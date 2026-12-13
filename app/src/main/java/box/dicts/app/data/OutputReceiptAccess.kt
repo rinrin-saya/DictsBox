@@ -24,7 +24,7 @@ internal object OutputReceiptAccess {
 
     fun copyFile(file: File, out: OutputStream? = null, checkActive: () -> Unit = {}): OutputDigest {
         if (!Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) throw IOException("内部结果不可读")
-        return ManagedOutputStreamCodec.openInput(file).use { transfer(it, out, checkActive, null) }
+        return file.inputStream().use { transfer(it, out, checkActive, null) }
     }
 
     fun persistReadGrant(context: Context, uri: Uri): String? = runCatching {
@@ -142,9 +142,7 @@ internal object OutputReceiptAccess {
     }
 
     fun fileMatches(file: File, receipt: ExternalOutputReceipt): Boolean = runCatching {
-        if (!ManagedOutputStreamCodec.isGzip(file) && file.length() != receipt.sizeBytes) return@runCatching false
-        val actual = digestFile(file)
-        actual.sizeBytes == receipt.sizeBytes && actual.sha256 == receipt.sha256
+        file.length() == receipt.sizeBytes && digestFile(file).sha256 == receipt.sha256
     }.getOrDefault(false)
 
     fun isManagedOutput(directory: File, output: ProcessOutput): Boolean = runCatching {
