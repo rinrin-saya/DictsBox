@@ -74,7 +74,8 @@ class ExportStore(private val context: Context) {
                 val sameFile = receipt.localPath?.let { path ->
                     runCatching { File(path).canonicalFile == localBase.canonicalFile }.getOrDefault(true)
                 } ?: false
-                !sameFile
+                // Protect the receipt only when it is also the sole local base for this output.
+                sameFile
             }
         }
     }
