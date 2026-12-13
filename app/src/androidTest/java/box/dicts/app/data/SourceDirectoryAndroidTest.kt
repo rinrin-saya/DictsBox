@@ -74,7 +74,7 @@ class SourceDirectoryAndroidTest {
         if (::root.isInitialized) check(root.deleteRecursively())
     }
 
-    private fun resolver(open: () -> ParcelFileDescriptor, queryChildren: (Uri) -> Cursor? = { null }): ContentResolver {
+    private fun resolver(queryChildren: (Uri) -> Cursor? = { null }, open: () -> ParcelFileDescriptor): ContentResolver {
         val provider = object : ContentProvider() {
         override fun onCreate() = true
         override fun getType(uri: Uri) = "application/octet-stream"
