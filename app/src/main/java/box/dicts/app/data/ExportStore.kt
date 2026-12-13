@@ -63,11 +63,19 @@ class ExportStore(private val context: Context) {
         protectedReceipts: List<ExternalOutputReceipt>,
     ): List<ExternalOutputReceipt> {
         if (protectedReceipts.isEmpty()) return emptyList()
-        val replaceableIds = payload.entries.mapNotNullTo(mutableSetOf()) { entry ->
-            if (entry.lineOverrides.isEmpty()) entry.outputId else null
-        }
         return protectedReceipts.filter { receipt ->
-            receipt.isValid() && (receipt.archiveEntry != null || receipt.outputId !in replaceableIds)
+            receipt.isValid() && (receipt.archiveEntry != null || payload.entries.none { entry ->
+                if (entry.outputId != receipt.outputId) return@none false
+                if (entry.lineOverrides.isEmpty()) return@none true
+
+                // A patched export may replace its receipt only while the unpatched base is
+                // independently available; otherwise that receipt is still the sole source.
+                val localBase = entry.file.takeIf { it.isFile } ?: return@none false
+                val sameFile = receipt.localPath?.let { path ->
+                    runCatching { File(path).canonicalFile == localBase.canonicalFile }.getOrDefault(true)
+                } ?: false
+                !sameFile
+            })
         }
     }
 
