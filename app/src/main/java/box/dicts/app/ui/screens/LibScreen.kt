@@ -12,17 +12,20 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +44,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -50,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
@@ -421,6 +426,56 @@ internal fun libraryFileDescription(meta: String): String = meta
         "缓存已清理，请重新导入",
     )
 
+// 只识别 formatSize 生成的前缀；旧记录可能使用整数、本地数字或不同的小数点。
+private val fileSizePrefix = Regex("""\p{Nd}+(?:[.,٫]\p{Nd}+)? (?:B|KB|MB)""")
+
+@Composable
+internal fun FileDescriptionLine(time: String?, meta: String) {
+    val color = DictTheme.palette.text2
+    val size = remember(meta) { meta.substringBefore(" · ").takeIf { fileSizePrefix.matches(it) } }
+    val fixed = listOfNotNull(time, size).joinToString(" · ")
+    val description = if (size == null) meta else meta.substringAfter(" · ", "")
+    if (description.isEmpty()) {
+        Text(fixed, fontSize = 11.sp, color = color)
+        return
+    }
+
+    Layout(
+        content = {
+            if (fixed.isNotEmpty()) {
+                Text(fixed, fontSize = 11.sp, color = color)
+                Text(" · ", fontSize = 11.sp, color = color, maxLines = 1)
+            }
+            key(description) {
+                Text(
+                    description.replace('\n', ' ').replace('\r', ' '),
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    fontSize = 11.sp,
+                    color = color,
+                    maxLines = 1,
+                )
+            }
+        },
+    ) { items, constraints ->
+        val width = constraints.maxWidth
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val prefix = if (fixed.isNotEmpty()) items[0].measure(loose) else null
+        val separator = if (prefix != null) items[1].measure(loose) else null
+        val start = (prefix?.width ?: 0) + (separator?.width ?: 0)
+        // 窄屏或多徽标时，若连短说明或最小滑动区域都放不下，仅将说明移到下一行。
+        val text = items.last()
+        val below = prefix != null && width - start < minOf(48.dp.roundToPx(), text.maxIntrinsicWidth(Constraints.Infinity))
+        val x = if (below) 0 else start
+        val y = if (below) prefix?.height ?: 0 else 0
+        val detail = text.measure(loose.copy(maxWidth = width - x))
+        layout(width, maxOf(prefix?.height ?: 0, y + detail.height)) {
+            prefix?.placeRelative(0, 0)
+            if (!below) separator?.placeRelative(prefix?.width ?: 0, 0)
+            detail.placeRelative(x, y)
+        }
+    }
+}
+
 /** 文件沿用导入时的配置关联，但标记条件读取当前管理列表。 */
 private fun DictFile.hasSpecialMarker(specialFormatIds: Set<String>): Boolean =
     specialFormat?.let { it.id in specialFormatIds } == true
@@ -494,7 +549,6 @@ private fun LibRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 24.dp)
-            .height(54.dp)
             .then(cap)
             .background(p.card)
             .then(
@@ -518,8 +572,9 @@ private fun LibRow(
     ) {
         Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(start = 8.dp, end = 16.dp),
+                .fillMaxWidth()
+                .heightIn(min = 54.dp)
+                .padding(start = 8.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (selectionMode) {
@@ -559,12 +614,7 @@ private fun LibRow(
                 // 取消显示取消时刻，其他状态显示处理完成时刻；未知时不回退。
                 val processedTime = file.displayTimeMillis
                 val processed = remember(processedTime) { processedTime?.let { formatModified(it) } }
-                Text(
-                    if (processed != null) processed + " · " + libraryFileDescription(file.meta) else libraryFileDescription(file.meta),
-                    fontSize = 11.sp,
-                    color = p.text2,
-                    maxLines = 1,
-                )
+                FileDescriptionLine(time = processed, meta = libraryFileDescription(file.meta))
             }
             if (!selectionMode) {
                 Spacer(Modifier.width(8.dp))
