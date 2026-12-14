@@ -2061,14 +2061,16 @@ class MainViewModel(
         val sourceWriteback = snapshot.exportPathMode == ExportPathMode.SOURCE || snapshot.exportToSourceDirectory
         pendingExport = target
         if (!sourceWriteback && snapshot.exportDirectoryUri == null && !exportStore.canWriteDefaultDownload()) return false
-        viewModelScope.launch(Dispatchers.IO) {
-            // Destination protection, writing and receipt publication use the same lock as editing.
-            outputPatchMutex.withLock { saveConfiguredExport(target, snapshot, sourceWriteback) }
-        }
-        return true
+        return launchBackground("导出词库") {
+            withContext(Dispatchers.IO) {
+                // Destination protection, writing and receipt publication use the same lock as editing.
+                outputPatchMutex.withLock { saveConfiguredExport(target, snapshot, sourceWriteback) }
+            }
+        } != null
     }
 
     private suspend fun saveConfiguredExport(original: ExportPayload, snapshot: DictUiState, sourceWriteback: Boolean) {
+        val activeContext = coroutineContext
         val (target, protectedReceipts, sourceCandidates) = withContext(Dispatchers.Main.immediate) {
             val refreshed = currentExportPayload(original) ?: return@withContext null
             val receipts = outputsByFile.values.flatten().mapNotNull { output ->
@@ -2127,6 +2129,7 @@ class MainViewModel(
                     directoryName = snapshot.exportDirectoryName,
                     conflictMode = conflictMode,
                     protectedReceipts = protectedReceipts,
+                    checkActive = { activeContext.ensureActive() },
                 )
             } else {
                 val savedResults = mutableListOf<ExportWriteResult>()
@@ -2161,6 +2164,7 @@ class MainViewModel(
                                 directoryPath = localDirectoryPath,
                                 conflictMode = conflictMode,
                                 protectedReceipts = protectedReceipts,
+                    checkActive = { activeContext.ensureActive() },
                             )
                         } else {
                             exportStore.save(
@@ -2170,6 +2174,7 @@ class MainViewModel(
                                 conflictMode = conflictMode,
                                 destinationDocumentId = source.parentDocumentId,
                                 protectedReceipts = protectedReceipts,
+                    checkActive = { activeContext.ensureActive() },
                             )
                         }
                         savedResults += savedFile
@@ -2232,12 +2237,15 @@ class MainViewModel(
 
     fun exportTo(uri: Uri) {
         val original = pendingExport ?: return
-        viewModelScope.launch {
+        launchBackground("导出词库") {
             outputPatchMutex.withLock {
                 val target = currentExportPayload(original) ?: return@withLock
                 val protected = outputsByFile.values.flatten().mapNotNull { it.receipt }.distinct()
                 try {
-                    val saved = withContext(Dispatchers.IO) { exportStore.writeToUri(target, uri, protected) }
+                    val activeContext = coroutineContext
+                    val saved = withContext(Dispatchers.IO) {
+                        exportStore.writeToUri(target, uri, protected) { activeContext.ensureActive() }
+                    }
                     val cleanup = commitExportResult(target, saved)
                     if (pendingExport === original) pendingExport = null
                     _state.update { it.copy(message = exportMessage(saved, cleanup, "已导出：" + saved.fileName)) }
