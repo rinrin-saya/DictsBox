@@ -1597,8 +1597,10 @@ class MainViewModel(
                                                     if (read < 0) break
                                                     gzOut.write(buffer, 0, read)
                                                 }
+                                                gzOut.finish()
+                                                gzOut.flush()
+                                                sink.fd.sync()
                                             }
-                                            sink.fd.sync()
                                         }
                                     }
                                     runCatching { output.file.delete() }
