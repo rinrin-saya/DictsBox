@@ -261,8 +261,8 @@ jobs:
         run: |
           set -euo pipefail
           printf "versionCode=%s\nversionName=%s\n" "$VERSION_CODE" "$VERSION_NAME" > version.properties
-          git config user.name "LikeLucia"
-          git config user.email "201879627+LikeLucia@users.noreply.github.com"
+          git config user.name "rinrin-saya"
+          git config user.email "201879627+rinrin-saya@users.noreply.github.com"
           git add version.properties
           git commit -m "chore: ${VERSION_MODE} version ${VERSION_NAME} (${VERSION_CODE})"
           # 并发推送时先 rebase 再推，避免被 fetch first 拒绝。
