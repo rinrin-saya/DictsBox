@@ -316,7 +316,6 @@ private fun ImportCard(onImport: () -> Unit) {
 @Composable
 private fun HomeStatusCard(state: DictUiState) {
     val p = DictTheme.palette
-    val result = state.result
     val active = state.processing
     val progress = if (active) state.progress.coerceIn(0f, 1f) else 0f
     val percent = (progress * 100).toInt()
@@ -365,8 +364,6 @@ private fun HomeStatusCard(state: DictUiState) {
                 }
                 Spacer(Modifier.width(12.dp))
                 Text(if (active) "正在处理" else if (state.queuePaused && state.queueFiles.isNotEmpty()) "等待继续处理" else "待导入词库", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.text)
-                Spacer(Modifier.weight(1f))
-                Text("${formatNumber(if (active) result.totalLines else 0)} 行", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.accent)
             }
             Box(
                 modifier = Modifier

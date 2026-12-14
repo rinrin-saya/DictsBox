@@ -27,7 +27,9 @@ class KotlinEngineMigrationAndroidTest {
     }
 
     private fun details(result: ProcessResult): List<String> = result.ambiguousFiles.flatMap { group ->
-        File(group.dataPath).readLines(Charsets.UTF_8)
+        AmbiguousDetailReader.readAllEntries(group).map { entry ->
+            AmbiguousDetailReader.toCanonicalJsonObject(entry).toString()
+        }
     }
 
     private suspend fun compare(

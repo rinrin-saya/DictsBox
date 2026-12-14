@@ -356,7 +356,7 @@ class LegacyJsProcessingEngine(context: Context) : ProcessingEngine {
     }
 
     private fun loadPinyinWeights(): String {
-        return appContext.assets.open("zi_weights.json.deflate").use { raw ->
+        return InstrumentationRegistry.getInstrumentation().context.assets.open("zi_weights.json.deflate").use { raw ->
             val inflater = Inflater(true)
             try {
                 InflaterInputStream(raw, inflater).bufferedReader(Charsets.UTF_8).use { it.readText() }
