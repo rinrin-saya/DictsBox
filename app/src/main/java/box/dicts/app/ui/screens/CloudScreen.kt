@@ -144,7 +144,6 @@ fun CloudScreen(
     var uploadToken by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<DownloadTask?>(null) }
     var directoryPickerPage by remember { mutableStateOf<Boolean?>(null) }
-    var conflictConfirmed by remember(state.upload) { mutableStateOf(false) }
     val enabled = (if (selectedPage == 0) state.downloadConfigurationReady else state.configurationReady) && !state.loading && !state.busy
     val targetSelected = state.profile.targetTree.isNotEmpty()
     LaunchedEffect(enabled, isActive, selectedPage) {
@@ -456,12 +455,11 @@ fun CloudScreen(
             if (!preview.privateRepository) CloudHint("上传后所有人可见")
             if (preview.conflicts.isNotEmpty()) {
                 CloudPaths(preview.conflicts)
-                CloudAction(if (conflictConfirmed) "已确认覆盖差异" else "允许覆盖以上差异", !state.busy) { conflictConfirmed = !conflictConfirmed }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 DictDialogCancelButton("取消", enabled = !state.busy, onClick = viewModel::dismissUpload, modifier = Modifier.weight(1f))
-                TextButton("上传", enabled = !state.busy && (preview.conflicts.isEmpty() || conflictConfirmed),
-                    onClick = { viewModel.confirmUpload(conflictConfirmed) }, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
+                TextButton(if (preview.conflicts.isNotEmpty()) "覆盖" else "上传", enabled = !state.busy,
+                    onClick = { viewModel.confirmUpload(preview.conflicts.isNotEmpty()) }, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
             }
         }
     }
@@ -514,7 +512,7 @@ private fun SyncPanel(state: CloudUiState, expanded: Boolean, onHeaderClick: () 
                             }
                             if (state.uploading && state.uploadTotalFiles > 0) {
                                 CloudHint("${state.uploadedFiles}/${state.uploadTotalFiles}",
-                                    Modifier.offset(y = 3.dp).semantics { contentDescription = "已上传文件数量" })
+                                    Modifier.offset(x = (-4).dp, y = 6.dp).semantics { contentDescription = "已上传文件数量" })
                             }
                         }
                         if (state.uploading) {

@@ -5,6 +5,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CancellationException
 
+private const val MAX_JSONL_DETAIL_RECORDS = 1024
+private const val MAX_JSONL_DETAIL_UTF16_BYTES = 512L * 1024L
+
 /**
  * Kotlin owns the one-time Rime prelude and the native handle, not body conversion.
  * Each worker owns a session; clones share only immutable native source tables/plan.
@@ -160,6 +163,19 @@ internal class NativeDictionarySession private constructor(
         return adjustCoordinates(JSONArray(NativeDictionaryNative.takeDetails(handle, limit.coerceAtLeast(0))))
     }
 
+    /** Encoded JSONL is only safe on non-ZIP body workers, never on a prefix/parent. */
+    internal fun takeBodyDetailsJsonl(limit: Int = 256, maxUtf16Bytes: Long = MAX_JSONL_DETAIL_UTF16_BYTES): String {
+        active()
+        require(handle != 0L && prefix == null && !zipOutputCoordinates) {
+            "JSONL 详情排空仅允许非 ZIP 原生正文工作会话"
+        }
+        if (limit <= 0 || maxUtf16Bytes <= 0L) return ""
+        require(limit <= MAX_JSONL_DETAIL_RECORDS) { "JSONL 详情批次超过 $MAX_JSONL_DETAIL_RECORDS 条预算" }
+        require(maxUtf16Bytes <= MAX_JSONL_DETAIL_UTF16_BYTES) { "JSONL 详情批次超过 UTF-16 字节预算" }
+        // Failure is fatal to the current worker; there is no legacy drain/replay fallback.
+        return NativeDictionaryNative.takeBodyDetailsJsonl(handle, limit, maxUtf16Bytes)
+    }
+
     private fun adjustCoordinates(details: JSONArray): JSONArray {
         if (prefixOutputLines != 0) for (index in 0 until details.length()) {
             details.optJSONObject(index)?.optJSONObject("zipTarget")?.let { target ->
@@ -236,6 +252,7 @@ private object NativeDictionaryNative {
     @JvmStatic external fun convert(handle: Long, lines: Array<String>): Array<String>
     @JvmStatic external fun report(handle: Long): String
     @JvmStatic external fun takeDetails(handle: Long, limit: Int): String
+    @JvmStatic external fun takeBodyDetailsJsonl(handle: Long, limit: Int, maxUtf16Bytes: Long): String
     @JvmStatic external fun takeEvents(handle: Long): String
     @JvmStatic external fun outputLineCount(handle: Long): Int
     @JvmStatic external fun pendingDetailCount(handle: Long): Int
