@@ -2164,7 +2164,7 @@ class MainViewModel(
                                 directoryPath = localDirectoryPath,
                                 conflictMode = conflictMode,
                                 protectedReceipts = protectedReceipts,
-                    checkActive = { activeContext.ensureActive() },
+                                checkActive = { activeContext.ensureActive() },
                             )
                         } else {
                             exportStore.save(
@@ -2174,7 +2174,7 @@ class MainViewModel(
                                 conflictMode = conflictMode,
                                 destinationDocumentId = source.parentDocumentId,
                                 protectedReceipts = protectedReceipts,
-                    checkActive = { activeContext.ensureActive() },
+                                checkActive = { activeContext.ensureActive() },
                             )
                         }
                         savedResults += savedFile

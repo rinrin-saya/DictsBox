@@ -239,40 +239,88 @@ class ExportStore(private val context: Context) {
             val originalInput = runCatching { resolver.openInputStream(uri) }.getOrNull()
             if (originalInput != null) {
                 destinationExisted = true
+                // Retain readable existing bytes so a failed explicit overwrite can roll back.
                 originalInput.use { input ->
                     val backupFile = File.createTempFile("dict-export-", ".tmp", context.cacheDir)
                     originalBackup = backupFile
                     FileOutputStream(backupFile).use { fileOutput ->
                         val output = SpaceCheckingOutputStream(fileOutput, context.cacheDir)
                         val buffer = ByteArray(64 * 1024)
-                        while (true) { checkActive(); val count = input.read(buffer); if (count < 0) break; output.write(buffer, 0, count) }
-                        output.flush(); fileOutput.fd.sync()
+                        while (true) {
+                            checkActive()
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            output.write(buffer, 0, count)
+                        }
+                        output.flush()
+                        fileOutput.fd.sync()
                     }
                 }
-            } else if (referencedTarget) throw IOException("无法读取待覆盖文件，未开始覆盖")
+            } else if (referencedTarget) {
+                throw IOException("无法读取待覆盖文件，未开始覆盖")
+            }
             if (sourceAliasesTarget) {
+                // Read and verify the source fully before truncating the same provider document.
                 val payloadFile = File.createTempFile("dict-export-", ".tmp", context.cacheDir)
                 stagedPayload = payloadFile
-                FileOutputStream(payloadFile).use { output -> writePayload(payload, SpaceCheckingOutputStream(output, context.cacheDir), checkActive); output.flush(); output.fd.sync() }
+                FileOutputStream(payloadFile).use { output ->
+                    writePayload(payload, SpaceCheckingOutputStream(output, context.cacheDir), checkActive)
+                    output.flush()
+                    output.fd.sync()
+                }
             }
-            checkActive(); outputMayHaveChanged = true
+            checkActive()
+            outputMayHaveChanged = true
             resolver.openOutputStream(uri, "wt")?.use { out ->
                 val staged = stagedPayload
-                if (staged == null) writePayload(payload, out, checkActive) else FileInputStream(staged).use { input ->
-                    val buffer = ByteArray(64 * 1024); while (true) { checkActive(); val count = input.read(buffer); if (count < 0) break; out.write(buffer, 0, count) }
+                if (staged == null) {
+                    writePayload(payload, out, checkActive)
+                } else {
+                    FileInputStream(staged).use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            checkActive()
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            out.write(buffer, 0, count)
+                        }
+                    }
                 }
                 out.flush()
             } ?: error("无法打开保存位置")
             checkActive()
-            return attachReceipts(ExportWriteResult(ExportNaming.safeName(payload.name), "已选文件"), payload, uri = uri, grantUri = OutputReceiptAccess.persistReadGrant(context, uri), checkActive = checkActive)
+            return attachReceipts(
+                ExportWriteResult(ExportNaming.safeName(payload.name), "已选文件"), payload,
+                uri = uri, grantUri = OutputReceiptAccess.persistReadGrant(context, uri), checkActive = checkActive,
+            )
         } catch (error: Throwable) {
             val backup = originalBackup
             if (backup != null && outputMayHaveChanged) {
-                val failure = runCatching { resolver.openOutputStream(uri, "wt")?.use { out -> FileInputStream(backup).use { input -> val buffer = ByteArray(64 * 1024); while (true) { val count = input.read(buffer); if (count < 0) break; out.write(buffer, 0, count) } }; out.flush() } ?: error("无法打开待恢复文件") }.exceptionOrNull()
-                if (failure != null) throw IOException("覆盖失败，且原文件恢复失败", error).also { it.addSuppressed(failure) }
-            } else if (backup == null && !destinationExisted && !referencedTarget) runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+                val restoreFailure = runCatching {
+                    resolver.openOutputStream(uri, "wt")?.use { out ->
+                        FileInputStream(backup).use { input ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                out.write(buffer, 0, count)
+                            }
+                        }
+                        out.flush()
+                    } ?: error("无法打开待恢复文件")
+                }.exceptionOrNull()
+                if (restoreFailure != null) {
+                    throw IOException("覆盖失败，且原文件恢复失败", error).also { it.addSuppressed(restoreFailure) }
+                }
+            } else if (backup == null && !destinationExisted && !referencedTarget) {
+                // CreateDocument produces a new destination; remove an incomplete file on failure.
+                runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+            }
             throw error
-        } finally { runCatching { stagedPayload?.delete() }; runCatching { originalBackup?.delete() } }
+        } finally {
+            runCatching { stagedPayload?.delete() }
+            runCatching { originalBackup?.delete() }
+        }
     }
 
     private fun attachReceipts(
