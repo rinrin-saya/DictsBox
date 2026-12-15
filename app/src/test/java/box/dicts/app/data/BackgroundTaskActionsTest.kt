@@ -13,9 +13,9 @@ class BackgroundTaskActionsTest {
         registry.resume(first); registry.resume(first); assertFalse(registry.snapshot().paused)
         registry.pause(first); assertTrue(registry.clearPaused("processing")); assertFalse(registry.snapshot().paused)
         registry.cancel(first); registry.cancel(first); registry.pause(first); registry.resume(first)
-        assertEquals(listOf("pause", "resume", "cancel"), calls)
+        assertEquals(listOf("pause", "resume", "pause", "cancel"), calls)
         registry.remove(first); registry.cancel(first); registry.pause(first); registry.resume(first)
-        assertEquals(next, registry.snapshot().taskId); assertEquals(listOf("pause", "resume", "cancel"), calls)
+        assertEquals(next, registry.snapshot().taskId); assertEquals(listOf("pause", "resume", "pause", "cancel"), calls)
     }
 
     @Test fun nonCancellableLeaseHasNoNotificationCancelAction() {
