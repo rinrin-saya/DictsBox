@@ -19,8 +19,14 @@ import androidx.core.app.NotificationManagerCompat
 import java.util.concurrent.atomic.AtomicBoolean
 import box.dicts.app.DictApplication
 import box.dicts.app.MainActivity
+import box.dicts.app.R
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+
+private const val ACTION_CANCEL_TASK = "box.dicts.app.action.CANCEL_BACKGROUND_TASK"
+private const val ACTION_PAUSE_TASK = "box.dicts.app.action.PAUSE_BACKGROUND_TASK"
+private const val ACTION_RESUME_TASK = "box.dicts.app.action.RESUME_BACKGROUND_TASK"
+private const val EXTRA_TASK_ID = "box.dicts.app.extra.BACKGROUND_TASK_ID"
 
 /** Main-thread service bridge. Closing a lease off Main posts only its bookkeeping, never its IO. */
 internal class ForegroundTasks(private val context: Context) : BackgroundWork {
@@ -33,10 +39,20 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
 
     private val refreshPending = AtomicBoolean()
 
-    override fun begin(label: String, onStop: () -> Unit): ProgressLease {
+    override fun begin(label: String, onStop: () -> Unit): ProgressLease =
+        begin(label, onStop, onStop, null, null, null)
+
+    override fun begin(
+        label: String,
+        onStop: () -> Unit,
+        onCancel: () -> Unit,
+        onPause: (() -> Unit)?,
+        onResume: (() -> Unit)?,
+        secondaryAction: String?,
+    ): ProgressLease {
         check(Looper.myLooper() == Looper.getMainLooper()) { "后台任务必须从主线程启动" }
         val first = registry.labels().isEmpty()
-        val id = registry.add(label, onStop)
+        val id = registry.add(label, onStop, onCancel, onPause, onResume, secondaryAction)
         try {
             if (first) ContextCompat.startForegroundService(context, Intent(context, ForegroundTaskService::class.java))
             _running.value = true
@@ -72,6 +88,13 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
     }
     fun snapshot() = registry.snapshot()
     fun labels(): List<String> = registry.labels()
+    fun handleNotificationAction(action: String?, id: Long) {
+        when (action) {
+            ACTION_CANCEL_TASK -> registry.cancel(id)
+            ACTION_PAUSE_TASK -> registry.pause(id)
+            ACTION_RESUME_TASK -> registry.resume(id)
+        }
+    }
     fun stopAll() = registry.stopAll()
 }
 
@@ -101,6 +124,12 @@ class ForegroundTaskService : Service() {
                 }
             }
             started = true
+            if (intent?.action != null) {
+                runCatching { tasks.handleNotificationAction(intent.action, intent.getLongExtra(EXTRA_TASK_ID, -1L)) }
+                    .onFailure { android.util.Log.w("ForegroundTaskService", "无法执行后台任务通知操作", it) }
+                if (tasks.labels().isEmpty()) shutdown() else refresh()
+                return START_NOT_STICKY
+            }
             if (tasks.labels().isEmpty()) shutdown() else {
                 if (wakeLock?.isHeld != true) {
                     wakeLock = requireNotNull(getSystemService(PowerManager::class.java))
@@ -128,6 +157,13 @@ class ForegroundTaskService : Service() {
         }
     }
 
+    private fun taskAction(taskId: Long, action: String, slot: Int): PendingIntent = PendingIntent.getService(
+        this,
+        (taskId * 4L + slot).toInt(),
+        Intent(this, ForegroundTaskService::class.java).setAction(action).putExtra(EXTRA_TASK_ID, taskId),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
     private fun postNotification(post: (Notification) -> Unit) {
         val snapshot = tasks.snapshot()
         if (snapshot.progress != null && Build.VERSION.SDK_INT >= 36) {
@@ -151,13 +187,28 @@ class ForegroundTaskService : Service() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val builder = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.mipmap.ic_launcher_105)
             .setContentTitle(snapshot.title)
             .setContentText(snapshot.text)
             .setContentIntent(returnToApp)
             .setOngoing(true).setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+        snapshot.taskId?.let { taskId ->
+            builder.addAction(R.drawable.ic_launcher_105_foreground, "取消", taskAction(taskId, ACTION_CANCEL_TASK, 1))
+            if (snapshot.supportsPauseResume) {
+                val action = if (snapshot.paused) ACTION_RESUME_TASK else ACTION_PAUSE_TASK
+                builder.addAction(R.drawable.ic_launcher_105_foreground, if (snapshot.paused) "继续" else "暂停", taskAction(taskId, action, 2))
+            }
+        }
+        if (snapshot.secondaryAction == TASK_ACTION_UPLOAD_OPTIONS) {
+            val uploadOptions = PendingIntent.getActivity(this, 1002,
+                Intent(this, MainActivity::class.java)
+                    .putExtra(MainActivity.EXTRA_OPEN_UPLOAD_OPTIONS, true)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            builder.addAction(R.drawable.ic_launcher_105_foreground, "上传选项", uploadOptions)
+        }
         snapshot.progress?.let { progress ->
             builder.setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .setProgress(100, progress.percent ?: 0, progress.percent == null)
