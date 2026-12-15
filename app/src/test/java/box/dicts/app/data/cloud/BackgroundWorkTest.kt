@@ -3,6 +3,8 @@ package box.dicts.app.data.cloud
 import java.io.Closeable
 import box.dicts.app.data.BackgroundTaskRegistry
 import box.dicts.app.data.BackgroundWork
+import box.dicts.app.data.ProgressLease
+import box.dicts.app.data.WorkProgress
 import box.dicts.app.data.launchWithBackgroundWork
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -18,6 +20,47 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BackgroundWorkTest {
+    @Test fun progressFollowsTheOldestReportingLeaseAndIgnoresLateUpdates() {
+        val registry = BackgroundTaskRegistry()
+        val plain = registry.add("导入") {}
+        assertNull(registry.snapshot().progress)
+        val download = registry.add("下载") {}
+        val upload = registry.add("上传") {}
+        val partial = WorkProgress("下载中", 42)
+        assertTrue(registry.update(download, partial))
+        assertFalse(registry.update(download, partial))
+        assertTrue(registry.update(upload, WorkProgress.upload(1, 2)))
+        assertEquals("下载 · 另有 2 项", registry.snapshot().title)
+        assertEquals("下载中 · 42%", registry.snapshot().text)
+        registry.remove(download)
+        assertFalse(registry.update(download, WorkProgress("写入中")))
+        assertEquals(WorkProgress("上传文件 · 1/2", 50), registry.snapshot().progress)
+        registry.stopAll()
+        assertFalse(registry.update(upload, WorkProgress.upload(2, 2)))
+        registry.remove(upload)
+        assertNull(registry.snapshot().progress)
+        assertEquals("导入", registry.snapshot().text)
+        registry.remove(plain)
+        assertEquals("任务已结束", registry.snapshot().text)
+    }
+
+    @Test fun uploadHasNoPercentageUntilMeasuredOrWhileCommitting() {
+        assertNull(WorkProgress.upload(0, 0).percent)
+        assertEquals(WorkProgress("上传文件 · 0/3", 0), WorkProgress.upload(0, 3))
+        assertEquals(WorkProgress("提交中 · 已上传 3 个文件"), WorkProgress.upload(3, 3))
+    }
+
+    @Test fun reportsUseOnlyTheirOwnLeaseAndPlainLeasesStillWork() = runBlocking {
+        val events = mutableListOf<String>()
+        val work = BackgroundWork { label, _ -> object : ProgressLease {
+            override fun update(progress: WorkProgress) { events += label + progress.stage }
+            override fun close() { events += "完成" }
+        } }
+        launchWithBackgroundWork(work, "词库") { report -> report(WorkProgress("保存中")) }.join()
+        launchWithBackgroundWork(BackgroundWork.None, "预览") { report -> report(WorkProgress("检查中")) }.join()
+        assertEquals(listOf("词库保存中", "完成"), events)
+    }
+
     @Test fun overlappingLeasesKeepIndependentOwnershipAndOldIdsCannotReleaseNewWork() {
         val registry = BackgroundTaskRegistry()
         var stopped = 0
