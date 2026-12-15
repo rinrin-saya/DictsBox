@@ -1287,13 +1287,14 @@ class MainViewModel(
                         val start = !queuePaused && !queueRunning && !queueStarting
                         imported.forEach { inputFiles[it.input.id] = it.input }
                         processingQueue.addAll(newItems)
-                        queuePaused = !queueRunning
+                        // Appending work must not resume a live queue paused by the user.
+                        queuePaused = queuePaused || !queueRunning
                         queueDisplayEnabled = true
                         _state.update { current -> current.copy(files = files + current.files, currentFileId = files.last().id,
                             selectionMode = false, selectedFileIds = emptySet(),
                             message = buildString {
                                 append("已导入 ").append(files.size).append(" 个文件")
-                                append(if (start || queueRunning) "，开始排队处理" else "，已追加到待继续队列")
+                                append(if (start || (queueRunning && !queuePaused)) "，开始排队处理" else "，已追加到待继续队列")
                                 if (importFailures.isNotEmpty()) append("；另有 ").append(importFailures.size).append(" 个未导入：").append(importFailures.first().take(80))
                             }) }
                         syncQueueState()
