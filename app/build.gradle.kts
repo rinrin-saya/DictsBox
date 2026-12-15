@@ -131,6 +131,8 @@ dependencies {
     androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
 
     testImplementation("junit:junit:4.13.2")
+    // Exercise Android filesystem APIs in JVM regressions without changing production IO.
+    testImplementation("org.robolectric:robolectric:4.18.1")
     // Real JSON for JVM protocol simulations; Android uses its platform org.json implementation.
     testImplementation("org.json:json:20240303")
     testImplementation("androidx.navigationevent:navigationevent-compose:1.2.0")

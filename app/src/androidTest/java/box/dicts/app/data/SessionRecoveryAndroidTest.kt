@@ -26,6 +26,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -120,24 +122,37 @@ class SessionRecoveryAndroidTest {
         withTimeout(20_000L) { block() }
     }
 
-    /** Captures the real cancellation callback without ever starting an Android service. */
+    /** Exercise real task controls without starting an Android service. */
     private class TrackingWork : BackgroundWork {
         private val registry = BackgroundTaskRegistry()
-        private val active = MutableStateFlow(0)
-        override fun begin(label: String, onStop: () -> Unit): Closeable {
-            val id = registry.add(label, onStop)
-            active.update { it + 1 }
-            return Closeable { registry.remove(id); active.update { it - 1 } }
+        private val active = MutableStateFlow<Map<Long, String>>(emptyMap())
+        override fun begin(label: String, onStop: () -> Unit): Closeable =
+            begin(label, onStop, null, null, null, null)
+        override fun begin(label: String, onStop: () -> Unit, onCancel: (() -> Unit)?,
+            onPause: (() -> Unit)?, onResume: (() -> Unit)?, secondaryAction: String?): ProgressLease {
+            val id = registry.add(label, onStop, onCancel, onPause, onResume, secondaryAction)
+            active.update { it + (id to label) }
+            return object : ProgressLease {
+                override fun update(progress: WorkProgress) { registry.update(id, progress) }
+                override fun close() { registry.remove(id); active.update { it - id } }
+            }
         }
+        override fun clearPaused(label: String) = registry.clearPaused(label)
+        fun snapshot() = registry.snapshot()
+        fun pause() = registry.pause(requireNotNull(snapshot().taskId))
+        fun resume() = registry.resume(requireNotNull(snapshot().taskId))
+        fun cancel() = registry.cancel(requireNotNull(snapshot().taskId))
         fun stopAll() = registry.stopAll()
-        suspend fun awaitIdle() { active.first { it == 0 } }
+        suspend fun awaitIdle() { active.first { it.isEmpty() } }
+        suspend fun awaitImportIdle() { active.first { "导入词库" !in it.values } }
     }
 
     private data class EngineCall(val id: String, val options: ProcessOptions)
 
     /** B and C cannot finish until explicitly released; no sleeps or native processing. */
-    private inner class GateEngine : ProcessingEngine {
+    private inner class GateEngine(private val cancellationCleanup: CompletableDeferred<Unit>? = null) : ProcessingEngine {
         val entered = Channel<EngineCall>(Channel.UNLIMITED)
+        val cancelled = Channel<EngineCall>(Channel.UNLIMITED)
         private val recorded = mutableListOf<EngineCall>()
         private val gates = listOf("B", "C").associateWith { CompletableDeferred<Unit>() }
         fun calls(): List<EngineCall> = synchronized(recorded) { recorded.toList() }
@@ -151,7 +166,14 @@ class SessionRecoveryAndroidTest {
             synchronized(recorded) { recorded.add(call) }
             entered.send(call)
             onProgress(0.25f)
-            gates.getValue(file.id).await()
+            try {
+                // Imported IDs have no gate and complete normally after the original queue.
+                gates[file.id]?.await()
+            } catch (error: CancellationException) {
+                cancelled.trySend(call).getOrThrow()
+                withContext(NonCancellable) { cancellationCleanup?.await() }
+                throw error
+            }
             val output = withContext(Dispatchers.IO) {
                 File.createTempFile("session-" + file.id + "-", ".bin", context.cacheDir).apply {
                     writeText("fake processed " + file.id + "\n")
@@ -274,6 +296,125 @@ class SessionRecoveryAndroidTest {
             assertTrue("Durable output lost after recreation: " + id,
                 fresh.vm.state.value.files.single { it.id == id }.hasOutput)
         }
+    }
+
+    private fun pausedImport(resumeFromHome: Boolean, holdCleanup: Boolean) {
+        seedSession()
+        val completedBytes = File(outputDirectory, "A-0.bin").readBytes()
+        val cleanup = if (holdCleanup) CompletableDeferred<Unit>() else null
+        val engine = GateEngine(cleanup)
+        val owned = newVm(engine)
+        startTwice(owned, engine)
+        try {
+            instrumentation.runOnMainSync { owned.work.pause() }
+            assertEquals(EngineCall("B", options), await { engine.cancelled.receive() })
+            val source = writeFixture(File(root, "provider/new.dict.yaml"), "new provider input\n")
+            val uri = Uri.parse("content://fixture.session.documents/document/new.dict.yaml")
+            val wrapped = resolver(AtomicInteger(), source)
+            instrumentation.runOnMainSync { owned.vm.importFiles(wrapped, listOf(uri)) }
+            await { owned.work.awaitImportIdle() }
+            val state = owned.vm.state.value
+            val id = requireNotNull(state.files.single { it.uri == uri.toString() }.id)
+            assertTrue("Import must preserve the user's pause", state.queuePaused)
+            assertFalse(state.processing)
+            assertTrue(state.canContinueQueue)
+            assertTrue(state.message.orEmpty().contains("已追加到待继续队列"))
+            assertTrue(owned.work.snapshot().paused)
+            assertEquals(listOf("B", "C", id), state.queueFiles.map { it.id })
+            assertEquals(listOf("B"), engine.calls().map { it.id })
+            assertArrayEquals(source.readBytes(), input(id).readBytes())
+            assertEquals(listOf("B", "C", id), queueIds(JSONObject(sessionFile.readText()).getJSONArray("processingQueue")))
+            instrumentation.runOnMainSync {
+                if (resumeFromHome) { owned.vm.startProcessing(); owned.vm.startProcessing() }
+                else { owned.work.resume(); owned.work.resume() }
+            }
+            assertFalse(owned.work.snapshot().paused)
+            if (cleanup != null) {
+                assertEquals("A new attempt must wait for cancelled engine cleanup", listOf("B"), engine.calls().map { it.id })
+                cleanup.complete(Unit)
+            }
+            assertEquals(EngineCall("B", options), await { engine.entered.receive() })
+            engine.release("B")
+            assertEquals(EngineCall("C", options), await { engine.entered.receive() })
+            engine.release("C")
+            assertEquals(EngineCall(id, options), await { engine.entered.receive() })
+            await { owned.work.awaitIdle() }
+            assertEquals(listOf("B", "B", "C", id), engine.calls().map { it.id })
+            assertTrue(owned.vm.state.value.queueFiles.isEmpty())
+            assertFalse(owned.vm.state.value.processing)
+            listOf("A", "B", "C", id).forEach { fileId ->
+                assertEquals(FileStatus.PINYIN_DONE, owned.vm.state.value.files.single { it.id == fileId }.status)
+            }
+            assertArrayEquals(completedBytes, File(outputDirectory, "A-0.bin").readBytes())
+        } finally {
+            cleanup?.complete(Unit)
+        }
+    }
+
+    @Test fun importDuringPauseWaitsForHomeContinueAndKeepsNotificationInSync() {
+        pausedImport(resumeFromHome = true, holdCleanup = false)
+    }
+
+    @Test fun importDuringCancelledItemCleanupWaitsForNotificationResume() {
+        pausedImport(resumeFromHome = false, holdCleanup = true)
+    }
+
+    @Test fun rapidResumeThenPauseDuringCleanupDoesNotLoseTheInterruptedItem() {
+        seedSession()
+        val cleanup = CompletableDeferred<Unit>()
+        val engine = GateEngine(cleanup)
+        val owned = newVm(engine)
+        startTwice(owned, engine)
+        try {
+            instrumentation.runOnMainSync {
+                owned.work.pause()
+                owned.vm.startProcessing()
+                owned.work.pause()
+            }
+            assertEquals(EngineCall("B", options), await { engine.cancelled.receive() })
+            assertTrue(owned.vm.state.value.queuePaused)
+            assertTrue(owned.work.snapshot().paused)
+            assertEquals(listOf("B"), engine.calls().map { it.id })
+            cleanup.complete(Unit)
+            instrumentation.runOnMainSync { owned.work.resume() }
+            assertEquals(EngineCall("B", options), await { engine.entered.receive() })
+            engine.release("B")
+            assertEquals(EngineCall("C", options), await { engine.entered.receive() })
+            engine.release("C")
+            await { owned.work.awaitIdle() }
+            assertEquals(listOf("B", "B", "C"), engine.calls().map { it.id })
+            assertTrue(owned.vm.state.value.queueFiles.isEmpty())
+            assertFalse(owned.vm.state.value.processing)
+        } finally {
+            cleanup.complete(Unit)
+        }
+    }
+
+    @Test fun cancellingTheLastPausedItemKeepsCompletedOutputAndDoesNotReplay() {
+        seedSession()
+        val saved = JSONObject(sessionFile.readText())
+            .put("files", JSONArray().put(fileJson("A", true)).put(fileJson("B", false)))
+            .put("processingQueue", processingQueueJson(listOf(ProcessingQueueItem("B", options = options))))
+        sessionFile.writeText(saved.toString())
+        val completed = File(outputDirectory, "A-0.bin").readBytes()
+        val engine = GateEngine()
+        val owned = newVm(engine)
+        instrumentation.runOnMainSync { owned.vm.startProcessing() }
+        assertEquals(EngineCall("B", options), await { engine.entered.receive() })
+        instrumentation.runOnMainSync { owned.work.pause() }
+        assertEquals(EngineCall("B", options), await { engine.cancelled.receive() })
+        instrumentation.runOnMainSync { owned.work.cancel() }
+        await { owned.work.awaitIdle() }
+        runIdleMaintenance(owned)
+        val state = owned.vm.state.value
+        assertEquals(listOf("B"), engine.calls().map { it.id })
+        assertFalse(state.processing)
+        assertFalse(state.canContinueQueue)
+        assertTrue(state.queueFiles.isEmpty())
+        assertEquals(FileStatus.CANCELLED, state.files.single { it.id == "B" }.status)
+        assertEquals(FileStatus.PINYIN_DONE, state.files.single { it.id == "A" }.status)
+        assertArrayEquals(completed, File(outputDirectory, "A-0.bin").readBytes())
+        assertTrue(queueIds(JSONObject(sessionFile.readText()).getJSONArray("processingQueue")).isEmpty())
     }
 
     @Test fun failedResultSnapshotDoesNotPublishExportOrConsumePendingInputs() {

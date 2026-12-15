@@ -1,11 +1,17 @@
 package box.dicts.app.data
 
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowStatFs
 import box.dicts.app.ui.screens.otherReadingHeaderLabel
 import box.dicts.app.ui.screens.detailPageMenuEntries
 import box.dicts.app.ui.screens.detailPageMenuVisible
@@ -14,6 +20,8 @@ import box.dicts.app.ui.screens.otherReadingHeaderText
 import box.dicts.app.ui.theme.DarkPalette
 import box.dicts.app.ui.theme.LightPalette
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], manifest = Config.NONE, application = android.app.Application::class)
 class DetailUiStateTest {
     private fun entry(line: Int = 12): AmbiguousEntry = AmbiguousEntry(
         fileName = "sample.dict.yaml",
@@ -399,6 +407,7 @@ class DetailUiStateTest {
 
     @Test fun compactDetailStoreRoundTripsAndFindsEntriesViaBinarySearch() {
         val tempDir = java.nio.file.Files.createTempDirectory("compact-detail-test").toFile()
+        ShadowStatFs.registerStats(tempDir, 16_384, 16_384, 16_384)
         try {
             val writer = AmbiguousDetailWriter(tempDir)
             val batch = org.json.JSONArray()
@@ -439,6 +448,7 @@ class DetailUiStateTest {
 
     @Test fun compressedManagedOutputRoundTripsThroughCopyAndLinePatcher() {
         val tempDir = java.nio.file.Files.createTempDirectory("gzip-output-test").toFile()
+        ShadowStatFs.registerStats(tempDir, 16_384, 16_384, 16_384)
         try {
             val source = java.io.File(tempDir, "owner-0-v0-test.bin")
             val destination = java.io.File(tempDir, "owner-0-v1-test.bin")
@@ -449,6 +459,7 @@ class DetailUiStateTest {
                 }
             }
             assertTrue(ManagedOutputStreamCodec.isGzip(source))
+            val sourceBytes = source.readBytes()
             val copied = java.io.ByteArrayOutputStream()
             val digest = OutputReceiptAccess.copyFile(source, copied)
             assertEquals(original, copied.toString(Charsets.UTF_8.name()))
@@ -467,10 +478,43 @@ class DetailUiStateTest {
                 expectedWord = "银行",
             ))
             assertTrue(ManagedOutputStreamCodec.isGzip(destination))
+            assertArrayEquals(sourceBytes, source.readBytes())
+            assertFalse(java.io.File(destination.path + ".new").exists())
             val patchedOut = java.io.ByteArrayOutputStream()
             OutputReceiptAccess.copyFile(destination, patchedOut)
             assertEquals("header\r\n银行\tyín;ab xíng;cd\t10\r\n行\tháng;ef\t20\n", patchedOut.toString(Charsets.UTF_8.name()))
         } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test fun insufficientSpaceRejectsWritesAndRollsBackANewOutputRevision() {
+        val tempDir = java.nio.file.Files.createTempDirectory("low-space-output-test").toFile()
+        ShadowStatFs.registerStats(tempDir, 16_384, 1_024, 1_024)
+        try {
+            val sink = java.io.ByteArrayOutputStream()
+            val stream = SpaceCheckingOutputStream(sink, tempDir)
+            assertThrows(java.io.IOException::class.java) { stream.write(byteArrayOf(1)) }
+            assertEquals(0, sink.size())
+            val source = java.io.File(tempDir, "source.bin")
+            java.io.FileOutputStream(source).use { raw ->
+                ManagedOutputStreamCodec.openGzipOutput(raw).use { gzip ->
+                    gzip.write("银行\tháng\n".toByteArray(Charsets.UTF_8))
+                }
+            }
+            val original = source.readBytes()
+            val destination = java.io.File(tempDir, "next.bin")
+            assertThrows(java.io.IOException::class.java) {
+                OutputLinePatcher.replaceReading(output = destination, source = source,
+                    line = 1, pinyinColumn = 2, syllableIndex = 0, reading = "xíng",
+                    auxSeparator = ";", expectedWord = "银行", expectedValue = "háng")
+            }
+            assertArrayEquals(original, source.readBytes())
+            assertFalse(destination.exists())
+            assertFalse(java.io.File(destination.path + ".new").exists())
+            assertFalse(java.io.File(destination.path + ".bak").exists())
+        } finally {
+            ShadowStatFs.unregisterStats(tempDir)
             tempDir.deleteRecursively()
         }
     }
