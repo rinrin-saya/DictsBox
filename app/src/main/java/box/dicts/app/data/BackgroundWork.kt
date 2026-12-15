@@ -14,7 +14,7 @@ fun interface BackgroundWork {
     fun begin(
         label: String,
         onStop: () -> Unit,
-        onCancel: () -> Unit,
+        onCancel: (() -> Unit)?,
         onPause: (() -> Unit)?,
         onResume: (() -> Unit)?,
         secondaryAction: String?,
@@ -24,7 +24,7 @@ fun interface BackgroundWork {
 }
 
 /** A percentage describes the current stage only. Never put paths or remote names here. */
-internal data class WorkProgress(val stage: String, val percent: Int? = null) {
+internal data class WorkProgress(val stage: String, val percent: Int? = null, val paused: Boolean? = null) {
     companion object {
         fun upload(completed: Int, total: Int): WorkProgress = when {
             total <= 0 -> WorkProgress("核对文件")
@@ -47,6 +47,7 @@ internal data class TaskNotification(
     val text: String,
     val progress: WorkProgress? = null,
     val taskId: Long? = null,
+    val supportsCancel: Boolean = true,
     val supportsPauseResume: Boolean = false,
     val paused: Boolean = false,
     val secondaryAction: String? = null,
@@ -56,7 +57,7 @@ internal fun CoroutineScope.launchWithBackgroundWork(
     work: BackgroundWork,
     label: String,
     onStop: () -> Unit = {},
-    onCancel: () -> Unit = onStop,
+    onCancel: (() -> Unit)? = null,
     onPause: (() -> Unit)? = null,
     onResume: (() -> Unit)? = null,
     secondaryAction: String? = null,
@@ -71,8 +72,8 @@ internal fun CoroutineScope.launchWithBackgroundWork(
     val stopTask = {
         try { onStop() } finally { task.cancel(CancellationException("后台任务已停止")) }
     }
-    val cancelTask = {
-        try { onCancel() } finally { task.cancel(CancellationException("后台任务已取消")) }
+    val cancelTask: (() -> Unit)? = onCancel?.let { cancel ->
+        { try { cancel() } finally { task.cancel(CancellationException("后台任务已取消")) } }
     }
     lease = try {
         work.begin(label, stopTask, cancelTask, onPause, onResume, secondaryAction)
@@ -90,12 +91,13 @@ internal class BackgroundTaskRegistry {
     private data class Entry(
         val label: String,
         val onStop: () -> Unit,
-        val onCancel: () -> Unit,
+        val onCancel: (() -> Unit)?,
         val onPause: (() -> Unit)?,
         val onResume: (() -> Unit)?,
         val secondaryAction: String?,
         var progress: WorkProgress? = null,
         var paused: Boolean = false,
+        var cancelling: Boolean = false,
     )
     private val entries = linkedMapOf<Long, Entry>()
     private var sequence = 0L
@@ -104,7 +106,7 @@ internal class BackgroundTaskRegistry {
     @Synchronized fun add(
         label: String,
         onStop: () -> Unit,
-        onCancel: () -> Unit = onStop,
+        onCancel: (() -> Unit)? = null,
         onPause: (() -> Unit)? = null,
         onResume: (() -> Unit)? = null,
         secondaryAction: String? = null,
@@ -121,8 +123,9 @@ internal class BackgroundTaskRegistry {
     @Synchronized fun labels(): List<String> = entries.values.map { it.label }
     @Synchronized fun update(id: Long, progress: WorkProgress): Boolean {
         val entry = entries[id] ?: return false
-        if (stopping || entry.progress == progress) return false
+        if (stopping || entry.cancelling || entry.progress == progress) return false
         entry.progress = progress
+        progress.paused?.let { entry.paused = it }
         return true
     }
     @Synchronized fun snapshot(): TaskNotification {
@@ -141,19 +144,25 @@ internal class BackgroundTaskRegistry {
             text = if (entry.paused) "$text · 已暂停" else text,
             progress = progress,
             taskId = id,
-            supportsPauseResume = entry.onPause != null && entry.onResume != null,
+            supportsCancel = entry.onCancel != null && !entry.cancelling,
+            supportsPauseResume = !entry.cancelling && entry.onPause != null && entry.onResume != null,
             paused = entry.paused,
             secondaryAction = entry.secondaryAction,
         )
     }
     fun cancel(id: Long) {
-        val callback = synchronized(this) { entries[id]?.onCancel }
+        val callback = synchronized(this) {
+            val entry = entries[id] ?: return
+            if (stopping || entry.cancelling || entry.onCancel == null) return
+            entry.cancelling = true
+            entry.onCancel
+        }
         callback?.invoke()
     }
     fun pause(id: Long) {
         val callback = synchronized(this) {
             val entry = entries[id] ?: return
-            if (entry.paused || entry.onPause == null || entry.onResume == null) return
+            if (stopping || entry.cancelling || entry.paused || entry.onPause == null || entry.onResume == null) return
             entry.paused = true
             entry.onPause
         }
@@ -162,7 +171,7 @@ internal class BackgroundTaskRegistry {
     fun resume(id: Long) {
         val callback = synchronized(this) {
             val entry = entries[id] ?: return
-            if (!entry.paused || entry.onResume == null) return
+            if (stopping || entry.cancelling || !entry.paused || entry.onResume == null) return
             entry.paused = false
             entry.onResume
         }
