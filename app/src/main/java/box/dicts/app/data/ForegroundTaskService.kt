@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -19,7 +20,6 @@ import androidx.core.app.NotificationManagerCompat
 import java.util.concurrent.atomic.AtomicBoolean
 import box.dicts.app.DictApplication
 import box.dicts.app.MainActivity
-import box.dicts.app.R
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -203,7 +203,8 @@ class ForegroundTaskService : Service() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val builder = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.cimu_foreground)
+            .setSmallIcon(applicationInfo.icon)
+            .setLargeIcon(Icon.createWithResource(this, applicationInfo.icon))
             .setContentTitle(snapshot.title)
             .setContentText(snapshot.text)
             .setContentIntent(returnToApp)
