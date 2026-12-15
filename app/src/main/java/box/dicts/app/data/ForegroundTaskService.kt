@@ -97,7 +97,14 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
             ACTION_RESUME_TASK -> registry.resume(id)
         }
     }
-    override fun clearPaused(label: String): Boolean = registry.clearPaused(label)
+    override fun clearPaused(label: String): Boolean {
+        val changed = registry.clearPaused(label)
+        if (changed) {
+            if (Looper.myLooper() == Looper.getMainLooper()) service?.refresh()
+            else main.post { service?.refresh() }
+        }
+        return changed
+    }
     fun stopAll() = registry.stopAll()
 }
 

@@ -166,6 +166,7 @@ android.sourceSets.getByName("androidTest").assets.srcDir(legacyTestAssets.get()
 tasks.named("preBuild").configure { dependsOn(prepareProductionAssets, prepareLegacyTestAssets) }
 tasks.named("preBuild").configure { dependsOn(generateKotlinPinyin) }
 tasks.withType<Test>().configureEach {
+    testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     dependsOn(generateKotlinPinyin)
     systemProperty("dictsbox.pinyinAsset", generatedPinyinAssets.get().file("kotlin_pinyin.tsv").asFile.absolutePath)
     systemProperty("dictsbox.pinyinGolden", generatedPinyinGolden.get().asFile.absolutePath)
