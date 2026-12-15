@@ -11,6 +11,15 @@ import kotlinx.coroutines.launch
 fun interface BackgroundWork {
     fun begin(label: String, onStop: () -> Unit): Closeable
 
+    fun begin(
+        label: String,
+        onStop: () -> Unit,
+        onCancel: () -> Unit,
+        onPause: (() -> Unit)?,
+        onResume: (() -> Unit)?,
+        secondaryAction: String?,
+    ): Closeable = begin(label, onStop)
+
     companion object { val None = BackgroundWork { _, _ -> Closeable { } } }
 }
 
@@ -31,12 +40,26 @@ internal interface ProgressLease : Closeable {
     fun update(progress: WorkProgress)
 }
 
-internal data class TaskNotification(val title: String, val text: String, val progress: WorkProgress? = null)
+internal const val TASK_ACTION_UPLOAD_OPTIONS = "upload_options"
+
+internal data class TaskNotification(
+    val title: String,
+    val text: String,
+    val progress: WorkProgress? = null,
+    val taskId: Long? = null,
+    val supportsPauseResume: Boolean = false,
+    val paused: Boolean = false,
+    val secondaryAction: String? = null,
+)
 
 internal fun CoroutineScope.launchWithBackgroundWork(
     work: BackgroundWork,
     label: String,
     onStop: () -> Unit = {},
+    onCancel: () -> Unit = onStop,
+    onPause: (() -> Unit)? = null,
+    onResume: (() -> Unit)? = null,
+    secondaryAction: String? = null,
     block: suspend CoroutineScope.(ReportProgress) -> Unit,
 ): Job {
     // The lazy job cannot read the lease until begin succeeds and task.start() runs.
@@ -45,10 +68,14 @@ internal fun CoroutineScope.launchWithBackgroundWork(
         val progressLease = lease as? ProgressLease
         block { progressLease?.update(it) }
     }
+    val stopTask = {
+        try { onStop() } finally { task.cancel(CancellationException("后台任务已停止")) }
+    }
+    val cancelTask = {
+        try { onCancel() } finally { task.cancel(CancellationException("后台任务已取消")) }
+    }
     lease = try {
-        work.begin(label) {
-            try { onStop() } finally { task.cancel(CancellationException("后台任务已停止")) }
-        }
+        work.begin(label, stopTask, cancelTask, onPause, onResume, secondaryAction)
     } catch (error: Throwable) {
         task.cancel()
         throw error
@@ -60,15 +87,31 @@ internal fun CoroutineScope.launchWithBackgroundWork(
 
 /** Stable lease IDs prevent one finishing task from releasing another task's foreground owner. */
 internal class BackgroundTaskRegistry {
-    private data class Entry(val label: String, val onStop: () -> Unit, var progress: WorkProgress? = null)
+    private data class Entry(
+        val label: String,
+        val onStop: () -> Unit,
+        val onCancel: () -> Unit,
+        val onPause: (() -> Unit)?,
+        val onResume: (() -> Unit)?,
+        val secondaryAction: String?,
+        var progress: WorkProgress? = null,
+        var paused: Boolean = false,
+    )
     private val entries = linkedMapOf<Long, Entry>()
     private var sequence = 0L
     private var stopping = false
 
-    @Synchronized fun add(label: String, onStop: () -> Unit): Long {
+    @Synchronized fun add(
+        label: String,
+        onStop: () -> Unit,
+        onCancel: () -> Unit = onStop,
+        onPause: (() -> Unit)? = null,
+        onResume: (() -> Unit)? = null,
+        secondaryAction: String? = null,
+    ): Long {
         check(!stopping) { "后台任务正在停止，请稍后重试" }
         val id = ++sequence
-        entries[id] = Entry(label, onStop)
+        entries[id] = Entry(label, onStop, onCancel, onPause, onResume, secondaryAction)
         return id
     }
     @Synchronized fun remove(id: Long) {
@@ -84,12 +127,46 @@ internal class BackgroundTaskRegistry {
     }
     @Synchronized fun snapshot(): TaskNotification {
         // Keep the oldest progress-bearing lease in front, independent of callback rate.
-        val current = entries.values.firstOrNull { it.progress != null }
-            ?: return TaskNotification("词库后台任务", labels().distinct().joinToString(" · ").ifEmpty { "任务已结束" })
-        val progress = requireNotNull(current.progress)
-        val others = if (entries.size > 1) " · 另有 ${entries.size - 1} 项" else ""
-        val suffix = progress.percent?.let { " · $it%" }.orEmpty()
-        return TaskNotification(current.label + others, progress.stage + suffix, progress)
+        val current = entries.entries.firstOrNull { it.value.progress != null } ?: entries.entries.firstOrNull()
+            ?: return TaskNotification("词库后台任务", "任务已结束")
+        val id = current.key
+        val entry = current.value
+        val progress = entry.progress
+        val title = if (progress != null) entry.label + if (entries.size > 1) " · 另有 " + (entries.size - 1) + " 项" else ""
+            else "词库后台任务"
+        val text = if (progress != null) progress.stage + progress.percent?.let { " · $it%" }.orEmpty()
+            else labels().distinct().joinToString(" · ").ifEmpty { "任务进行中" }
+        return TaskNotification(
+            title = title,
+            text = if (entry.paused) "$text · 已暂停" else text,
+            progress = progress,
+            taskId = id,
+            supportsPauseResume = entry.onPause != null && entry.onResume != null,
+            paused = entry.paused,
+            secondaryAction = entry.secondaryAction,
+        )
+    }
+    fun cancel(id: Long) {
+        val callback = synchronized(this) { entries[id]?.onCancel }
+        callback?.invoke()
+    }
+    fun pause(id: Long) {
+        val callback = synchronized(this) {
+            val entry = entries[id] ?: return
+            if (entry.paused || entry.onPause == null || entry.onResume == null) return
+            entry.paused = true
+            entry.onPause
+        }
+        callback?.invoke()
+    }
+    fun resume(id: Long) {
+        val callback = synchronized(this) {
+            val entry = entries[id] ?: return
+            if (!entry.paused || entry.onResume == null) return
+            entry.paused = false
+            entry.onResume
+        }
+        callback?.invoke()
     }
     fun stopAll() {
         val callbacks = synchronized(this) {
