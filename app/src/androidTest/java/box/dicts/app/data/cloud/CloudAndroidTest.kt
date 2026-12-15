@@ -1235,6 +1235,44 @@ class CloudAndroidTest {
         assertTrue(model().state.value.selectedDownloadIds.isEmpty())
     }
 
+    @Test fun foregroundProgressChangesStagesAndClearsOnClose() {
+        val app = context.applicationContext as DictApplication
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val manager = requireNotNull(context.getSystemService(android.app.NotificationManager::class.java))
+        fun current() = manager.activeNotifications.firstOrNull { it.id == 1001 }?.notification
+        var lease: box.dicts.app.data.ProgressLease? = null
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity {
+                    lease = app.backgroundTasks.begin("词库处理") {}
+                    lease?.update(box.dicts.app.data.WorkProgress("处理中", 42))
+                }
+                await("foreground progress") {
+                    val notification = current() ?: return@await false
+                    notification.extras.getInt(android.app.Notification.EXTRA_PROGRESS_MAX) == 100 &&
+                        notification.extras.getInt(android.app.Notification.EXTRA_PROGRESS) == 42
+                }
+                val active = requireNotNull(current())
+                assertTrue(active.flags and android.app.Notification.FLAG_ONGOING_EVENT != 0)
+                assertNotNull(active.contentIntent)
+                if (android.os.Build.VERSION.SDK_INT < 36 ||
+                    !androidx.core.app.NotificationManagerCompat.from(context).canPostPromotedNotifications()) {
+                    assertFalse(androidx.core.app.NotificationCompat.isRequestPromotedOngoing(active))
+                }
+                requireNotNull(lease).update(box.dicts.app.data.WorkProgress("保存中"))
+                await("saving has no percentage") {
+                    val extras = current()?.extras ?: return@await false
+                    extras.getBoolean(android.app.Notification.EXTRA_PROGRESS_INDETERMINATE) &&
+                        extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString() == "保存中"
+                }
+                main { lease?.close() }
+                await("foreground notification removed") { current() == null }
+            }
+        } finally { main { lease?.close() } }
+    }
+
     @Test fun activeForegroundLeaseRetainsModelsAcrossActivityFinish() {
         val app = context.applicationContext as DictApplication
         instrumentation.uiAutomation.grantRuntimePermission(context.packageName, android.Manifest.permission.POST_NOTIFICATIONS)

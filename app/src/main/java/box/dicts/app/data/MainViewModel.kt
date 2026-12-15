@@ -917,7 +917,7 @@ class MainViewModel(
     }
 
     /** A lease follows real Job completion, including non-cancellable stream/engine cleanup. */
-    private fun launchBackground(label: String, onStop: () -> Unit = {}, block: suspend CoroutineScope.() -> Unit): Job? =
+    private fun launchBackground(label: String, onStop: () -> Unit = {}, block: suspend CoroutineScope.(ReportProgress) -> Unit): Job? =
         try { viewModelScope.launchWithBackgroundWork(backgroundWork, label, onStop, block) }
         catch (_: Exception) {
             _state.update { it.copy(message = "无法启动后台任务，请返回前台后重试") }
@@ -1385,7 +1385,7 @@ class MainViewModel(
             autoExportPayload = null
             syncQueueState()
             _state.update { it.copy(autoExportPending = false, message = "后台处理已停止，请在首页队列菜单中继续处理") }
-        }) { drainQueue() }
+        }) { report -> drainQueue(report) }
         if (processingJob == null) {
             queueRunning = false
             queuePaused = true
@@ -1492,7 +1492,8 @@ class MainViewModel(
         }
     }
 
-    private suspend fun drainQueue() {
+    private suspend fun drainQueue(report: ReportProgress) {
+        var fileNumber = 0
         autoExportPayload = null
         val processedIds = mutableListOf<String>()
         lastRunFileIds.clear()
@@ -1541,6 +1542,13 @@ class MainViewModel(
                     )
                 }
                 syncQueueState()
+                val number = ++fileNumber
+                fun reportFile(stage: String, percent: Int? = null) {
+                    // Engine callbacks may run off Main. Only read the published queue snapshot.
+                    val remaining = (_state.value.queueFiles.size - 1).coerceAtLeast(0)
+                    report(WorkProgress("$stage · 第 $number 个文件 · 待处理 $remaining 个", percent))
+                }
+                reportFile("处理中", 0)
                 val stagedDurableFiles = mutableListOf<File>()
                 var processOutcome: ProcessOutcome? = null
                 var committedOutput = false
@@ -1554,6 +1562,7 @@ class MainViewModel(
                         val outcome = processor.process(input, itemOptions) { fraction ->
                             if (itemJob.isActive) {
                                 val itemFraction = fraction.coerceIn(0f, 1f)
+                                reportFile("处理中", (itemFraction * 100).toInt())
                                 val now = SystemClock.elapsedRealtime()
                                 if (itemFraction <= 0f) {
                                     timeEstimator.onActivePhaseStarted(now)
@@ -1570,6 +1579,7 @@ class MainViewModel(
                             }
                         }
                         processOutcome = outcome
+                        reportFile("保存中")
                         Log.i("DictsBoxTiming", "stage=engineOutcome elapsedMs=" + (System.nanoTime() - engineStageStarted) / 1_000_000.0)
                         coroutineContext.ensureActive()
                         withContext(Dispatchers.IO) {
@@ -1743,6 +1753,7 @@ class MainViewModel(
                 return
             }
 
+            if (fileNumber > 0 && !cancelRequested && !queuePaused) report(WorkProgress("汇总结果"))
             val liveProcessedIds = processedIds.filter { it in resultsByFile }
             val liveFailures = failures.filterKeys(::isTrackedFile)
             if (liveProcessedIds.isNotEmpty()) {
