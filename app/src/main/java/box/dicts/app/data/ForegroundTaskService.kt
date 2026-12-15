@@ -97,6 +97,7 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
             ACTION_RESUME_TASK -> registry.resume(id)
         }
     }
+    override fun clearPaused(label: String): Boolean = registry.clearPaused(label)
     fun stopAll() = registry.stopAll()
 }
 

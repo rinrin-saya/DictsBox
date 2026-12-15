@@ -1414,6 +1414,7 @@ class MainViewModel(
 
     private fun resumeProcessing() {
         val signal = queuePauseSignal ?: return
+        backgroundWork.clearPaused("词库处理")
         queuePaused = false
         queuePauseSignal = null
         signal.complete(Unit)

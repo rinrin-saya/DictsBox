@@ -20,6 +20,9 @@ fun interface BackgroundWork {
         secondaryAction: String?,
     ): Closeable = begin(label, onStop)
 
+    /** Synchronize an app-initiated resume without invoking the notification callback again. */
+    fun clearPaused(label: String): Boolean = false
+
     companion object { val None = BackgroundWork { _, _ -> Closeable { } } }
 }
 
@@ -169,6 +172,13 @@ internal class BackgroundTaskRegistry {
             entry.onPause
         }
         callback?.invoke()
+    }
+    fun clearPaused(label: String): Boolean {
+        synchronized(this) {
+            val entry = entries.values.firstOrNull { it.label == label && it.paused } ?: return false
+            entry.paused = false
+            return true
+        }
     }
     fun resume(id: Long) {
         val callback = synchronized(this) {
