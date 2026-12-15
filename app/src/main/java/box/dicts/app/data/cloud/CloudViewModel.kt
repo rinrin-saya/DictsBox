@@ -257,6 +257,10 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     fun cancel() { if (_state.value.cancellable) job?.cancel() }
 
     fun openUploadOptions() { _state.update { it.copy(uploadPageRequest = it.uploadPageRequest + 1) } }
+
+    fun consumeUploadOptionsRequest(request: Int) {
+        _state.update { if (it.uploadPageRequest == request) it.copy(uploadPageRequest = 0) else it }
+    }
     fun dismissError() { _state.update { it.copy(error = null, errorTitle = "操作失败") } }
 
     /** Keep raw, possibly incomplete edits; validation still runs before upload. */

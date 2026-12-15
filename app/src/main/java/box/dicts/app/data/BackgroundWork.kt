@@ -103,13 +103,16 @@ internal class BackgroundTaskRegistry {
     private var sequence = 0L
     private var stopping = false
 
+    fun add(label: String, onStop: () -> Unit): Long =
+        add(label, onStop, null, null, null, null)
+
     @Synchronized fun add(
         label: String,
         onStop: () -> Unit,
-        onCancel: (() -> Unit)? = null,
-        onPause: (() -> Unit)? = null,
-        onResume: (() -> Unit)? = null,
-        secondaryAction: String? = null,
+        onCancel: (() -> Unit)?,
+        onPause: (() -> Unit)?,
+        onResume: (() -> Unit)?,
+        secondaryAction: String?,
     ): Long {
         check(!stopping) { "后台任务正在停止，请稍后重试" }
         val id = ++sequence

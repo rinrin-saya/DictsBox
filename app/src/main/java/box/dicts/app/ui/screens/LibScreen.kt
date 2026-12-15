@@ -176,7 +176,7 @@ fun LibScreen(
     }
     val orderedFiles = remember(state.files, state.sortMode) {
         when (state.sortMode) {
-            // 已处理项按卡片显示的处理时间排序；未处理项保持源文件修改时间排序。
+            // 已处理项按完成时间排序；未处理项按导入时间回退。
             FileSortMode.MODIFIED -> state.files.sortedBy { it.libraryModifiedTimeMillis }
             FileSortMode.SIZE -> state.files.sortedBy { it.sizeBytes }
             // Compute the lowercase sort key once per file, not for each comparison.
