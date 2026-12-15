@@ -130,6 +130,14 @@ fun CloudScreen(
     var expandedTaskId by rememberSaveable { mutableStateOf<String?>(null) }
     var commitIdentityExpanded by rememberSaveable { mutableStateOf(false) }
     var syncExpanded by rememberSaveable { mutableStateOf(true) }
+    LaunchedEffect(state.uploadPageRequest) {
+        val request = state.uploadPageRequest
+        if (request > 0) {
+            page = 1
+            syncExpanded = true
+            viewModel.consumeUploadOptionsRequest(request)
+        }
+    }
     var draggedTask by remember { mutableStateOf<DownloadDrag?>(null) }
     val taskBounds = remember { mutableStateMapOf<String, Rect>() }
     var viewport by remember { mutableStateOf(Rect.Zero) }
@@ -454,7 +462,9 @@ fun CloudScreen(
             onDismissRequest = { if (!state.busy) viewModel.dismissUpload() }) {
             if (!preview.privateRepository) CloudHint("上传后所有人可见")
             if (preview.conflicts.isNotEmpty()) {
-                CloudPaths(preview.conflicts)
+                Column(Modifier.padding(start = 8.dp, bottom = 8.dp)) {
+                    CloudPaths(preview.conflicts)
+                }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 DictDialogCancelButton("取消", enabled = !state.busy, onClick = viewModel::dismissUpload, modifier = Modifier.weight(1f))
