@@ -24,7 +24,7 @@ fun interface BackgroundWork {
 }
 
 /** A percentage describes the current stage only. Never put paths or remote names here. */
-internal data class WorkProgress(val stage: String, val percent: Int? = null, val paused: Boolean? = null) {
+internal data class WorkProgress(val stage: String, val percent: Int? = null) {
     companion object {
         fun upload(completed: Int, total: Int): WorkProgress = when {
             total <= 0 -> WorkProgress("核对文件")
@@ -47,7 +47,7 @@ internal data class TaskNotification(
     val text: String,
     val progress: WorkProgress? = null,
     val taskId: Long? = null,
-    val supportsCancel: Boolean = true,
+    val supportsCancel: Boolean = false,
     val supportsPauseResume: Boolean = false,
     val paused: Boolean = false,
     val secondaryAction: String? = null,
@@ -125,7 +125,6 @@ internal class BackgroundTaskRegistry {
         val entry = entries[id] ?: return false
         if (stopping || entry.cancelling || entry.progress == progress) return false
         entry.progress = progress
-        progress.paused?.let { entry.paused = it }
         return true
     }
     @Synchronized fun snapshot(): TaskNotification {

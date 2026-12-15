@@ -17,6 +17,7 @@ import android.util.AtomicFile
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
@@ -82,6 +83,8 @@ class MainViewModel(
     private var readingEditSequence = 0L
     private var activeQueueItem: ProcessingQueueItem? = null
     private var queuePaused = false
+    private var queuePauseSignal: CompletableDeferred<Unit>? = null
+    private var pausedItemJob: Job? = null
     private var queueStarting = false
     private var queueRunning = false
     private var queueDisplayEnabled = false
@@ -917,8 +920,13 @@ class MainViewModel(
     }
 
     /** A lease follows real Job completion, including non-cancellable stream/engine cleanup. */
-    private fun launchBackground(label: String, onStop: () -> Unit = {}, block: suspend CoroutineScope.(ReportProgress) -> Unit): Job? =
-        try { viewModelScope.launchWithBackgroundWork(backgroundWork, label, onStop, block) }
+    private fun launchBackground(
+        label: String, onStop: () -> Unit = {}, onCancel: (() -> Unit)? = null,
+        onPause: (() -> Unit)? = null, onResume: (() -> Unit)? = null,
+        block: suspend CoroutineScope.(ReportProgress) -> Unit,
+    ): Job? = try {
+        viewModelScope.launchWithBackgroundWork(backgroundWork, label, onStop, onCancel, onPause, onResume, block = block)
+    }
         catch (_: Exception) {
             _state.update { it.copy(message = "无法启动后台任务，请返回前台后重试") }
             null
@@ -1317,6 +1325,7 @@ class MainViewModel(
     }
 
     fun startProcessing() {
+        if (queueRunning && queuePauseSignal != null) { resumeProcessing(); return }
         if (queueStarting || queueRunning || sessionRecoveryBlocked) return
         if (readingEditQueueRunning || queuedReadingEdits.isNotEmpty()) {
             _state.update { it.copy(message = "多音字替换尚未完成，请稍后继续处理") }
@@ -1385,12 +1394,31 @@ class MainViewModel(
             autoExportPayload = null
             syncQueueState()
             _state.update { it.copy(autoExportPending = false, message = "后台处理已停止，请在首页队列菜单中继续处理") }
-        }) { report -> drainQueue(report) }
+        }, onCancel = ::cancelProcessing, onPause = ::pauseProcessing, onResume = ::resumeProcessing) { report -> drainQueue(report) }
         if (processingJob == null) {
             queueRunning = false
             queuePaused = true
             syncQueueState()
         }
+    }
+
+    private fun pauseProcessing() {
+        if (!queueRunning || cancelRequested || queuePaused) return
+        queuePaused = true
+        queuePauseSignal = CompletableDeferred()
+        pausedItemJob = activeItemJob
+        activeItemJob?.cancel(CancellationException("词库处理已暂停"))
+        _state.update { it.copy(processing = false, processingFile = null, estimatedSeconds = 0, estimateUpdatedAt = 0L) }
+        syncQueueState()
+    }
+
+    private fun resumeProcessing() {
+        val signal = queuePauseSignal ?: return
+        queuePaused = false
+        queuePauseSignal = null
+        signal.complete(Unit)
+        _state.update { it.copy(processing = true) }
+        syncQueueState()
     }
 
     private fun syncQueueState() {
@@ -1412,7 +1440,7 @@ class MainViewModel(
                 queueFiles = queue,
                 showQueue = queue.isNotEmpty(),
                 queuePaused = queuePaused,
-                canContinueQueue = queue.isNotEmpty() && !queueRunning && !queueStarting && !sessionRecoveryBlocked,
+                canContinueQueue = queue.isNotEmpty() && (!queueRunning || queuePauseSignal != null) && !queueStarting && !sessionRecoveryBlocked,
             )
         }
     }
@@ -1427,6 +1455,9 @@ class MainViewModel(
         val cancelledAt = System.currentTimeMillis()
         cancelRequested = true
         queuePaused = false
+        queuePauseSignal?.complete(Unit)
+        queuePauseSignal = null
+        pausedItemJob = null
         queueStarting = false
         activeQueueItem = null
         val cancelledIds = linkedSetOf<String>().apply {
@@ -1516,7 +1547,12 @@ class MainViewModel(
 
         try {
             while (processingQueue.isNotEmpty()) {
-                if (cancelRequested || queuePaused) break
+                if (cancelRequested) break
+                if (queuePaused) {
+                    val resumeSignal = queuePauseSignal ?: break
+                    resumeSignal.await()
+                    continue
+                }
                 val item = processingQueue.removeFirst()
                 val snapshot = _state.value
                 val file = snapshot.files.firstOrNull { it.id == item.fileId } ?: continue
@@ -1688,7 +1724,7 @@ class MainViewModel(
                     }
                 } catch (e: CancellationException) {
                     // Deleting the active item does not restart the queue with new options.
-                    if (!coroutineContext.isActive || cancelRequested || isTrackedFile(item.fileId)) throw e
+                    if (!coroutineContext.isActive || cancelRequested || (isTrackedFile(item.fileId) && pausedItemJob !== itemJob)) throw e
                 } catch (e: Exception) {
                     if (!cancelRequested && isTrackedFile(item.fileId) && !committedOutput) {
                         if (e.message == CUSTOM_AUX_CHANGED_MESSAGE || e.message == MISSING_CUSTOM_AUX_TABLE_MESSAGE) {
@@ -1740,10 +1776,11 @@ class MainViewModel(
                     if (_state.value.files.any { it.id == item.fileId && it.status == FileStatus.PENDING } &&
                         item.fileId in inputFiles && processingQueue.none { it.fileId == item.fileId }) {
                         processingQueue.addFirst(item)
-                        queuePaused = true
+                        if (pausedItemJob !== itemJob && queuePauseSignal == null) queuePaused = true
                     }
                     activeQueueItem = null
                     activeItemJob = null
+                    pausedItemJob = null
                     activeFileId = null
                     syncQueueState()
                 }
@@ -1801,6 +1838,9 @@ class MainViewModel(
         } finally {
             queueRunning = false
             processingJob = null
+            queuePauseSignal?.complete(Unit)
+            queuePauseSignal = null
+            pausedItemJob = null
             activeFileId = null
             activeQueueItem = null
             if (!coroutineContext.isActive && processingQueue.isNotEmpty()) queuePaused = true

@@ -1,6 +1,7 @@
 package box.dicts.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
@@ -63,9 +64,27 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
         }
+        openNotificationDestination(intent)
         setContent {
             DictApp(appViewModel, cloudViewModel)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openNotificationDestination(intent)
+    }
+
+    private fun openNotificationDestination(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_UPLOAD_OPTIONS, false) != true) return
+        intent.removeExtra(EXTRA_OPEN_UPLOAD_OPTIONS)
+        appViewModel.selectTab(3)
+        cloudViewModel.openUploadOptions()
+    }
+
+    companion object {
+        const val EXTRA_OPEN_UPLOAD_OPTIONS = "box.dicts.app.extra.OPEN_UPLOAD_OPTIONS"
     }
 
     override fun onDestroy() {

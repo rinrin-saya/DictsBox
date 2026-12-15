@@ -130,6 +130,9 @@ fun CloudScreen(
     var expandedTaskId by rememberSaveable { mutableStateOf<String?>(null) }
     var commitIdentityExpanded by rememberSaveable { mutableStateOf(false) }
     var syncExpanded by rememberSaveable { mutableStateOf(true) }
+    LaunchedEffect(state.uploadPageRequest) {
+        if (state.uploadPageRequest > 0) { page = 1; syncExpanded = true }
+    }
     var draggedTask by remember { mutableStateOf<DownloadDrag?>(null) }
     val taskBounds = remember { mutableStateMapOf<String, Rect>() }
     var viewport by remember { mutableStateOf(Rect.Zero) }

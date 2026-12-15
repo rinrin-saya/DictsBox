@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import box.dicts.app.data.BackgroundWork
 import box.dicts.app.data.ReportProgress
 import box.dicts.app.data.WorkProgress
+import box.dicts.app.data.TASK_ACTION_UPLOAD_OPTIONS
 import box.dicts.app.data.launchWithBackgroundWork
 import java.io.File
 import java.nio.file.Files
@@ -38,6 +39,7 @@ data class CloudUiState(
     val packageTaskId: String? = null,
     val busy: Boolean = false,
     val uploading: Boolean = false,
+    val uploadPageRequest: Int = 0,
     val uploadedFiles: Int = 0,
     val uploadTotalFiles: Int = 0,
     val cancellable: Boolean = true,
@@ -183,7 +185,11 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
             uploadTotalFiles = 0, // Only upload callbacks establish a total; preflight must not reuse an old preview.
             cancellable = cancellable, progress = label, error = null, errorTitle = if (download) "下载失败" else "操作失败") }
         try {
-            job = viewModelScope.launchWithBackgroundWork(if (foreground) backgroundWork else BackgroundWork.None, label) { report ->
+            job = viewModelScope.launchWithBackgroundWork(
+                if (foreground) backgroundWork else BackgroundWork.None, label,
+                onCancel = if (upload && cancellable) ({ cancel() }) else null,
+                secondaryAction = if (upload) TASK_ACTION_UPLOAD_OPTIONS else null,
+            ) { report ->
             try {
                 withContext(Dispatchers.IO) {
                     worker = currentCoroutineContext()[Job]
@@ -249,6 +255,8 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     }
 
     fun cancel() { if (_state.value.cancellable) job?.cancel() }
+
+    fun openUploadOptions() { _state.update { it.copy(uploadPageRequest = it.uploadPageRequest + 1) } }
     fun dismissError() { _state.update { it.copy(error = null, errorTitle = "操作失败") } }
 
     /** Keep raw, possibly incomplete edits; validation still runs before upload. */

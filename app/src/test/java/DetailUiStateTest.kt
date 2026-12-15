@@ -100,6 +100,21 @@ class DetailUiStateTest {
         }
     }
 
+    @Test fun modifiedSortUsesCompletionThenImportWithoutStatusGrouping() {
+        val completed = DictFile("completed", "", FileStatus.PINYIN_DONE, processedAt = 200L, importedAt = 100L, modifiedAt = 900L)
+        val imported = DictFile("imported", "", FileStatus.PENDING, importedAt = 300L, modifiedAt = 1L)
+        val earlier = completed.copy(name = "earlier", processedAt = 150L, polyphonicHandled = true)
+        val sorted = listOf(imported, completed, earlier).sortedBy { it.libraryModifiedTimeMillis }
+        assertEquals(listOf(earlier, completed, imported), sorted)
+        assertEquals(listOf(imported, completed, earlier), sorted.asReversed())
+        for (status in FileStatus.values()) { assertEquals(200L, completed.copy(status = status, polyphonicHandled = true, cancelledAt = 999L).libraryModifiedTimeMillis) }
+    }
+
+    @Test fun modifiedSortUsesSourceTimeForLegacyRecords() {
+        assertEquals(123L, DictFile("legacy", "", FileStatus.PENDING, modifiedAt = 123L).libraryModifiedTimeMillis)
+        assertEquals(0L, DictFile("unknown", "", FileStatus.PENDING).libraryModifiedTimeMillis)
+    }
+
     @Test fun noOverrideKeepsOriginalRowsAndNoMarker() {
         val source = listOf(entry())
         assertSame(source, source.withReadingOverrides(emptyMap()))

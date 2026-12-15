@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.unit.sp
 import box.dicts.app.data.DictFile
 import box.dicts.app.data.displayTimeMillis
+import box.dicts.app.data.libraryModifiedTimeMillis
 import box.dicts.app.data.FileStatus
 import box.dicts.app.data.DictUiState
 import box.dicts.app.data.FileSortMode
@@ -176,7 +177,7 @@ fun LibScreen(
     val orderedFiles = remember(state.files, state.sortMode) {
         when (state.sortMode) {
             // 已处理项按卡片显示的处理时间排序；未处理项保持源文件修改时间排序。
-            FileSortMode.MODIFIED -> state.files.sortedBy { it.processedAt.takeIf { time -> time > 0L } ?: it.modifiedAt }
+            FileSortMode.MODIFIED -> state.files.sortedBy { it.libraryModifiedTimeMillis }
             FileSortMode.SIZE -> state.files.sortedBy { it.sizeBytes }
             // Compute the lowercase sort key once per file, not for each comparison.
             FileSortMode.NAME -> state.files.map { it to it.name.lowercase() }

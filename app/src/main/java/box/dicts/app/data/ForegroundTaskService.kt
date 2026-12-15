@@ -27,10 +27,12 @@ private const val ACTION_CANCEL_TASK = "box.dicts.app.action.CANCEL_BACKGROUND_T
 private const val ACTION_PAUSE_TASK = "box.dicts.app.action.PAUSE_BACKGROUND_TASK"
 private const val ACTION_RESUME_TASK = "box.dicts.app.action.RESUME_BACKGROUND_TASK"
 private const val EXTRA_TASK_ID = "box.dicts.app.extra.BACKGROUND_TASK_ID"
+private const val EXTRA_TASK_OWNER = "box.dicts.app.extra.BACKGROUND_TASK_OWNER"
 
 /** Main-thread service bridge. Closing a lease off Main posts only its bookkeeping, never its IO. */
 internal class ForegroundTasks(private val context: Context) : BackgroundWork {
     private val registry = BackgroundTaskRegistry()
+    val instanceId: String = java.util.UUID.randomUUID().toString()
     private val main = Handler(Looper.getMainLooper())
     private val _running = MutableStateFlow(false)
     val running = _running.asStateFlow()
@@ -45,7 +47,7 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
     override fun begin(
         label: String,
         onStop: () -> Unit,
-        onCancel: () -> Unit,
+        onCancel: (() -> Unit)?,
         onPause: (() -> Unit)?,
         onResume: (() -> Unit)?,
         secondaryAction: String?,
@@ -125,7 +127,11 @@ class ForegroundTaskService : Service() {
             }
             started = true
             if (intent?.action != null) {
-                runCatching { tasks.handleNotificationAction(intent.action, intent.getLongExtra(EXTRA_TASK_ID, -1L)) }
+                runCatching {
+                    if (intent.getStringExtra(EXTRA_TASK_OWNER) == tasks.instanceId) {
+                        tasks.handleNotificationAction(intent.action, intent.getLongExtra(EXTRA_TASK_ID, -1L))
+                    }
+                }
                     .onFailure { android.util.Log.w("ForegroundTaskService", "无法执行后台任务通知操作", it) }
                 if (tasks.labels().isEmpty()) shutdown() else refresh()
                 return START_NOT_STICKY
@@ -160,7 +166,9 @@ class ForegroundTaskService : Service() {
     private fun taskAction(taskId: Long, action: String, slot: Int): PendingIntent = PendingIntent.getService(
         this,
         (taskId * 4L + slot).toInt(),
-        Intent(this, ForegroundTaskService::class.java).setAction(action).putExtra(EXTRA_TASK_ID, taskId),
+        Intent(this, ForegroundTaskService::class.java).setAction(action)
+            .setData(android.net.Uri.parse("dictsbox://background-task/" + tasks.instanceId + "/" + taskId + "/" + slot))
+            .putExtra(EXTRA_TASK_ID, taskId).putExtra(EXTRA_TASK_OWNER, tasks.instanceId),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
@@ -187,7 +195,7 @@ class ForegroundTaskService : Service() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val builder = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.mipmap.ic_launcher_105)
+            .setSmallIcon(R.drawable.cimu_foreground)
             .setContentTitle(snapshot.title)
             .setContentText(snapshot.text)
             .setContentIntent(returnToApp)
@@ -195,19 +203,20 @@ class ForegroundTaskService : Service() {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
         snapshot.taskId?.let { taskId ->
-            builder.addAction(R.drawable.ic_launcher_105_foreground, "取消", taskAction(taskId, ACTION_CANCEL_TASK, 1))
+            if (snapshot.supportsCancel) builder.addAction(0, "取消", taskAction(taskId, ACTION_CANCEL_TASK, 1))
             if (snapshot.supportsPauseResume) {
                 val action = if (snapshot.paused) ACTION_RESUME_TASK else ACTION_PAUSE_TASK
-                builder.addAction(R.drawable.ic_launcher_105_foreground, if (snapshot.paused) "继续" else "暂停", taskAction(taskId, action, 2))
+                builder.addAction(0, if (snapshot.paused) "继续" else "暂停", taskAction(taskId, action, 2))
             }
         }
         if (snapshot.secondaryAction == TASK_ACTION_UPLOAD_OPTIONS) {
             val uploadOptions = PendingIntent.getActivity(this, 1002,
                 Intent(this, MainActivity::class.java)
+                    .setAction("box.dicts.app.action.OPEN_UPLOAD_OPTIONS")
                     .putExtra(MainActivity.EXTRA_OPEN_UPLOAD_OPTIONS, true)
                     .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            builder.addAction(R.drawable.ic_launcher_105_foreground, "上传选项", uploadOptions)
+            builder.addAction(0, "上传", uploadOptions)
         }
         snapshot.progress?.let { progress ->
             builder.setCategory(NotificationCompat.CATEGORY_PROGRESS)

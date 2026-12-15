@@ -215,8 +215,8 @@ jobs:
 
           GRADLE_TASKS=(:app:assembleRelease)
           if [ "$GITHUB_REF_NAME" = "c++" ]; then
-            # Compile Android regression tests; execution still requires a device.
-            GRADLE_TASKS=(:app:compileDebugAndroidTestKotlin :app:assembleRelease)
+            # Run JVM regressions and compile device tests; device execution is separate.
+            GRADLE_TASKS=(:app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:assembleRelease)
           fi
           ./gradlew "${GRADLE_TASKS[@]}" --no-daemon
 
