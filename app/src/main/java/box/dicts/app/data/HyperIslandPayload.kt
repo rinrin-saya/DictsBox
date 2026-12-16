@@ -19,18 +19,20 @@ internal object HyperIslandPayload {
             .put("smallIslandArea", JSONObject().put("picInfo", pic))
             .put("bigIslandArea", big)
         val actions = JSONArray()
-        actionTitles.take(3).forEachIndexed { index, title ->
-            actions.put(JSONObject().put("type", 1).put("actionTitle", title)
-                .put("actionIntent", "miui.focus.action_$index")
-                .put("actionIntentType", if (title == "上传") 1 else 3))
+        actionTitles.take(2).forEachIndexed { index, title ->
+            actions.put(JSONObject().put("type", 2).put("actionTitle", title)
+                .put("action", "miui.focus.action_$index")
+                .put("clickWithCollapse", false))
         }
         val param = JSONObject().put("protocol", 3).put("business", "dictsbox_background_tasks")
             .put("updatable", true).put("ticker", short).put("enableFloat", false)
             .put("islandFirstFloat", false).put("isShowNotification", true)
+            .put("showSmallIcon", false)
             .put("chatInfo", JSONObject().put("picProfile", "miui.focus.pic_logo")
                 .put("picProfileDark", "miui.focus.pic_logo")
                 .put("title", snapshot.title.take(40)).put("content", snapshot.text.take(100)))
-            .put("param_island", island).put("actions", actions)
+            .put("param_island", island)
+        if (actions.length() > 0) param.put("textButton", actions)
         if (percent != null) param.put("progressInfo", JSONObject().put("progress", percent))
         return JSONObject().put("param_v2", param).toString()
     }

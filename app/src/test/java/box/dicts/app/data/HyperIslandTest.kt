@@ -9,7 +9,7 @@ import org.junit.Test
 class HyperIslandTest {
     @Test fun pausedTaskKeepsProgressAndActionOrder() {
         val snapshot = TaskNotification("上传中", "上传文件", WorkProgress("上传", 65), paused = true)
-        val param = JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "继续", "上传")))
+        val param = JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "继续")))
             .getJSONObject("param_v2")
         assertEquals(3, param.getInt("protocol"))
         assertEquals("已暂停", param.getString("ticker"))
@@ -19,19 +19,48 @@ class HyperIslandTest {
         assertEquals("miui.focus.pic_logo", expanded.getString("picProfileDark"))
         assertEquals(snapshot.title, expanded.getString("title"))
         assertEquals(snapshot.text, expanded.getString("content"))
-        val actions = param.getJSONArray("actions")
+        assertFalse(param.getBoolean("showSmallIcon"))
+        assertFalse(param.has("actions"))
+        val actions = param.getJSONArray("textButton")
+        assertEquals(2, actions.length())
+        assertEquals("取消", actions.getJSONObject(0).getString("actionTitle"))
         assertEquals("继续", actions.getJSONObject(1).getString("actionTitle"))
-        assertEquals("miui.focus.action_1", actions.getJSONObject(1).getString("actionIntent"))
-        assertEquals(3, actions.getJSONObject(1).getInt("actionIntentType"))
-        assertEquals(1, actions.getJSONObject(2).getInt("actionIntentType"))
+        assertEquals("miui.focus.action_1", actions.getJSONObject(1).getString("action"))
+        assertEquals(2, actions.getJSONObject(1).getInt("type"))
+        assertFalse(actions.getJSONObject(1).has("actionIntent"))
+        assertFalse(actions.getJSONObject(1).getBoolean("clickWithCollapse"))
     }
 
     @Test fun unknownProgressDoesNotClaimZeroAndTextIsEscaped() {
         val snapshot = TaskNotification("处理\"\n词库", "测试", WorkProgress("处理中"))
         val param = JSONObject(HyperIslandPayload.build(snapshot, emptyList())).getJSONObject("param_v2")
         assertFalse(param.has("progressInfo"))
+        assertFalse(param.has("textButton"))
         assertEquals(snapshot.title, param.getJSONObject("chatInfo").getString("title"))
         assertEquals("处理中", param.getString("ticker"))
+    }
+
+    @Test fun runningTaskUsesTheSameCancelAndPauseActionsAsTheNotification() {
+        val snapshot = TaskNotification("词库处理", "处理中", WorkProgress("处理", 15))
+        val param = JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "暂停")))
+            .getJSONObject("param_v2")
+        val buttons = param.getJSONArray("textButton")
+        assertEquals(2, buttons.length())
+        listOf("取消", "暂停").forEachIndexed { index, title ->
+            val button = buttons.getJSONObject(index)
+            assertEquals(title, button.getString("actionTitle"))
+            assertEquals("miui.focus.action_$index", button.getString("action"))
+            assertEquals(2, button.getInt("type"))
+        }
+    }
+
+    @Test fun uploadOptionUsesItsOriginalNotificationAction() {
+        val param = JSONObject(HyperIslandPayload.build(TaskNotification("上传", ""), listOf("上传")))
+            .getJSONObject("param_v2")
+        val button = param.getJSONArray("textButton").getJSONObject(0)
+        assertEquals("上传", button.getString("actionTitle"))
+        assertEquals("miui.focus.action_0", button.getString("action"))
+        assertFalse(button.has("actionIntentType"))
     }
 
     @Test fun progressIsClamped() {
