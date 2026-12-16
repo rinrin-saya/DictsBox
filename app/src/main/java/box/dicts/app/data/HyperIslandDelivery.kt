@@ -53,6 +53,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     fun prepare(snapshot: TaskNotification, notification: Notification): Notification {
         val mode = settings.mode.value
         return if (mode != IslandMode.OFF && failedMode != mode && settings.supported(context) &&
+            (mode != IslandMode.SHIZUKU || IslandShizuku.ready()) &&
             (mode == IslandMode.DIRECT || validatedMode == mode)) {
             runCatching { enrich(Frame(snapshot, notification)) }.getOrDefault(notification)
         } else notification
@@ -90,6 +91,12 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         if (mode == IslandMode.OFF || !settings.supported(context)) {
             publish(frame, false, mode)
             if (mode != IslandMode.OFF) settings.report("当前系统未检测到 Android 17 超级岛协议，已使用普通通知")
+            return
+        }
+        if (mode == IslandMode.SHIZUKU && !IslandShizuku.ready()) {
+            validatedMode = null
+            publish(frame, false, mode)
+            settings.report("Shizuku 未运行或授权已撤销，已保留普通通知")
             return
         }
         if (failedMode == mode) return
