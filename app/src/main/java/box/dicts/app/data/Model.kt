@@ -662,6 +662,10 @@ data class DictFile(
     val cancelledAt: Long = 0L,
 )
 
+/** 修改时间排序以处理完成时间为主，未完成记录按导入时间回退。 */
+internal val DictFile.libraryModifiedTimeMillis: Long
+    get() = processedAt.takeIf { it > 0L } ?: importedAt.takeIf { it > 0L } ?: modifiedAt
+
 /** 列表展示取消时刻或处理完成时刻；不改变原有文件排序依据。 */
 internal val DictFile.displayTimeMillis: Long?
     get() = (if (status == FileStatus.CANCELLED) cancelledAt else processedAt).takeIf { it > 0L }

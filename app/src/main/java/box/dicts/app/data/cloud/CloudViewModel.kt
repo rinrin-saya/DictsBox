@@ -6,6 +6,9 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import box.dicts.app.data.BackgroundWork
+import box.dicts.app.data.ReportProgress
+import box.dicts.app.data.WorkProgress
+import box.dicts.app.data.TASK_ACTION_UPLOAD_OPTIONS
 import box.dicts.app.data.launchWithBackgroundWork
 import java.io.File
 import java.nio.file.Files
@@ -36,6 +39,7 @@ data class CloudUiState(
     val packageTaskId: String? = null,
     val busy: Boolean = false,
     val uploading: Boolean = false,
+    val uploadPageRequest: Int = 0,
     val uploadedFiles: Int = 0,
     val uploadTotalFiles: Int = 0,
     val cancellable: Boolean = true,
@@ -165,9 +169,6 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     private fun check() { worker?.ensureActive() }
     private fun status(value: String) { _state.update { it.copy(progress = value) } }
     private fun client() = GitHubCloudClient(configuration.current().token.orEmpty(), ::status, ::check).apply {
-        onUploadProgress = { completed, total ->
-            _state.update { it.copy(uploadedFiles = completed, uploadTotalFiles = total) }
-        }
         uploadConnectionFactory?.let { connectionFactory = it }
     }
     private fun stage(): File {
@@ -175,7 +176,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         return Files.createTempDirectory(stages.toPath(), "task-").toFile()
     }
 
-    private fun launchOperation(label: String, cancellable: Boolean = true, requiresConfiguration: Boolean = true, download: Boolean = false, upload: Boolean = false, foreground: Boolean = true, action: suspend () -> Unit) {
+    private fun launchOperation(label: String, cancellable: Boolean = true, requiresConfiguration: Boolean = true, download: Boolean = false, upload: Boolean = false, foreground: Boolean = true, action: suspend (ReportProgress) -> Unit) {
         if (_state.value.busy) return
         if (requiresConfiguration && !(if (download) _state.value.downloadConfigurationReady else _state.value.configurationReady)) {
             _state.update { it.copy(error = "请先完成配置读取或重新输入Token", errorTitle = if (download) "下载失败" else "操作失败") }; return
@@ -184,12 +185,16 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
             uploadTotalFiles = 0, // Only upload callbacks establish a total; preflight must not reuse an old preview.
             cancellable = cancellable, progress = label, error = null, errorTitle = if (download) "下载失败" else "操作失败") }
         try {
-            job = viewModelScope.launchWithBackgroundWork(if (foreground) backgroundWork else BackgroundWork.None, label) {
+            job = viewModelScope.launchWithBackgroundWork(
+                if (foreground) backgroundWork else BackgroundWork.None, label,
+                onCancel = if (upload && cancellable) ({ cancel() }) else null,
+                secondaryAction = if (upload) TASK_ACTION_UPLOAD_OPTIONS else null,
+            ) { report ->
             try {
                 withContext(Dispatchers.IO) {
                     worker = currentCoroutineContext()[Job]
                     if (requiresConfiguration) persistConfiguration()
-                    action()
+                    action(report)
                 }
             } catch (_: CancellationException) {
                 notice(if (download) "已取消下载；已写入项不会撤销，请核对卡片结果" else "已取消；上传中断时请检查远端后重新操作")
@@ -250,6 +255,12 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     }
 
     fun cancel() { if (_state.value.cancellable) job?.cancel() }
+
+    fun openUploadOptions() { _state.update { it.copy(uploadPageRequest = it.uploadPageRequest + 1) } }
+
+    fun consumeUploadOptionsRequest(request: Int) {
+        _state.update { if (it.uploadPageRequest == request) it.copy(uploadPageRequest = 0) else it }
+    }
     fun dismissError() { _state.update { it.copy(error = null, errorTitle = "操作失败") } }
 
     /** Keep raw, possibly incomplete edits; validation still runs before upload. */
@@ -382,7 +393,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         _state.update { it.copy(upload = preview) }
     }
 
-    fun confirmUpload(allowConflicts: Boolean) = launchOperation("上传中", upload = true) {
+    fun confirmUpload(allowConflicts: Boolean) = launchOperation("上传中", upload = true) { report ->
         val profile = uploadProfile ?: throw CloudException("请重新点击上传")
         val preview = _state.value.upload ?: throw CloudException("请重新点击上传")
         if (profile.targetKey() != _state.value.profile.targetKey() ||
@@ -392,7 +403,14 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         val connection = uploadClient ?: throw CloudException("上传检查已失效")
         val sources = uploadSources ?: throw CloudException("请重新点击上传")
         dismissUpload() // Consume the plan even when a later verification/write fails.
+        // The client outlives the preview job. Bind progress to the confirmation lease only.
+        report(WorkProgress("核对文件"))
+        connection.onUploadProgress = { completed, total ->
+            _state.update { it.copy(uploadedFiles = completed, uploadTotalFiles = total) }
+            report(WorkProgress.upload(completed, total))
+        }
         val result = connection.uploadSources(profile.location(), sources, preview, profile.commitIdentity())
+        report(WorkProgress("保存上传记录"))
         changeProfile(schedule = false) { latest ->
             if (latest.targetKey() == profile.targetKey()) latest.copy(lastTarget = profile.targetKey(), lastCommit = result.commit)
             else latest
@@ -412,8 +430,9 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
             (id to change(state.downloadProgress[id] ?: DownloadTaskProgress()))) }
     }
 
-    private fun stagePackage(file: File, name: String, id: String) {
+    private fun stagePackage(file: File, name: String, id: String, report: ReportProgress) {
         val files = if (SafePackage.isZip(file)) {
+            report(WorkProgress("解压中"))
             taskProgress(id) { it.copy(phase = DownloadPhase.EXTRACTING, message = "") }
             val target = File(file.parentFile, "extracted")
             SafePackage.extractZip(file, target, ::check).associateWith { File(target, it) }
@@ -442,7 +461,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     }
 
     private fun startDownloads(ids: Set<String>, allowAssetPicker: Boolean, selectedAsset: RemoteAsset? = null) =
-        launchOperation("下载中", download = true) {
+        launchOperation("下载中", download = true) { report ->
             val target = _state.value.profile.targetTree
             if (target.isEmpty()) throw CloudException("请先选择统一解压路径；同名文件会直接覆盖且不备份")
             val tasks = DownloadBatch.selected(_state.value.profile.downloadTasks, ids)
@@ -452,18 +471,25 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
             _state.update { state -> state.copy(downloadProgress = state.downloadProgress + tasks.associate {
                 it.id to DownloadTaskProgress(targetTree = target)
             }) }
+            var position = 0
             DownloadBatch.run(tasks, ::check, { id, phase -> taskProgress(id) { it.copy(phase = phase) } }) { task ->
+                val order = "任务 ${++position}/${tasks.size}"
+                val reportTask: ReportProgress = { progress ->
+                    report(progress.copy(stage = "${progress.stage} · $order"))
+                }
+                reportTask(WorkProgress("解析中"))
                 var terminalCleanup = false
                 var downloadedReady = false
                 try {
                     clearDownload()
                     pruneStages() // Release the preceding task only after all its streams have closed.
                     _state.update { it.copy(assets = emptyList(), assetTaskId = null, packageTaskId = task.id) }
-                    if (!fetchTask(task, allowAssetPicker && tasks.size == 1, selectedAsset)) false
+                    if (!fetchTask(task, allowAssetPicker && tasks.size == 1, selectedAsset, reportTask)) false
                     else {
                         downloadedReady = true
                         check()
                         val files = downloaded.mapKeys { (path, _) -> DownloadTasks.targetPath(task, path) }
+                        reportTask(WorkProgress("写入中"))
                         taskProgress(task.id) { it.copy(phase = DownloadPhase.WRITING, message = "") }
                         downloadStore.overwrite(Uri.parse(target), files, ::check) { report ->
                             taskProgress(task.id) { it.copy(completedPaths = report.completedPaths,
@@ -502,7 +528,8 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         }
 
     /** Returns false only for a single Release-page task waiting for explicit attachment selection. */
-    private fun fetchTask(task: DownloadTask, allowAssetPicker: Boolean, selectedAsset: RemoteAsset?): Boolean {
+    private fun fetchTask(task: DownloadTask, allowAssetPicker: Boolean, selectedAsset: RemoteAsset?,
+        report: ReportProgress): Boolean {
         var offset = 0L
         var repositoryTotal: Long? = null
         val connection = GitHubCloudClient(configuration.current().downloadToken.orEmpty(), { message ->
@@ -511,13 +538,15 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         }, ::check, { bytes, total ->
             taskProgress(task.id) { it.copy(phase = DownloadPhase.DOWNLOADING,
                 downloadedBytes = offset + bytes, totalBytes = repositoryTotal ?: total) }
+            val fraction = _state.value.downloadProgress[task.id]?.indicatorProgress
+            report(WorkProgress("下载中", fraction?.let { (it * 100).toInt() }))
         }).apply {
             resumeDirectory = downloadResumes
             resumeNamespace = task.id
             downloadConnectionFactory?.let { connectionFactory = it }
         }
         if (selectedAsset != null) {
-            stagePackage(connection.download(selectedAsset, File(stage(), "payload")), selectedAsset.name, task.id)
+            stagePackage(connection.download(selectedAsset, File(stage(), "payload")), selectedAsset.name, task.id, report)
             return true
         }
         when (val link = DownloadLinks.parse(task.url)) {
@@ -533,14 +562,14 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                 }
                 val asset = assets.singleOrNull { it.name == link.assetName }
                     ?: throw CloudException("该Release没有链接指定的附件，请核对链接")
-                stagePackage(connection.download(asset, File(stage(), "payload")), asset.name, task.id)
+                stagePackage(connection.download(asset, File(stage(), "payload")), asset.name, task.id, report)
             }
             is DownloadLink.Repository -> {
                 val location = connection.resolveRepositoryLink(link)
                 val root = stage()
                 if (!link.directory) {
                     val asset = connection.repositoryFile(location.repository, location.branch, location.directory)
-                    stagePackage(connection.download(asset, File(root, "payload")), asset.name, task.id)
+                    stagePackage(connection.download(asset, File(root, "payload")), asset.name, task.id, report)
                 } else {
                     val assets = connection.repositoryFiles(location.repository, location.branch, location.directory)
                     repositoryTotal = assets.values.sumOf { it.size }
@@ -559,7 +588,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
             is DownloadLink.Direct -> {
                 val name = SafePackage.safeRelativePath(task.fileName.trim().ifEmpty { link.fileName })
                 if ('/' in name) throw CloudException("保存文件名不能含目录")
-                stagePackage(connection.downloadUrl(link.url, File(stage(), "payload")), name, task.id)
+                stagePackage(connection.downloadUrl(link.url, File(stage(), "payload")), name, task.id, report)
             }
         }
         return true
