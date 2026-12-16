@@ -13,10 +13,11 @@ class HyperIslandTest {
             .getJSONObject("param_v2")
         assertEquals(3, param.getInt("protocol"))
         assertEquals("已暂停", param.getString("ticker"))
-        assertEquals(65, param.getJSONObject("progressInfo").getInt("progress"))
-        val expanded = param.getJSONObject("chatInfo")
-        assertEquals("miui.focus.pic_logo", expanded.getString("picProfile"))
-        assertEquals("miui.focus.pic_logo", expanded.getString("picProfileDark"))
+        assertEquals("65", param.getJSONObject("param_island").getJSONObject("bigIslandArea")
+            .getJSONObject("picInfo").getString("contentDescription"))
+        val expanded = param.getJSONObject("coverInfo")
+        assertEquals("miui.focus.pic_logo", expanded.getString("picCover"))
+        assertFalse(param.has("chatInfo"))
         assertEquals(snapshot.title, expanded.getString("title"))
         assertEquals(snapshot.text, expanded.getString("content"))
         assertFalse(param.getBoolean("showSmallIcon"))
@@ -35,8 +36,10 @@ class HyperIslandTest {
         val snapshot = TaskNotification("处理\"\n词库", "测试", WorkProgress("处理中"))
         val param = JSONObject(HyperIslandPayload.build(snapshot, emptyList())).getJSONObject("param_v2")
         assertFalse(param.has("progressInfo"))
+        assertFalse(param.has("picInfo"))
+        assertFalse(param.getJSONObject("param_island").getJSONObject("bigIslandArea").has("picInfo"))
         assertFalse(param.has("textButton"))
-        assertEquals(snapshot.title, param.getJSONObject("chatInfo").getString("title"))
+        assertEquals(snapshot.title, param.getJSONObject("coverInfo").getString("title"))
         assertEquals("处理中", param.getString("ticker"))
     }
 
@@ -51,6 +54,10 @@ class HyperIslandTest {
             assertEquals(title, button.getString("actionTitle"))
             assertEquals("miui.focus.action_$index", button.getString("action"))
             assertEquals(2, button.getInt("type"))
+            if (title == "暂停") {
+                assertEquals("#3482FF", button.getString("actionBgColor"))
+                assertEquals("#3482FF", button.getString("actionBgColorDark"))
+            } else assertFalse(button.has("actionBgColor"))
         }
     }
 
@@ -66,7 +73,23 @@ class HyperIslandTest {
     @Test fun progressIsClamped() {
         val param = JSONObject(HyperIslandPayload.build(TaskNotification("任务", "", WorkProgress("阶段", 200)), emptyList()))
             .getJSONObject("param_v2")
-        assertEquals(100, param.getJSONObject("progressInfo").getInt("progress"))
+        val ring = param.getJSONObject("param_island").getJSONObject("bigIslandArea").getJSONObject("picInfo")
+        assertEquals("100", ring.getString("contentDescription"))
+    }
+
+    @Test fun compactAndExpandedUseTheSameNumericRingForProgressBoundaries() {
+        for (percent in listOf(-1, 0, 15, 65, 100, 200)) {
+            val snapshot = TaskNotification("任务", "处理", WorkProgress("阶段", percent))
+            val param = JSONObject(HyperIslandPayload.build(snapshot, emptyList())).getJSONObject("param_v2")
+            val expanded = param.getJSONObject("picInfo")
+            val compact = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
+            assertFalse(compact.has("imageTextInfoRight"))
+            assertEquals("miui.focus.pic_progress", compact.getJSONObject("picInfo").getString("pic"))
+            assertEquals(compact.getJSONObject("picInfo").getString("pic"), expanded.getString("pic"))
+            assertEquals(expanded.getString("pic"), expanded.getString("picDark"))
+            assertEquals(percent.coerceIn(0, 100).toString(),
+                compact.getJSONObject("picInfo").getString("contentDescription"))
+        }
     }
 
     @Test fun partiallyFailedArmStillRestoresAndDoesNotPublish() = runBlocking {

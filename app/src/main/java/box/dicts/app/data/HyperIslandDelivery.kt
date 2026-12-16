@@ -3,6 +3,12 @@ package box.dicts.app.data
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.Icon
 import android.os.Bundle
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +31,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     private val ownership = Any()
     private var closed = false
     private var last: Frame? = null
+    private var ringArtwork: Pair<Int, Icon>? = null
     @Volatile private var failedMode: IslandMode? = null
     @Volatile private var validatedMode: IslandMode? = null
     private val modeJob = scope.launch {
@@ -80,12 +87,40 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         notification.extras.putBundle("miui.focus.actions", resources)
         notification.extras.putBundle("miui.focus.pics", Bundle().apply {
             putParcelable("miui.focus.pic_logo", Icon.createWithResource(context, context.applicationInfo.icon))
+            frame.snapshot.progress?.percent?.coerceIn(0, 100)?.let { percent ->
+                putParcelable("miui.focus.pic_progress", progressRing(percent))
+            }
         })
         notification.extras.putString("miui.focus.param", HyperIslandPayload.build(frame.snapshot,
             notification.actions.orEmpty().map { it.title.toString() }))
         notification.extras.putBoolean("miui.island.updateNoFloat", true)
         return notification
     }
+    // Share artwork across compact and expanded states; only digits appear inside the ring.
+    @Synchronized private fun progressRing(percent: Int): Icon {
+        ringArtwork?.takeIf { it.first == percent }?.let { return it.second }
+        val bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 12f
+            strokeCap = Paint.Cap.ROUND
+            color = Color.rgb(64, 81, 108)
+        }
+        val bounds = RectF(10f, 10f, 182f, 182f)
+        canvas.drawOval(bounds, paint)
+        paint.color = Color.rgb(52, 130, 255)
+        if (percent > 0) canvas.drawArc(bounds, -90f, percent * 3.6f, false, paint)
+        paint.style = Paint.Style.FILL
+        paint.color = Color.WHITE
+        paint.textAlign = Paint.Align.CENTER
+        paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        paint.textSize = if (percent == 100) 64f else 76f
+        val baseline = 96f - (paint.ascent() + paint.descent()) / 2f
+        canvas.drawText(percent.toString(), 96f, baseline, paint)
+        return Icon.createWithBitmap(bitmap).also { ringArtwork = percent to it }
+    }
+
     private suspend fun deliver(frame: Frame) {
         val mode = settings.mode.value
         if (synchronized(ownership) { closed || last !== frame }) return
