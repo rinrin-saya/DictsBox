@@ -111,6 +111,7 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
 class ForegroundTaskService : Service() {
     private val tasks get() = (application as DictApplication).backgroundTasks
     private val notifications get() = requireNotNull(getSystemService(NotificationManager::class.java))
+    private val island by lazy { HyperIslandDelivery(this, NOTIFICATION) }
     private var started = false
     private var shuttingDown = false
     private var wakeLock: PowerManager.WakeLock? = null
@@ -181,12 +182,16 @@ class ForegroundTaskService : Service() {
 
     private fun postNotification(post: (Notification) -> Unit) {
         val snapshot = tasks.snapshot()
+        fun send(notification: Notification) {
+            post(island.prepare(snapshot, notification))
+            island.submit(snapshot, notification)
+        }
         if (snapshot.progress != null && Build.VERSION.SDK_INT >= 36) {
             try {
                 if (NotificationManagerCompat.from(this).canPostPromotedNotifications()) {
                     val candidate = notification(snapshot, promote = true)
                     if (NotificationCompat.hasPromotableCharacteristics(candidate)) {
-                        post(candidate)
+                        send(candidate)
                         return
                     }
                 }
@@ -194,7 +199,7 @@ class ForegroundTaskService : Service() {
                 android.util.Log.w("ForegroundTaskService", "实时通知不可用，改用普通进度通知", error)
             }
         }
-        post(notification(snapshot, promote = false))
+        send(notification(snapshot, promote = false))
     }
 
     private fun notification(snapshot: TaskNotification, promote: Boolean): Notification {
@@ -244,6 +249,7 @@ class ForegroundTaskService : Service() {
         shuttingDown = true
         started = false
         releaseWakeLock()
+        island.close()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -252,6 +258,7 @@ class ForegroundTaskService : Service() {
         wakeLock = null
     }
     override fun onDestroy() {
+        island.close()
         if (tasks.service === this) {
             tasks.service = null
             if (!shuttingDown) tasks.stopAll()

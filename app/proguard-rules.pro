@@ -7,3 +7,7 @@
 
 # Body-session JNI symbols must retain their exact release class/method names.
 -keep class box.dicts.app.data.NativeDictionaryNative { *; }
+
+# Shizuku instantiates this class by name in the shell process.
+-keep class box.dicts.app.data.IslandGateService { *; }
+-keep class org.lsposed.hiddenapibypass.** { *; }

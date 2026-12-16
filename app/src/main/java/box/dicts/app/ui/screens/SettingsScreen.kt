@@ -129,6 +129,9 @@ fun SettingsScreen(
     FixedTopScrollPage(modifier = modifier, bottomPadding = bottomPadding, topBar = { DictTopBar("设置") }) {
         Spacer(Modifier.height(16.dp))
 
+        HyperIslandSettingsCard()
+        Spacer(Modifier.height(16.dp))
+
         // 「主题设置」入口：右侧不显示当前值，点击进入二级页。
         DictCard(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(52.dp),
