@@ -139,11 +139,11 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         val canvas = Canvas(bitmap)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 12f
+            strokeWidth = if (compact) 18f else 12f
             strokeCap = Paint.Cap.ROUND
             color = Color.rgb(64, 81, 108)
         }
-        val inset = if (compact) 6f else 10f
+        val inset = if (compact) 9f else 10f
         val bounds = RectF(inset, inset, 192f - inset, 192f - inset)
         canvas.drawOval(bounds, paint)
         paint.color = Color.rgb(52, 130, 255)
