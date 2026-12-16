@@ -14,6 +14,11 @@ class HyperIslandTest {
         assertEquals(3, param.getInt("protocol"))
         assertEquals("已暂停", param.getString("ticker"))
         assertEquals(65, param.getJSONObject("progressInfo").getInt("progress"))
+        val expanded = param.getJSONObject("chatInfo")
+        assertEquals("miui.focus.pic_logo", expanded.getString("picProfile"))
+        assertEquals("miui.focus.pic_logo", expanded.getString("picProfileDark"))
+        assertEquals(snapshot.title, expanded.getString("title"))
+        assertEquals(snapshot.text, expanded.getString("content"))
         val actions = param.getJSONArray("actions")
         assertEquals("继续", actions.getJSONObject(1).getString("actionTitle"))
         assertEquals("miui.focus.action_1", actions.getJSONObject(1).getString("actionIntent"))
@@ -25,7 +30,7 @@ class HyperIslandTest {
         val snapshot = TaskNotification("处理\"\n词库", "测试", WorkProgress("处理中"))
         val param = JSONObject(HyperIslandPayload.build(snapshot, emptyList())).getJSONObject("param_v2")
         assertFalse(param.has("progressInfo"))
-        assertEquals(snapshot.title, param.getJSONObject("baseInfo").getString("title"))
+        assertEquals(snapshot.title, param.getJSONObject("chatInfo").getString("title"))
         assertEquals("处理中", param.getString("ticker"))
     }
 
