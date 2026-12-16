@@ -8,7 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -204,7 +203,6 @@ class ForegroundTaskService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val builder = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(applicationInfo.icon)
-            .setLargeIcon(Icon.createWithResource(this, applicationInfo.icon))
             .setContentTitle(snapshot.title)
             .setContentText(snapshot.text)
             .setContentIntent(returnToApp)
