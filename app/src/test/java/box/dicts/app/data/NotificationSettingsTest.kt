@@ -33,13 +33,58 @@ class NotificationSettingsTest {
         settings.setShizuku(true)
         settings.setShizuku(false)
         assertEquals(IslandMode.DIRECT, settings.mode.value)
-        settings.unlockNotifications()
+        assertTrue(settings.toggleNotificationVisibility())
 
         val reopened = HyperIslandSettings(context)
         assertTrue(reopened.notificationUnlocked.value)
         assertEquals(NotificationStyle.HYPER_ISLAND, reopened.style.value)
         assertEquals(IslandMode.DIRECT, reopened.mode.value)
         assertFalse(reopened.shizuku.value)
+    }
+
+    @Test fun selectingAnImplementationReplacesShizukuAndPersistsTheChoice() {
+        val context = RuntimeEnvironment.getApplication()
+        context.getSharedPreferences("hyper-island", Context.MODE_PRIVATE).edit().clear().commit()
+        val settings = HyperIslandSettings(context)
+        settings.selectStyle(NotificationStyle.HYPER_ISLAND)
+        settings.setShizuku(true)
+        assertEquals(IslandMode.SHIZUKU, settings.mode.value)
+
+        settings.selectRoute(IslandMode.DIRECT)
+        assertFalse(settings.shizuku.value)
+        assertEquals(IslandMode.DIRECT, settings.mode.value)
+        assertEquals(IslandMode.DIRECT, HyperIslandSettings(context).mode.value)
+
+        settings.setShizuku(true)
+        assertEquals(IslandMode.SHIZUKU, settings.mode.value)
+        settings.selectRoute(IslandMode.AUROGON)
+        assertFalse(settings.shizuku.value)
+        assertEquals(IslandMode.AUROGON, settings.mode.value)
+        assertEquals(IslandMode.AUROGON, HyperIslandSettings(context).mode.value)
+    }
+
+    @Test fun hidingAndRevealingEntryPreservesNotificationChoicesAcrossReopens() {
+        val context = RuntimeEnvironment.getApplication()
+        context.getSharedPreferences("hyper-island", Context.MODE_PRIVATE).edit().clear().commit()
+        val settings = HyperIslandSettings(context)
+        settings.selectStyle(NotificationStyle.HYPER_ISLAND)
+        settings.selectRoute(IslandMode.DIRECT)
+        settings.setShizuku(true)
+        assertTrue(settings.toggleNotificationVisibility())
+        assertFalse(settings.toggleNotificationVisibility())
+
+        val hidden = HyperIslandSettings(context)
+        assertFalse(hidden.notificationUnlocked.value)
+        assertEquals(NotificationStyle.HYPER_ISLAND, hidden.style.value)
+        assertEquals(IslandMode.SHIZUKU, hidden.mode.value)
+        assertEquals(IslandMode.DIRECT, hidden.route.value)
+        assertTrue(hidden.toggleNotificationVisibility())
+
+        val visible = HyperIslandSettings(context)
+        assertTrue(visible.notificationUnlocked.value)
+        assertEquals(NotificationStyle.HYPER_ISLAND, visible.style.value)
+        assertEquals(IslandMode.SHIZUKU, visible.mode.value)
+        assertEquals(IslandMode.DIRECT, visible.route.value)
     }
 
     @Test fun existingDefaultRetainsLiveActivityAndHidesEntry() {

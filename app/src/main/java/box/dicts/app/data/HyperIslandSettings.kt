@@ -48,13 +48,16 @@ internal class HyperIslandSettings internal constructor(context: Context) {
     }
     fun selectRoute(mode: IslandMode) {
         require(mode == IslandMode.DIRECT || mode == IslandMode.AUROGON)
-        prefs.edit().putString("local-route", mode.name).apply()
+        prefs.edit().putString("local-route", mode.name).putBoolean("shizuku", false).apply()
+        useShizuku.value = false
         localRoute.value = mode
         selected.value = effectiveMode()
     }
-    fun unlockNotifications() {
-        prefs.edit().putBoolean("notification-unlocked", true).apply()
-        unlocked.value = true
+    fun toggleNotificationVisibility(): Boolean {
+        val visible = !unlocked.value
+        prefs.edit().putBoolean("notification-unlocked", visible).apply()
+        unlocked.value = visible
+        return visible
     }
     fun report(text: String) { message.value = text }
     fun supported(context: Context): Boolean = Build.VERSION.SDK_INT >= 37 &&

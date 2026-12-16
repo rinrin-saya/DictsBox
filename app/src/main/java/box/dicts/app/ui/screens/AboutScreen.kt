@@ -133,8 +133,10 @@ fun AboutScreen(
                         ) {
                             nameTaps += 1
                             if (nameTaps == 5) {
-                                notificationSettings.unlockNotifications()
-                                Toast.makeText(context, "已开启通知设置", Toast.LENGTH_SHORT).show()
+                                nameTaps = 0
+                                val visible = notificationSettings.toggleNotificationVisibility()
+                                Toast.makeText(context, if (visible) "已显示通知设置" else "已隐藏通知设置",
+                                    Toast.LENGTH_SHORT).show()
                             }
                         },
                         fontSize = 35.sp,
