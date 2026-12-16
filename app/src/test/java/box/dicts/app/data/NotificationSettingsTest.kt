@@ -95,4 +95,42 @@ class NotificationSettingsTest {
         assertEquals(IslandMode.OFF, settings.mode.value)
         assertFalse(settings.notificationUnlocked.value)
     }
+    @Test fun channelsMigrateWithoutSharingUserSettings() {
+        val context = RuntimeEnvironment.getApplication()
+        val manager = context.getSystemService(android.app.NotificationManager::class.java)
+        manager.createNotificationChannel(android.app.NotificationChannel("dictionary-background-tasks", "词库后台任务", 2))
+        manager.createNotificationChannel(android.app.NotificationChannel("hyper-island-test", "通知测试", 2))
+        TaskNotificationChannels.initialize(context)
+        assertNull(manager.getNotificationChannel("dictionary-background-tasks"))
+        assertNull(manager.getNotificationChannel("hyper-island-test"))
+        TaskCategory.entries.forEach { assertEquals(it.title, manager.getNotificationChannel(it.channelId).name.toString()) }
+        assertEquals(3, TaskCategory.entries.map { it.channelId }.toSet().size)
+        assertEquals(3, TaskCategory.entries.map { it.notificationId }.toSet().size)
+    }
+
+    @Test fun expandedViewsRestoreDescriptionsAndUseCompactDictionaryCancel() {
+        val context = RuntimeEnvironment.getApplication()
+        val delivery = HyperIslandDelivery(context, 19000)
+        try {
+            for (category in TaskCategory.entries) {
+                val snapshot = TaskNotification(category.title, "阶段说明 · 第 1 个文件", WorkProgress("阶段", 65), category = category)
+                val intent = android.app.PendingIntent.getActivity(context, 19000,
+                    android.content.Intent(context, box.dicts.app.MainActivity::class.java), android.app.PendingIntent.FLAG_IMMUTABLE)
+                val notification = android.app.Notification.Builder(context, category.channelId)
+                    .setSmallIcon(context.applicationInfo.icon)
+                    .addAction(android.app.Notification.Action.Builder(0, "取消", intent).build())
+                    .addAction(android.app.Notification.Action.Builder(0, "暂停", intent).build()).build()
+                val view = delivery.expandedView(snapshot, notification).apply(context, android.widget.FrameLayout(context))
+                assertEquals(snapshot.text, view.findViewById<android.widget.TextView>(box.dicts.app.R.id.island_description).text.toString())
+                val ring = view.findViewById<android.widget.ImageView>(box.dicts.app.R.id.island_progress)
+                assertEquals("65", ring.contentDescription.toString())
+                assertEquals((64 * context.resources.displayMetrics.density).toInt(), ring.layoutParams.width)
+                val first = view.findViewById<android.widget.TextView>(box.dicts.app.R.id.island_action_first)
+                assertEquals("取消", first.text.toString())
+                assertEquals((36 * context.resources.displayMetrics.density).toInt(), first.layoutParams.height)
+                val second = view.findViewById<android.widget.TextView>(box.dicts.app.R.id.island_action_second)
+                assertEquals(if (category == TaskCategory.DICTIONARY) android.view.View.GONE else android.view.View.VISIBLE, second.visibility)
+            }
+        } finally { delivery.close() }
+    }
 }

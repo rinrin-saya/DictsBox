@@ -5,6 +5,13 @@ import org.json.JSONObject
 
 /** Xiaomi Focus V3 wire format; shared by all three delivery modes. */
 internal object HyperIslandPayload {
+    fun buildCustom(snapshot: TaskNotification): String {
+        val param = JSONObject(build(snapshot, emptyList())).getJSONObject("param_v2")
+        param.remove("coverInfo")
+        param.remove("picInfo")
+        return param.toString()
+    }
+
     fun build(snapshot: TaskNotification, actionTitles: List<String>): String {
         val percent = snapshot.progress?.percent?.coerceIn(0, 100)
         val short = if (snapshot.paused) "已暂停" else percent?.let { "$it%" } ?: "处理中"
@@ -21,17 +28,18 @@ internal object HyperIslandPayload {
             .put("smallIslandArea", JSONObject().put("picInfo", pic))
             .put("bigIslandArea", big)
         val actions = JSONArray()
-        actionTitles.take(2).forEachIndexed { index, title ->
+        actionTitles.withIndex().filter { snapshot.category != TaskCategory.DICTIONARY || it.value == "取消" }
+            .take(2).forEach { (index, title) ->
             val action = JSONObject().put("type", 2).put("actionTitle", title)
                 .put("action", "miui.focus.action_$index").put("clickWithCollapse", false)
-            if (title == "暂停" || title == "继续") {
+            if (title == "暂停" || title == "继续" || snapshot.category == TaskCategory.DICTIONARY) {
                 action.put("actionBgColor", "#3482FF").put("actionBgColorDark", "#3482FF")
                     .put("actionBgPressColor", "#2868CC").put("actionBgPressColorDark", "#2868CC")
                     .put("actionTitleColor", "#FFFFFF").put("actionTitleColorDark", "#FFFFFF")
             }
             actions.put(action)
         }
-        val param = JSONObject().put("protocol", 3).put("business", "dictsbox_background_tasks")
+        val param = JSONObject().put("protocol", 3).put("business", "dictsbox_" + snapshot.category.channelId)
             .put("updatable", true).put("ticker", short).put("enableFloat", false)
             .put("islandFirstFloat", false).put("isShowNotification", true)
             .put("showSmallIcon", false)

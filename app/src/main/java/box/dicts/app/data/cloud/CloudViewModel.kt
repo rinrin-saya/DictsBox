@@ -189,6 +189,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                 if (foreground) backgroundWork else BackgroundWork.None, label,
                 onCancel = if (upload && cancellable) ({ cancel() }) else null,
                 secondaryAction = if (upload) TASK_ACTION_UPLOAD_OPTIONS else null,
+                category = if (download) box.dicts.app.data.TaskCategory.DOWNLOAD else box.dicts.app.data.TaskCategory.UPLOAD,
             ) { report ->
             try {
                 withContext(Dispatchers.IO) {

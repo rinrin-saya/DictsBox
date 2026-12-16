@@ -11,6 +11,9 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Icon
 import android.os.Bundle
+import android.view.View
+import android.widget.RemoteViews
+import box.dicts.app.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -91,11 +94,43 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
                 putParcelable("miui.focus.pic_progress", progressRing(percent))
             }
         })
-        notification.extras.putString("miui.focus.param", HyperIslandPayload.build(frame.snapshot,
-            notification.actions.orEmpty().map { it.title.toString() }))
+        val expanded = expandedView(frame.snapshot, notification)
+        notification.extras.putParcelable("miui.focus.rv.island.expand", expanded)
+        notification.extras.putParcelable("miui.focus.rv", expanded)
+        notification.extras.putParcelable("miui.focus.rvNight", expanded)
+        notification.extras.remove("miui.focus.param")
+        notification.extras.putString("miui.focus.param.custom", HyperIslandPayload.buildCustom(frame.snapshot))
         notification.extras.putBoolean("miui.island.updateNoFloat", true)
         return notification
     }
+    internal fun expandedView(snapshot: TaskNotification, notification: Notification): RemoteViews =
+        RemoteViews(context.packageName, R.layout.notification_island_expanded).apply {
+            setTextViewText(R.id.island_title, snapshot.title)
+            setTextViewText(R.id.island_description, snapshot.text)
+            notification.contentIntent?.let { setOnClickPendingIntent(R.id.island_content, it) }
+            val percent = snapshot.progress?.percent?.coerceIn(0, 100)
+            setViewVisibility(R.id.island_progress, if (percent == null) View.GONE else View.VISIBLE)
+            if (percent != null) {
+                setImageViewIcon(R.id.island_progress, progressRing(percent))
+                setContentDescription(R.id.island_progress, percent.toString())
+            }
+            val actions = notification.actions.orEmpty().filter {
+                snapshot.category != TaskCategory.DICTIONARY || it.title.toString() == "取消"
+            }.take(2)
+            setViewVisibility(R.id.island_buttons, if (actions.isEmpty()) View.GONE else View.VISIBLE)
+            val ids = listOf(R.id.island_action_first, R.id.island_action_second)
+            ids.forEachIndexed { index, id ->
+                val action = actions.getOrNull(index)
+                setViewVisibility(id, if (action == null) View.GONE else View.VISIBLE)
+                if (action != null) {
+                    setTextViewText(id, action.title)
+                    setOnClickPendingIntent(id, action.actionIntent)
+                    val blue = snapshot.category == TaskCategory.DICTIONARY || index == 1
+                    setInt(id, "setBackgroundResource", if (blue) R.drawable.island_button_blue else R.drawable.island_button_neutral)
+                }
+            }
+        }
+
     // Share artwork across compact and expanded states; only digits appear inside the ring.
     @Synchronized private fun progressRing(percent: Int): Icon {
         ringArtwork?.takeIf { it.first == percent }?.let { return it.second }
@@ -115,7 +150,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         paint.color = Color.WHITE
         paint.textAlign = Paint.Align.CENTER
         paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        paint.textSize = if (percent == 100) 64f else 76f
+        paint.textSize = if (percent == 100) 72f else 84f
         val baseline = 96f - (paint.ascent() + paint.descent()) / 2f
         canvas.drawText(percent.toString(), 96f, baseline, paint)
         return Icon.createWithBitmap(bitmap).also { ringArtwork = percent to it }

@@ -8,7 +8,7 @@ import org.junit.Test
 
 class HyperIslandTest {
     @Test fun pausedTaskKeepsProgressAndActionOrder() {
-        val snapshot = TaskNotification("上传中", "上传文件", WorkProgress("上传", 65), paused = true)
+        val snapshot = TaskNotification("上传中", "上传文件", WorkProgress("上传", 65), paused = true, category = TaskCategory.UPLOAD)
         val param = JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "继续")))
             .getJSONObject("param_v2")
         assertEquals(3, param.getInt("protocol"))
@@ -43,26 +43,23 @@ class HyperIslandTest {
         assertEquals("处理中", param.getString("ticker"))
     }
 
-    @Test fun runningTaskUsesTheSameCancelAndPauseActionsAsTheNotification() {
-        val snapshot = TaskNotification("词库处理", "处理中", WorkProgress("处理", 15))
+    @Test fun dictionaryHasOnlyBlueCancelAndCustomLayoutKeepsIslandProgress() {
+        val snapshot = TaskNotification("词库处理", "处理第 1 个文件", WorkProgress("处理", 15))
         val param = JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "暂停")))
             .getJSONObject("param_v2")
         val buttons = param.getJSONArray("textButton")
-        assertEquals(2, buttons.length())
-        listOf("取消", "暂停").forEachIndexed { index, title ->
-            val button = buttons.getJSONObject(index)
-            assertEquals(title, button.getString("actionTitle"))
-            assertEquals("miui.focus.action_$index", button.getString("action"))
-            assertEquals(2, button.getInt("type"))
-            if (title == "暂停") {
-                assertEquals("#3482FF", button.getString("actionBgColor"))
-                assertEquals("#3482FF", button.getString("actionBgColorDark"))
-            } else assertFalse(button.has("actionBgColor"))
-        }
+        assertEquals(1, buttons.length())
+        assertEquals("取消", buttons.getJSONObject(0).getString("actionTitle"))
+        assertEquals("miui.focus.action_0", buttons.getJSONObject(0).getString("action"))
+        assertEquals("#3482FF", buttons.getJSONObject(0).getString("actionBgColor"))
+        val custom = JSONObject(HyperIslandPayload.buildCustom(snapshot))
+        assertTrue(custom.has("param_island"))
+        assertFalse(custom.has("coverInfo"))
+        assertFalse(custom.getBoolean("showSmallIcon"))
     }
 
     @Test fun uploadOptionUsesItsOriginalNotificationAction() {
-        val param = JSONObject(HyperIslandPayload.build(TaskNotification("上传", ""), listOf("上传")))
+        val param = JSONObject(HyperIslandPayload.build(TaskNotification("上传", "", category = TaskCategory.UPLOAD), listOf("上传")))
             .getJSONObject("param_v2")
         val button = param.getJSONArray("textButton").getJSONObject(0)
         assertEquals("上传", button.getString("actionTitle"))
