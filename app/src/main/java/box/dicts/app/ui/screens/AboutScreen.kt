@@ -11,6 +11,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -66,6 +69,8 @@ fun AboutScreen(
 ) {
     val context = LocalContext.current
     val p = DictTheme.palette
+    val notificationSettings = remember { box.dicts.app.data.HyperIslandSettings.get(context) }
+    var nameTaps by remember { mutableStateOf(0) }
     val backdrop = if (isRuntimeShaderSupported()) rememberLayerBackdrop() else null
     val cardModifier = if (backdrop != null) {
         Modifier
@@ -122,6 +127,16 @@ fun AboutScreen(
                     Spacer(Modifier.height(12.dp))
                     Text(
                         text = "DictsBox",
+                        modifier = Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            nameTaps += 1
+                            if (nameTaps == 5) {
+                                notificationSettings.unlockNotifications()
+                                Toast.makeText(context, "已开启通知设置", Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         fontSize = 35.sp,
                         fontWeight = FontWeight.Bold,
                         color = p.text,

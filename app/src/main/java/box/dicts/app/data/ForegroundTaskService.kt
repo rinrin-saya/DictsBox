@@ -15,10 +15,15 @@ import android.os.Looper
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import java.util.concurrent.atomic.AtomicBoolean
 import box.dicts.app.DictApplication
 import box.dicts.app.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -111,6 +116,7 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
 class ForegroundTaskService : Service() {
     private val tasks get() = (application as DictApplication).backgroundTasks
     private val notifications get() = requireNotNull(getSystemService(NotificationManager::class.java))
+    private val notificationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val island by lazy { HyperIslandDelivery(this, NOTIFICATION) }
     private var started = false
     private var shuttingDown = false
@@ -119,6 +125,9 @@ class ForegroundTaskService : Service() {
     override fun onCreate() {
         super.onCreate()
         tasks.service = this
+        notificationScope.launch {
+            HyperIslandSettings.get(this@ForegroundTaskService).style.collect { refresh() }
+        }
         notifications.createNotificationChannel(NotificationChannel(CHANNEL, "词库后台任务", NotificationManager.IMPORTANCE_LOW))
     }
     override fun onBind(intent: Intent?): IBinder? = null
@@ -182,27 +191,12 @@ class ForegroundTaskService : Service() {
 
     private fun postNotification(post: (Notification) -> Unit) {
         val snapshot = tasks.snapshot()
-        fun send(notification: Notification) {
-            post(island.prepare(snapshot, notification))
-            island.submit(snapshot, notification)
-        }
-        if (snapshot.progress != null && Build.VERSION.SDK_INT >= 36) {
-            try {
-                if (NotificationManagerCompat.from(this).canPostPromotedNotifications()) {
-                    val candidate = notification(snapshot, promote = true)
-                    if (NotificationCompat.hasPromotableCharacteristics(candidate)) {
-                        send(candidate)
-                        return
-                    }
-                }
-            } catch (error: Exception) {
-                android.util.Log.w("ForegroundTaskService", "实时通知不可用，改用普通进度通知", error)
-            }
-        }
-        send(notification(snapshot, promote = false))
+        val ordinary = notification(snapshot)
+        post(island.prepare(snapshot, NotificationAppearance.apply(this, snapshot, ordinary)))
+        island.submit(snapshot, ordinary)
     }
 
-    private fun notification(snapshot: TaskNotification, promote: Boolean): Notification {
+    private fun notification(snapshot: TaskNotification): Notification {
         val returnToApp = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -233,10 +227,6 @@ class ForegroundTaskService : Service() {
         snapshot.progress?.let { progress ->
             builder.setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .setProgress(100, progress.percent ?: 0, progress.percent == null)
-            if (promote) {
-                builder.setRequestPromotedOngoing(true)
-                    .setShortCriticalText(progress.percent?.let { "$it%" } ?: progress.stage.substringBefore(" · ").take(4))
-            }
         }
         return builder.build()
     }
@@ -258,6 +248,7 @@ class ForegroundTaskService : Service() {
         wakeLock = null
     }
     override fun onDestroy() {
+        notificationScope.cancel()
         island.close()
         if (tasks.service === this) {
             tasks.service = null

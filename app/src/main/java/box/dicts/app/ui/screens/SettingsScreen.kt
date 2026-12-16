@@ -18,6 +18,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -102,6 +103,7 @@ fun SettingsScreen(
     onSetExportPathMode: (ExportPathMode) -> Unit,
     onAbout: () -> Unit,
     onOpenThemeSettings: () -> Unit,
+    onOpenNotificationSettings: () -> Unit = {},
     onOpenSpecialFormats: () -> Unit,
     onPickAuxiliaryTable: () -> Unit = {},
     onImportAuxiliaryUrl: (String) -> Unit = {},
@@ -109,6 +111,9 @@ fun SettingsScreen(
     bottomPadding: Dp = 150.dp,
 ) {
     val p = DictTheme.palette
+    val contextForNotifications = androidx.compose.ui.platform.LocalContext.current
+    val notificationSettings = remember { box.dicts.app.data.HyperIslandSettings.get(context = contextForNotifications) }
+    val notificationUnlocked by notificationSettings.notificationUnlocked.collectAsState()
     var openedMenu by remember { mutableStateOf<SettingsMenu?>(null) }
     val auxAnchor = rememberGlassPopupAnchor()
     val toneAnchor = rememberGlassPopupAnchor()
@@ -129,8 +134,13 @@ fun SettingsScreen(
     FixedTopScrollPage(modifier = modifier, bottomPadding = bottomPadding, topBar = { DictTopBar("设置") }) {
         Spacer(Modifier.height(16.dp))
 
-        HyperIslandSettingsCard()
-        Spacer(Modifier.height(16.dp))
+        if (notificationUnlocked) {
+            DictCard(Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(52.dp)) {
+                SettingsRow(title = "通知", value = "", upDownArrow = false,
+                    last = true, onClick = onOpenNotificationSettings)
+            }
+            Spacer(Modifier.height(16.dp))
+        }
 
         // 「主题设置」入口：右侧不显示当前值，点击进入二级页。
         DictCard(

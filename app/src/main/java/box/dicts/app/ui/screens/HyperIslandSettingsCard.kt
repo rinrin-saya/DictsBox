@@ -11,9 +11,9 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -26,28 +26,47 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import box.dicts.app.MainActivity
 import box.dicts.app.data.HyperIslandDelivery
 import box.dicts.app.data.HyperIslandSettings
+import box.dicts.app.data.DictUiState
+import box.dicts.app.data.NotificationStyle
+import box.dicts.app.data.NotificationAppearance
 import box.dicts.app.data.IslandMode
 import box.dicts.app.data.IslandShizuku
 import box.dicts.app.data.TaskNotification
 import box.dicts.app.data.WorkProgress
 import box.dicts.app.ui.components.DictCard
-import box.dicts.app.ui.components.DictWindowDialog
 import box.dicts.app.ui.theme.DictTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import box.dicts.app.ui.components.DictTopBar
+import box.dicts.app.ui.components.FixedTopScrollPage
+import box.dicts.app.ui.components.LocalBarBackdrop
+import box.dicts.app.ui.components.rememberBarBackdrop
+import box.dicts.app.ui.components.GlassDropdownArrow
+import box.dicts.app.ui.components.DictGlassIconDropdownMenu as GlassIconDropdownMenu
+import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
+import top.yukonga.miuix.kmp.glass.glassPopupAnchor
+import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.DropdownEntry
+import top.yukonga.miuix.kmp.basic.DropdownItem
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import androidx.compose.ui.semantics.Role
 import top.yukonga.miuix.kmp.basic.Text
 
 @Composable
-internal fun HyperIslandSettingsCard() {
+internal fun NotificationSettingsScreen(state: DictUiState, onBack: () -> Unit) {
     val context = LocalContext.current
     val store = remember { HyperIslandSettings.get(context) }
-    val mode by store.mode.collectAsState()
+    val style by store.style.collectAsState()
+    val shizuku by store.shizuku.collectAsState()
+    val route by store.route.collectAsState()
     val status by store.status.collectAsState()
-    var open by remember { mutableStateOf(false) }
-    var pendingMode by remember { mutableStateOf<IslandMode?>(null) }
+    var menuOpen by remember { mutableStateOf(false) }
+    val styleAnchor = rememberGlassPopupAnchor()
+    val pageBackdrop = rememberBarBackdrop(state.blurBars)
+    BackHandler(enabled = menuOpen) { menuOpen = false }
     var shizukuReady by remember { mutableStateOf(IslandShizuku.ready()) }
     var testing by remember { mutableStateOf(false) }
     var restoring by remember { mutableStateOf(false) }
@@ -74,24 +93,68 @@ internal fun HyperIslandSettingsCard() {
             Shizuku.removeBinderDeadListener(dead)
         }
     }
-    DictCard(Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
-        SettingsRow("超级岛", value = mode.title, upDownArrow = false, onClick = { open = true })
-    }
-    if (open) DictWindowDialog(show = true, title = "超级岛", onDismissRequest = { open = false }) {
-        Column(Modifier.heightIn(max = 500.dp).verticalScroll(rememberScrollState())) {
-            Text("适配目标：HyperOS 4 / Android 17。普通进度通知始终保留，显示效果需真机确认。",
-                fontSize = 13.sp, color = DictTheme.palette.text2)
-            Spacer(Modifier.height(12.dp))
-            IslandMode.entries.forEach { option ->
-                RadioRow(option.title, selected = mode == option, last = false, onClick = {
-                    if (option == IslandMode.AUROGON || option == IslandMode.SHIZUKU) pendingMode = option
-                    else store.select(option)
-                })
-                Text(option.description, fontSize = 12.sp, color = DictTheme.palette.text2,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+    Box(Modifier.fillMaxSize()) {
+    CompositionLocalProvider(LocalBarBackdrop provides pageBackdrop) {
+    FixedTopScrollPage(topBar = { DictTopBar("通知", onBack = { menuOpen = false; onBack() }) }) {
+        Spacer(Modifier.height(16.dp))
+        Text("通知样式", fontSize = 13.sp, color = DictTheme.palette.text3,
+            modifier = Modifier.padding(start = 34.dp, end = 24.dp, bottom = 10.dp))
+        DictCard(Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
+            Column(Modifier.fillMaxWidth()) {
+                BasicComponent(
+                    title = "通知样式", summary = style.title,
+                    insideMargin = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
+                    holdDownState = menuOpen, role = Role.DropdownList,
+                    endActions = {
+                        Text(style.title, color = DictTheme.palette.text3, fontSize = 15.sp,
+                            modifier = Modifier.padding(end = 8.dp))
+                        GlassDropdownArrow(MiuixTheme.colorScheme.onSurfaceVariantActions,
+                            modifier = Modifier.glassPopupAnchor(styleAnchor, cornerRadius = 12.dp))
+                    },
+                    onClick = { menuOpen = true },
+                )
+                if (style == NotificationStyle.HYPER_ISLAND) {
+                    BasicComponent(
+                        title = "绕过超级岛限制（仅 Shizuku）",
+                        summary = "绕过超级岛系统签名验证限制",
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
+                        endActions = {
+                            DictSwitch(shizuku) {
+                                store.setShizuku(it)
+                                if (it && !IslandShizuku.ready()) store.report(IslandShizuku.requestPermission())
+                            }
+                        },
+                        onClick = {
+                            val enabled = !shizuku
+                            store.setShizuku(enabled)
+                            if (enabled && !IslandShizuku.ready()) store.report(IslandShizuku.requestPermission())
+                        },
+                    )
+                }
             }
-            SettingsRow("Shizuku 授权", value = if (shizukuReady) "已授权" else "点击授权",
-                onClick = { store.report(IslandShizuku.requestPermission()) })
+        }
+        if (style == NotificationStyle.HYPER_ISLAND) {
+            Spacer(Modifier.height(16.dp))
+            DictCard(Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
+                Column(Modifier.fillMaxWidth()) {
+                    if (!shizuku) {
+                        RadioRow("免高级权限（实验）", selected = route == IslandMode.AUROGON,
+                            last = false, onClick = { store.selectRoute(IslandMode.AUROGON) })
+                        RadioRow("直接发送 / LSPosed", selected = route == IslandMode.DIRECT,
+                            last = true, onClick = { store.selectRoute(IslandMode.DIRECT) })
+                    } else {
+                        SettingsRow("Shizuku 授权", value = if (shizukuReady) "已授权" else "点击授权",
+                            onClick = { store.report(IslandShizuku.requestPermission()) })
+                    }
+                }
+            }
+            Text("实验模式会短暂调整小米推送联网规则；直接发送需已解除白名单限制。",
+                fontSize = 12.sp, color = DictTheme.palette.text3,
+                modifier = Modifier.padding(horizontal = 34.dp, vertical = 8.dp))
+        }
+        Spacer(Modifier.height(16.dp))
+        DictCard(Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
+        Column(Modifier.fillMaxWidth()) {
             SettingsRow("系统通知设置", value = "打开", onClick = {
                 runCatching { context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)) }
@@ -109,16 +172,17 @@ internal fun HyperIslandSettingsCard() {
                             val id = 17040
                             val delivery = HyperIslandDelivery(context, id)
                             try {
-                                manager.createNotificationChannel(NotificationChannel("hyper-island-test", "超级岛测试", NotificationManager.IMPORTANCE_DEFAULT))
+                                manager.createNotificationChannel(NotificationChannel("hyper-island-test", "通知测试", NotificationManager.IMPORTANCE_DEFAULT))
                                 val intent = PendingIntent.getActivity(context, id, Intent(context, MainActivity::class.java),
                                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
                                 for (percent in listOf(15, 65, 100)) {
-                                    val snapshot = TaskNotification("DictsBox 超级岛测试", "测试进度 · $percent%", WorkProgress("测试进度", percent))
+                                    val snapshot = TaskNotification("DictsBox 通知测试", "测试进度 · $percent%", WorkProgress("测试进度", percent))
                                     val notification = NotificationCompat.Builder(context, "hyper-island-test")
                                         .setSmallIcon(context.applicationInfo.icon).setContentTitle(snapshot.title)
                                         .setContentText(snapshot.text).setContentIntent(intent).setOngoing(true)
                                         .setOnlyAlertOnce(true).setProgress(100, percent, false).build()
-                                    manager.notify(id, notification)
+                                    manager.notify(id, delivery.prepare(snapshot,
+                                        NotificationAppearance.apply(context, snapshot, notification)))
                                     delivery.submit(snapshot, notification)
                                     delay(5000)
                                 }
@@ -138,19 +202,21 @@ internal fun HyperIslandSettingsCard() {
                     }
                 }
             })
-            Text(status, fontSize = 12.sp, color = DictTheme.palette.text2,
-                modifier = Modifier.padding(10.dp))
         }
+        }
+        Text(status, fontSize = 12.sp, color = DictTheme.palette.text2,
+            modifier = Modifier.padding(horizontal = 34.dp, vertical = 12.dp))
     }
-    pendingMode?.let { selected ->
-        DictWindowDialog(show = true, title = "启用实验模式", onDismissRequest = { pendingMode = null }) {
-            Text("此模式会短暂调整小米推送服务的联网规则，可能影响消息到达。系统更新后可能失效。若恢复失败，请使用恢复入口或重启手机。",
-                fontSize = 14.sp)
-            SettingsRow("启用「" + selected.title + "」", value = "确认", onClick = {
-                store.select(selected)
-                pendingMode = null
-            })
-            SettingsRow("取消", value = "返回", onClick = { pendingMode = null })
-        }
+    }
+    GlassIconDropdownMenu(
+        show = menuOpen, onDismissRequest = { menuOpen = false }, anchor = styleAnchor,
+        anchorContent = { GlassDropdownArrow(MiuixTheme.colorScheme.onSurfaceVariantActions) },
+        entries = listOf(DropdownEntry(items = NotificationStyle.entries.map { option ->
+            DropdownItem(text = option.title, selected = style == option,
+                onClick = { store.selectStyle(option) })
+        })),
+        backdrop = pageBackdrop?.rawBackdrop, horizontalAlignment = Alignment.End,
+        collapseOnSelection = true,
+    )
     }
 }

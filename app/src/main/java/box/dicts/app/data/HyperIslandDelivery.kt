@@ -68,11 +68,11 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     }
     private fun publish(frame: Frame, island: Boolean, expectedMode: IslandMode) = synchronized(ownership) {
         if (closed || last !== frame || settings.mode.value != expectedMode) return@synchronized
-        val result = if (island) enrich(frame) else frame.notification
+        val result = if (island) enrich(frame) else NotificationAppearance.apply(context, frame.snapshot, frame.notification)
         manager.notify(notificationId, result)
     }
     private fun enrich(frame: Frame): Notification {
-        val notification = frame.notification.clone()
+        val notification = NotificationAppearance.apply(context, frame.snapshot, frame.notification).clone()
         val resources = Bundle()
         notification.actions.orEmpty().forEachIndexed { index, action ->
             resources.putParcelable("miui.focus.action_$index", action)
