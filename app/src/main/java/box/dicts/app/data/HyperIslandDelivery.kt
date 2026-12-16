@@ -34,7 +34,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     private val ownership = Any()
     private var closed = false
     private var last: Frame? = null
-    private var ringArtwork: Pair<Int, Icon>? = null
+    private val ringArtwork = mutableMapOf<Boolean, Pair<Int, Icon>>()
     @Volatile private var failedMode: IslandMode? = null
     @Volatile private var validatedMode: IslandMode? = null
     private val modeJob = scope.launch {
@@ -91,7 +91,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         notification.extras.putBundle("miui.focus.pics", Bundle().apply {
             putParcelable("miui.focus.pic_logo", Icon.createWithResource(context, context.applicationInfo.icon))
             frame.snapshot.progress?.percent?.coerceIn(0, 100)?.let { percent ->
-                putParcelable("miui.focus.pic_progress", progressRing(percent))
+                putParcelable("miui.focus.pic_progress", progressRing(percent, compact = true))
             }
         })
         val expanded = expandedView(frame.snapshot, notification)
@@ -106,7 +106,8 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     internal fun expandedView(snapshot: TaskNotification, notification: Notification): RemoteViews =
         RemoteViews(context.packageName, R.layout.notification_island_expanded).apply {
             setTextViewText(R.id.island_title, snapshot.title)
-            setTextViewText(R.id.island_description, snapshot.text)
+            setTextViewText(R.id.island_description, snapshot.text.replace(
+                Regex("""(?:\s*·\s*)?-?\d+(?:\.\d+)?\s*[%％]"""), "").trim())
             notification.contentIntent?.let { setOnClickPendingIntent(R.id.island_content, it) }
             val percent = snapshot.progress?.percent?.coerceIn(0, 100)
             setViewVisibility(R.id.island_progress, if (percent == null) View.GONE else View.VISIBLE)
@@ -131,9 +132,9 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             }
         }
 
-    // Share artwork across compact and expanded states; only digits appear inside the ring.
-    @Synchronized private fun progressRing(percent: Int): Icon {
-        ringArtwork?.takeIf { it.first == percent }?.let { return it.second }
+    // Compact artwork fills the available picture slot and uses larger digits.
+    @Synchronized private fun progressRing(percent: Int, compact: Boolean = false): Icon {
+        ringArtwork[compact]?.takeIf { it.first == percent }?.let { return it.second }
         val bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -142,7 +143,8 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             strokeCap = Paint.Cap.ROUND
             color = Color.rgb(64, 81, 108)
         }
-        val bounds = RectF(10f, 10f, 182f, 182f)
+        val inset = if (compact) 6f else 10f
+        val bounds = RectF(inset, inset, 192f - inset, 192f - inset)
         canvas.drawOval(bounds, paint)
         paint.color = Color.rgb(52, 130, 255)
         if (percent > 0) canvas.drawArc(bounds, -90f, percent * 3.6f, false, paint)
@@ -150,10 +152,11 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         paint.color = Color.WHITE
         paint.textAlign = Paint.Align.CENTER
         paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        paint.textSize = if (percent == 100) 72f else 84f
+        paint.textSize = if (compact) { if (percent == 100) 88f else 108f }
+            else if (percent == 100) 72f else 84f
         val baseline = 96f - (paint.ascent() + paint.descent()) / 2f
         canvas.drawText(percent.toString(), 96f, baseline, paint)
-        return Icon.createWithBitmap(bitmap).also { ringArtwork = percent to it }
+        return Icon.createWithBitmap(bitmap).also { ringArtwork[compact] = percent to it }
     }
 
     private suspend fun deliver(frame: Frame) {
