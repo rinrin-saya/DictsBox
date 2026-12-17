@@ -16,8 +16,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
-/** Single-file transfer only. The caller retains the original, unread 200 response for fallback. */
+/** A single staged file, with exclusive ownership of each range until its worker exits. */
 internal object ParallelDownload {
     internal const val MAX_WORKERS = 16
     internal const val DEFAULT_WORKERS = 8
@@ -27,6 +28,17 @@ internal object ParallelDownload {
     private const val RANGE_IDLE_TIMEOUT_MS = 20_000
     private const val MAX_REDIRECTS = 5
     private val contentRange = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)", RegexOption.IGNORE_CASE)
+
+    /** Only a transfer without usable bytes can switch to a fresh, un-ranged response. */
+    class NoRangeProgress : RuntimeException()
+
+    private class Block(val index: Int, size: Long) {
+        val start = index * CHUNK_BYTES
+        val length = minOf(CHUNK_BYTES, size - start)
+        val end = start + length - 1
+        val digest = MessageDigest.getInstance("SHA-256")
+        var received = 0L
+    }
 
     internal fun workerCountFor(size: Long, requested: Int = DEFAULT_WORKERS): Int {
         require(requested in 1..MAX_WORKERS)
@@ -48,6 +60,8 @@ internal object ParallelDownload {
         requestedWorkers: Int = DEFAULT_WORKERS, checkpoint: DownloadCheckpoint? = null, onRetry: (Int) -> Unit = {},
         retryWait: (Long, () -> Unit) -> Unit = DownloadRetry::pause,
         onRetryCountdown: ((Int, Int?) -> Unit)? = null,
+        onFallbackCountdown: ((Int?) -> Unit)? = null,
+        onSerialRetryCountdown: ((Int, Int?) -> Unit)? = null,
     ): Boolean {
         val etag = strongEtag(initialEtag)
         if (!canTransfer(size, etag, hasDigest)) return false
@@ -119,7 +133,7 @@ internal object ParallelDownload {
             }
         }
 
-        val supported = DownloadRetry.run(::checkActive, onRetry, wait = retryWait, onRetryCountdown = onRetryCountdown) {
+        fun probe(): Boolean = DownloadRetry.run(::checkActive, onRetry, wait = retryWait, onRetryCountdown = onRetryCountdown) {
             val probe = open(0, 0)
             try {
                 if (DownloadRetry.network { probe.responseCode } == 200) false else {
@@ -135,124 +149,168 @@ internal object ParallelDownload {
                 }
             } finally { close(probe) }
         }
-        if (!supported) return false
+
         val blockCount = ((size - 1) / CHUNK_BYTES + 1).toInt()
-        val pending = (0 until blockCount).filter { checkpoint?.isComplete(it) != true }
+        val pending = (0 until blockCount).filter { checkpoint?.isComplete(it) != true }.map { Block(it, size) }
+        val progressLock = Any()
+        var total = checkpoint?.completedBytes() ?: 0L
+        val startParallel = try {
+            if (!probe()) {
+                if (total > 0L) throw CloudException("服务器不再支持分段请求，无法接续下载")
+                return false
+            }
+            true
+        } catch (failure: DownloadRetry.Exhausted) {
+            if (total == 0L) throw NoRangeProgress()
+            if (pending.isEmpty()) throw failure
+            false // The saved blocks are valid. Try the missing ranges serially.
+        }
         val workerCount = minOf(workerCountFor(size, requestedWorkers), pending.size)
-        onSupported(workerCount)
+        onSupported(if (startParallel) workerCount else 1)
         checkActive()
         if (checkpoint == null) RandomAccessFile(destination, "rw").use { it.setLength(size) }
-        val progressLock = Any()
-        val highWater = LongArray(blockCount) { index ->
-            if (checkpoint?.isComplete(index) == true) minOf(CHUNK_BYTES, size - index * CHUNK_BYTES) else 0L
-        }
-        var total = highWater.sum()
         onBytes(total)
-        if (pending.isEmpty()) return true // Still probed the remote version; caller must verify the whole file.
-        val threads = CopyOnWriteArrayList<Thread>()
-        val pool = Executors.newFixedThreadPool(workerCount) { task ->
-            Thread(task, "cloud-range-download").also { threads += it }
-        }
-        val completed = ExecutorCompletionService<Unit>(pool)
-        val futures = mutableListOf<Future<Unit>>()
-        val rangeLock = Any()
-        var next = 0
-        fun claimBlock(): Int? = synchronized(rangeLock) { if (next == pending.size) null else pending[next++] }
-        try {
-            repeat(workerCount) {
-                futures += completed.submit(Callable {
-                    while (true) {
+        if (pending.isEmpty()) return true
+
+        // A block's prefix and running hash live through retries and the pool handoff.
+        // Only a fully received, synced block can be reused by a later download.
+        fun readBlock(block: Block) {
+            val resumeAt = block.start + block.received
+            val connection = open(resumeAt, block.end)
+            try {
+                validate(connection, resumeAt, block.end)
+                RandomAccessFile(destination, "rw").use { output ->
+                    output.seek(resumeAt)
+                    val buffer = ByteArray(64 * 1024)
+                    fun append(count: Int) {
                         checkActive()
-                        val index = claimBlock() ?: break
-                        val start = index * CHUNK_BYTES
-                        val end = minOf(start + CHUNK_BYTES, size) - 1
-                        val length = end - start + 1
-                        // One worker owns this block. Retain its written prefix and digest across network retries
-                        // only within this transfer. Only a complete, synced block becomes a checkpoint.
-                        var received = 0L
-                        val digest = MessageDigest.getInstance("SHA-256")
-                        DownloadRetry.run(::checkActive, onRetry, wait = retryWait, onRetryCountdown = onRetryCountdown) {
-                            if (received == length) {
-                                // EOF/close failed after the last byte. Revalidate the block, never send an empty range.
-                                received = 0L
-                                digest.reset()
-                            }
-                            val resumeAt = start + received
-                            val connection = open(resumeAt, end)
-                            try {
-                                validate(connection, resumeAt, end)
-                                RandomAccessFile(destination, "rw").use { output ->
-                                    output.seek(resumeAt)
-                                    val input = DownloadRetry.network { connection.inputStream.buffered() }
-                                    DownloadRetry.useInput(input) {
-                                        val buffer = ByteArray(64 * 1024)
-                                        while (true) {
-                                            checkActive()
-                                            val count = DownloadRetry.network { input.read(buffer) }
-                                            if (count < 0) break
-                                            if (count == 0) throw DownloadRetry.NetworkFailure("分段下载未读到数据")
-                                            if (count.toLong() > length - received) throw CloudException("分段下载超出请求范围，已拒绝保存")
-                                            output.write(buffer, 0, count)
-                                            digest.update(buffer, 0, count)
-                                            received += count
-                                            synchronized(progressLock) {
-                                                checkActive()
-                                                if (received > highWater[index]) {
-                                                    total += received - highWater[index]
-                                                    highWater[index] = received
-                                                    onBytes(total)
-                                                }
-                                            }
-                                        }
-                                        if (received != length) throw DownloadRetry.NetworkFailure("分段下载响应提前结束")
-                                    }
-                                    checkActive()
-                                    if (checkpoint != null) {
-                                        output.fd.sync()
-                                        checkActive()
-                                        checkpoint.complete(index, CloudChecks.hex(digest.digest()))
-                                    }
-                                }
-                            } finally { close(connection) }
+                        output.write(buffer, 0, count)
+                        val complete = block.received + count == block.length
+                        if (complete && checkpoint != null) {
+                            output.fd.sync()
+                            checkActive()
+                        }
+                        block.digest.update(buffer, 0, count)
+                        if (complete && checkpoint != null) checkpoint.complete(block.index, CloudChecks.hex(block.digest.digest()))
+                        synchronized(progressLock) {
+                            block.received += count
+                            total += count
+                            checkActive()
+                            onBytes(total)
                         }
                     }
-                    Unit
-                })
-            }
-            repeat(workerCount) {
-                while (true) {
-                    checkActive()
-                    val result = completed.poll(100, TimeUnit.MILLISECONDS) ?: continue
-                    result.get()
-                    break
+                    // Hold the final buffer until EOF and close succeed, so a failed close always
+                    // leaves a nonempty suffix to request and never labels an unchecked block complete.
+                    var tail = 0
+                    val input = DownloadRetry.network { connection.inputStream.buffered() }
+                    DownloadRetry.useInput(input) {
+                        while (tail == 0) {
+                            checkActive()
+                            val count = DownloadRetry.network { input.read(buffer) }
+                            if (count < 0) throw DownloadRetry.NetworkFailure("分段下载响应提前结束")
+                            if (count == 0) throw DownloadRetry.NetworkFailure("分段下载未读到数据")
+                            val remaining = block.length - block.received
+                            if (count.toLong() > remaining) throw CloudException("分段下载超出请求范围，已拒绝保存")
+                            if (count.toLong() == remaining) {
+                                if (DownloadRetry.network { input.read() } != -1) throw CloudException("分段下载超出请求范围，已拒绝保存")
+                                tail = count
+                            } else append(count)
+                        }
+                    }
+                    append(tail)
                 }
+            } finally { close(connection) }
+        }
+
+        fun runWorkers(count: Int, work: () -> Unit) {
+            val threads = CopyOnWriteArrayList<Thread>()
+            val pool = Executors.newFixedThreadPool(count) { task ->
+                Thread(task, "cloud-range-download").also { threads += it }
             }
-            checkActive()
-            return true
-        } catch (error: ExecutionException) {
-            throw (error.cause ?: error)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw CancellationException()
-        } finally {
-            stopped.set(true)
-            futures.forEach { it.cancel(true) }
-            connections.forEach { close(it) }
-            pool.shutdownNow()
-            // Cancellation is not a closed socket/file handle. Join before checkpoint cleanup/publication.
-            var interrupted = Thread.interrupted()
-            while (!pool.isTerminated) {
-                try { pool.awaitTermination(100, TimeUnit.MILLISECONDS) }
-                catch (_: InterruptedException) { interrupted = true }
-            }
-            threads.forEach { thread ->
-                while (thread.isAlive) {
-                    try { thread.join() }
+            val completed = ExecutorCompletionService<Unit>(pool)
+            val futures = mutableListOf<Future<Unit>>()
+            // A simultaneous protocol or storage failure must veto reuse even if the network error won the race.
+            val terminal = AtomicReference<Throwable?>(null)
+            val failure = try {
+                repeat(count) {
+                    futures += completed.submit(Callable {
+                        try { work() } catch (error: Throwable) {
+                            if (error !is DownloadRetry.Exhausted && !(error is CancellationException && stopped.get())) {
+                                terminal.compareAndSet(null, error)
+                            }
+                            throw error
+                        }
+                    })
+                }
+                repeat(count) {
+                    while (true) {
+                        checkActive()
+                        val result = completed.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                        result.get()
+                        break
+                    }
+                }
+                null
+            } catch (error: ExecutionException) {
+                error.cause ?: error
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException()
+            } finally {
+                stopped.set(true)
+                futures.forEach { it.cancel(true) }
+                connections.forEach { close(it) }
+                pool.shutdownNow()
+                // Cancellation is not a closed socket/file handle. Join before checkpoint cleanup/publication.
+                var interrupted = Thread.interrupted()
+                while (!pool.isTerminated) {
+                    try { pool.awaitTermination(100, TimeUnit.MILLISECONDS) }
                     catch (_: InterruptedException) { interrupted = true }
                 }
+                threads.forEach { thread ->
+                    while (thread.isAlive) {
+                        try { thread.join() }
+                        catch (_: InterruptedException) { interrupted = true }
+                    }
+                }
+                if (interrupted) Thread.currentThread().interrupt()
+                stopped.set(false) // All previous writers have exited before another pool can start.
             }
-            if (interrupted) Thread.currentThread().interrupt()
+            checkActive()
+            terminal.get()?.let { throw it }
+            failure?.let { throw it }
         }
+
+        if (startParallel) {
+            val queue = pending.iterator()
+            try {
+                runWorkers(workerCount) {
+                    while (true) {
+                        checkActive()
+                        val block = synchronized(queue) { if (queue.hasNext()) queue.next() else null } ?: break
+                        DownloadRetry.run(::checkActive, onRetry, wait = retryWait, onRetryCountdown = onRetryCountdown) {
+                            readBlock(block)
+                        }
+                    }
+                }
+                return true
+            } catch (_: DownloadRetry.Exhausted) {
+                if (total == 0L) throw NoRangeProgress()
+            }
+        }
+
+        // The sum of all received bytes is progress, not a file offset. Fill each gap in order.
+        checkActive()
+        onBytes(total)
+        DownloadRetry.waitForRetry(::checkActive, retryWait, onCountdown = onFallbackCountdown)
+        runWorkers(1) {
+            // One budget for the entire serial phase, including interruptions in different gaps.
+            DownloadRetry.run(::checkActive, maxRetries = DownloadRetry.SINGLE_RETRIES, wait = retryWait,
+                onRetryCountdown = onSerialRetryCountdown) {
+                for (block in pending) if (block.received < block.length) readBlock(block)
+            }
+        }
+        return true
     }
 
     internal fun strongEtag(value: String?): String? = value?.trim()?.takeIf { tag ->

@@ -38,7 +38,6 @@ class GitHubCloudClient(
     internal var downloadRetryWait: (Long, () -> Unit) -> Unit = DownloadRetry::pause
     internal var onCheckProgress: (Int, Int) -> Unit = { _, _ -> }
     internal var onUploadProgress: (Int, Int) -> Unit = { _, _ -> }
-    private class SingleStreamFallback : RuntimeException()
     private val accessToken = token.trim()
     private val plans = IdentityHashMap<UploadPreview, UploadPlan>()
 
@@ -630,6 +629,10 @@ class GitHubCloudClient(
         // Stable original URL, never a short-lived redirect URL. No URL/token plaintext enters the manifest.
         val identity = DownloadCheckpoint.hash("$key\n$expectedSize\n$expectedSha\n$expectedBlob\n${if (authorize) accessToken else ""}")
         val messages = DownloadMessages(onProgress)
+        fun fallbackCountdown(seconds: Int?, continuing: Boolean) {
+            messages.countdown(seconds?.let { "多线程重试${DownloadRetry.MAX_RETRIES}次失败，${it}秒后回退单线程" },
+                resumed = if (continuing) "已回退单线程，继续下载剩余部分" else "已回退单线程，正在下载")
+        }
         try {
             var singleStreamOnly = false
             while (true) {
@@ -694,7 +697,7 @@ class GitHubCloudClient(
                                         nextProgress = bytes + 1024 * 1024
                                     }
                                 }
-                                val parallel = rangeSupported && try { ParallelDownload.transfer(url, sendAuthorization, staged.toFile(), length,
+                                val parallel = rangeSupported && ParallelDownload.transfer(url, sendAuthorization, staged.toFile(), length,
                                     etag, expectedSha != null || expectedBlob != null,
                                     connect = ::downloadConnection, checkCancelled = checkCancelled,
                                     onSupported = { workers -> connection.disconnect(); messages.progress(if (workers == 0) "校验已恢复的完整下载" else "动态分段下载（${workers}线程，8MiB分块）") },
@@ -702,8 +705,11 @@ class GitHubCloudClient(
                                     retryWait = downloadRetryWait, onRetryCountdown = { attempt, seconds ->
                                         messages.countdown(seconds?.let { "分块中断，${it}秒后重试该分块 $attempt/${DownloadRetry.MAX_RETRIES}" },
                                             resumed = "正在重试中断的分块")
-                                    }) }
-                                catch (_: DownloadRetry.Exhausted) { throw SingleStreamFallback() }
+                                    }, onFallbackCountdown = { fallbackCountdown(it, continuing = true) },
+                                    onSerialRetryCountdown = { attempt, seconds ->
+                                        messages.countdown(seconds?.let { "单线程续传中断，${it}秒后重试 $attempt/${DownloadRetry.SINGLE_RETRIES}" },
+                                            resumed = "单线程继续下载剩余部分")
+                                    })
                                 if (!parallel) {
                                     checkpoint?.discard() // A probe returning 200 must not retain old completed blocks.
                                     staged = temporary
@@ -751,18 +757,15 @@ class GitHubCloudClient(
                         if (!ready) throw CloudException("下载重定向次数过多")
                     }
                     break
-                } catch (_: SingleStreamFallback) {
-                    // All range workers have disconnected and joined before switching modes.
+                } catch (_: ParallelDownload.NoRangeProgress) {
+                    // No saved or newly downloaded bytes exist. Only this path may retry from zero.
                     checkCancelled()
                     val failedCheckpoint = checkpoint
                     checkpoint = null
                     staged = temporary
                     failedCheckpoint?.use { it.discard() }
                     singleStreamOnly = true
-                    DownloadRetry.waitForRetry(checkCancelled, downloadRetryWait) { seconds ->
-                        messages.countdown(seconds?.let { "多线程重试${DownloadRetry.MAX_RETRIES}次失败，${it}秒后回退单线程" },
-                            resumed = "已回退单线程，正在下载")
-                    }
+                    DownloadRetry.waitForRetry(checkCancelled, downloadRetryWait) { fallbackCountdown(it, continuing = false) }
                 }
             }
             checkCancelled()
