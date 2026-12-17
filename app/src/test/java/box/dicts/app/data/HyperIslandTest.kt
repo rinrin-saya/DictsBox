@@ -100,6 +100,21 @@ class HyperIslandTest {
         }
     }
 
+    @Test fun dismissalRequestsAnimationWithoutChangingRunningFramesOrOtherCategories() {
+        for (category in TaskCategory.entries) {
+            val snapshot = TaskNotification(category.title, "阶段说明", WorkProgress("阶段", 65), category = category)
+            val running = JSONObject(HyperIslandPayload.buildCustom(snapshot))
+            val dismiss = JSONObject(HyperIslandPayload.dismissCustom(snapshot))
+            val island = dismiss.getJSONObject("param_island")
+            assertTrue(island.getBoolean("dismissIsland"))
+            assertTrue(island.getBoolean("needCloseAnimation"))
+            assertFalse(running.getJSONObject("param_island").getBoolean("dismissIsland"))
+            assertEquals(running.getString("business"), dismiss.getString("business"))
+            assertEquals(running.getJSONObject("param_island").getJSONObject("bigIslandArea").toString(),
+                island.getJSONObject("bigIslandArea").toString())
+        }
+    }
+
     @Test fun partiallyFailedArmStillRestoresAndDoesNotPublish() = runBlocking {
         val calls = mutableListOf<String>()
         try {

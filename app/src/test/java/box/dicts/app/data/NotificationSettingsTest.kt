@@ -133,6 +133,62 @@ class NotificationSettingsTest {
             }
         } finally { delivery.close() }
     }
+    @Test fun islandDismissalWaitsForExitAndCannotRemoveANewerCategoryOwner() {
+        val context = RuntimeEnvironment.getApplication()
+        val manager = context.getSystemService(android.app.NotificationManager::class.java)
+        val id = 19002
+        val notification = android.app.Notification.Builder(context, TaskCategory.UPLOAD.channelId)
+            .setSmallIcon(context.applicationInfo.icon).build()
+        val snapshot = TaskNotification("上传", "检查文件", WorkProgress("检查", 25), category = TaskCategory.UPLOAD)
+        val first = HyperIslandDelivery(context, id)
+        val second = HyperIslandDelivery(context, id)
+        try {
+            // Reproduce an already-delivered OEM island without requiring Xiaomi's SystemUI in Robolectric.
+            val ownerField = HyperIslandDelivery::class.java.getDeclaredField("ownership").apply { isAccessible = true }
+            val publishedField = HyperIslandDelivery::class.java.getDeclaredField("islandPublished").apply { isAccessible = true }
+            synchronized(ownerField.get(first)) {
+                first.submit(snapshot, notification)
+                publishedField.setBoolean(first, true)
+                assertTrue(first.close(removeNotification = true))
+            }
+            val closing = manager.activeNotifications.single { it.id == id }.notification
+            val island = org.json.JSONObject(closing.extras.getString("miui.focus.param.custom")).getJSONObject("param_island")
+            assertTrue(island.getBoolean("dismissIsland"))
+            assertTrue(island.getBoolean("needCloseAnimation"))
+            assertTrue(closing.actions.isEmpty())
+            // Repeated service cleanup must not turn the pending exit into immediate removal.
+            assertFalse(first.close(removeNotification = true))
+            assertTrue(manager.activeNotifications.any { it.id == id })
+            second.prepare(snapshot, notification)
+            manager.notify(id, notification)
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+            assertTrue(manager.activeNotifications.any { it.id == id })
+            assertFalse(second.close(removeNotification = true))
+            assertFalse(manager.activeNotifications.any { it.id == id })
+        } finally { first.close(removeNotification = true); second.close(removeNotification = true) }
+    }
+
+    @Test fun islandDismissalEventuallyRemovesItsOwnNotification() {
+        val context = RuntimeEnvironment.getApplication()
+        val manager = context.getSystemService(android.app.NotificationManager::class.java)
+        val id = 19003
+        val delivery = HyperIslandDelivery(context, id)
+        try {
+            val notification = android.app.Notification.Builder(context, TaskCategory.UPLOAD.channelId)
+                .setSmallIcon(context.applicationInfo.icon).build()
+            val ownerField = HyperIslandDelivery::class.java.getDeclaredField("ownership").apply { isAccessible = true }
+            synchronized(ownerField.get(delivery)) {
+                delivery.submit(TaskNotification("上传", "检查文件", category = TaskCategory.UPLOAD), notification)
+                HyperIslandDelivery::class.java.getDeclaredField("islandPublished").apply { isAccessible = true }
+                    .setBoolean(delivery, true)
+                assertTrue(delivery.close(removeNotification = true))
+            }
+            assertTrue(manager.activeNotifications.any { it.id == id })
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+            assertFalse(manager.activeNotifications.any { it.id == id })
+        } finally { delivery.close(removeNotification = true) }
+    }
+
     @Test fun uploadCheckHasExpandedRingBeforeFileCountIsKnown() {
         val context = RuntimeEnvironment.getApplication()
         val delivery = HyperIslandDelivery(context, 19001)

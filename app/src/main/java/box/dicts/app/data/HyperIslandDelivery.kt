@@ -11,6 +11,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Icon
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.RemoteViews
 import box.dicts.app.R
@@ -33,6 +35,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     private val frames = Channel<Frame>(Channel.CONFLATED)
     private val ownership = Any()
     private var closed = false
+    @Volatile private var islandPublished = false
     private var last: Frame? = null
     private val ringArtwork = mutableMapOf<Boolean, Pair<Int, Icon>>()
     @Volatile private var failedMode: IslandMode? = null
@@ -62,15 +65,17 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         }
     }
     fun prepare(snapshot: TaskNotification, notification: Notification): Notification {
+        claimNotification()
         val mode = settings.mode.value
         return if (mode != IslandMode.OFF && failedMode != mode && settings.supported(context) &&
             (mode != IslandMode.SHIZUKU || IslandShizuku.ready()) &&
             (mode == IslandMode.DIRECT || validatedMode == mode)) {
-            runCatching { enrich(Frame(snapshot, notification)) }.getOrDefault(notification)
+            runCatching { enrich(Frame(snapshot, notification)).also { islandPublished = true } }.getOrDefault(notification)
         } else notification
     }
     fun submit(snapshot: TaskNotification, notification: Notification): Unit = synchronized(ownership) {
         if (!closed) {
+            claimNotification()
             val frame = Frame(snapshot, notification)
             last = frame
             frames.trySend(frame)
@@ -80,6 +85,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         if (closed || last !== frame || settings.mode.value != expectedMode) return@synchronized
         val result = if (island) enrich(frame) else NotificationAppearance.apply(context, frame.snapshot, frame.notification)
         manager.notify(notificationId, result)
+        islandPublished = island
     }
     private fun enrich(frame: Frame): Notification {
         val notification = NotificationAppearance.apply(context, frame.snapshot, frame.notification).clone()
@@ -211,16 +217,57 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         validatedMode = mode
         settings.report("已提交实验通知并恢复联网规则；是否上岛请在手机上确认")
     }
-    fun close(removeNotification: Boolean = false) {
-        synchronized(ownership) {
+    private fun claimNotification() = synchronized(removalOwners) {
+        removalOwners[notificationId] = ownership
+    }
+
+    /** Request SystemUI's exit transition before removing its backing notification. */
+    fun close(removeNotification: Boolean = false): Boolean {
+        val animated = synchronized(ownership) {
+            if (closed) return false
             closed = true
+            val frame = last
             last = null
-            if (removeNotification) manager.cancel(notificationId)
+            if (!removeNotification) false else synchronized(removalOwners) {
+                if (removalOwners[notificationId] !== ownership) false else {
+                    val dismiss = if (islandPublished && frame != null) runCatching {
+                        enrich(frame).apply {
+                            actions = emptyArray()
+                            val inactive = expandedView(frame.snapshot, this)
+                            extras.putParcelable("miui.focus.rv.island.expand", inactive)
+                            extras.putParcelable("miui.focus.rv", inactive)
+                            extras.putParcelable("miui.focus.rvNight", inactive)
+                            extras.putString("miui.focus.param.custom", HyperIslandPayload.dismissCustom(frame.snapshot))
+                            extras.remove("miui.focus.actions")
+                        }
+                    }.getOrNull() else null
+                    val sent = dismiss != null && runCatching { manager.notify(notificationId, dismiss) }.isSuccess
+                    if (sent) {
+                        main.postDelayed({
+                            synchronized(removalOwners) {
+                                // A newer task with the same category owns its own notification.
+                                if (removalOwners[notificationId] === ownership) {
+                                    manager.cancel(notificationId)
+                                    removalOwners.remove(notificationId)
+                                }
+                            }
+                        }, CLOSE_ANIMATION_GRACE_MS)
+                    } else {
+                        manager.cancel(notificationId)
+                        removalOwners.remove(notificationId)
+                    }
+                    sent
+                }
+            }
         }
         frames.close()
         modeJob.cancel()
+        return animated
     }
     companion object {
+        private const val CLOSE_ANIMATION_GRACE_MS = 700L
+        private val main = Handler(Looper.getMainLooper())
+        private val removalOwners = mutableMapOf<Int, Any>()
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val transaction = Mutex()
         suspend fun restore(context: Context): String = transaction.withLock {

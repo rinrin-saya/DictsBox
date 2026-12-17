@@ -262,11 +262,12 @@ class ForegroundTaskService : Service() {
         shutdown()
     }
     private fun shutdown() {
+        if (shuttingDown) return
         shuttingDown = true
         started = false
         releaseWakeLock()
-        closeNotifications()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        val animated = closeNotifications()
+        stopForeground(if (animated) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
     private fun releaseWakeLock() {
@@ -283,10 +284,15 @@ class ForegroundTaskService : Service() {
         releaseWakeLock()
         super.onDestroy()
     }
-    private fun closeNotifications() {
-        islands.values.forEach { it.close(removeNotification = true) }
+    private fun closeNotifications(): Boolean {
+        var foregroundAnimating = false
+        islands.forEach { (category, island) ->
+            val animated = island.close(removeNotification = true)
+            if (category == foregroundCategory) foregroundAnimating = animated
+        }
         islands.clear()
         foregroundCategory = null
+        return foregroundAnimating
     }
 }
 

@@ -12,6 +12,10 @@ internal object HyperIslandPayload {
         return param.toString()
     }
 
+    fun dismissCustom(snapshot: TaskNotification): String = JSONObject(buildCustom(snapshot)).apply {
+        getJSONObject("param_island").put("dismissIsland", true).put("needCloseAnimation", true)
+    }.toString()
+
     fun build(snapshot: TaskNotification, actionTitles: List<String>): String {
         val percent = snapshot.progress?.percent?.coerceIn(0, 100)
         val short = if (snapshot.paused) "已暂停" else percent?.let { "$it%" } ?: "处理中"
