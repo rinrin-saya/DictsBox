@@ -1,0 +1,55 @@
+package box.dicts.app.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Xiaomi Focus V3 wire format; shared by all three delivery modes. */
+internal object HyperIslandPayload {
+    fun buildCustom(snapshot: TaskNotification): String {
+        val param = JSONObject(build(snapshot, emptyList())).getJSONObject("param_v2")
+        param.remove("coverInfo")
+        param.remove("picInfo")
+        return param.toString()
+    }
+
+    fun build(snapshot: TaskNotification, actionTitles: List<String>): String {
+        val percent = snapshot.progress?.percent?.coerceIn(0, 100)
+        val short = if (snapshot.paused) "已暂停" else percent?.let { "$it%" } ?: "处理中"
+        val pic = JSONObject().put("type", 1).put("pic", "miui.focus.pic_logo")
+        val left = JSONObject().put("type", 1).put("picInfo", pic)
+            .put("textInfo", JSONObject().put("title", snapshot.title.take(40)))
+        val big = JSONObject().put("imageTextInfoLeft", left)
+        if (percent != null) {
+            big.put("picInfo", JSONObject().put("type", 1).put("pic", "miui.focus.pic_progress")
+                .put("contentDescription", percent.toString()))
+        }
+        val island = JSONObject().put("islandProperty", 1).put("islandPriority", 2)
+            .put("dismissIsland", false).put("needCloseAnimation", true)
+            .put("smallIslandArea", JSONObject().put("picInfo", pic))
+            .put("bigIslandArea", big)
+        val actions = JSONArray()
+        actionTitles.withIndex().filter { snapshot.category != TaskCategory.DICTIONARY || it.value == "取消" }
+            .take(2).forEach { (index, title) ->
+            val action = JSONObject().put("type", 2).put("actionTitle", title)
+                .put("action", "miui.focus.action_$index").put("clickWithCollapse", false)
+            if (title == "暂停" || title == "继续" || snapshot.category == TaskCategory.DICTIONARY) {
+                action.put("actionBgColor", "#3482FF").put("actionBgColorDark", "#3482FF")
+                    .put("actionBgPressColor", "#2868CC").put("actionBgPressColorDark", "#2868CC")
+                    .put("actionTitleColor", "#FFFFFF").put("actionTitleColorDark", "#FFFFFF")
+            }
+            actions.put(action)
+        }
+        val param = JSONObject().put("protocol", 3).put("business", "dictsbox_" + snapshot.category.channelId)
+            .put("updatable", true).put("ticker", short).put("enableFloat", false)
+            .put("islandFirstFloat", false).put("isShowNotification", true)
+            .put("showSmallIcon", false)
+            // Cover artwork has no chat-avatar application badge.
+            .put("coverInfo", JSONObject().put("picCover", "miui.focus.pic_logo")
+                .put("title", snapshot.title.take(40)).put("content", snapshot.text.take(100)))
+            .put("param_island", island)
+        if (actions.length() > 0) param.put("textButton", actions)
+        if (percent != null) param.put("picInfo", JSONObject().put("type", 1)
+            .put("pic", "miui.focus.pic_progress").put("picDark", "miui.focus.pic_progress"))
+        return JSONObject().put("param_v2", param).toString()
+    }
+}

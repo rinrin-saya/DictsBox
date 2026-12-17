@@ -86,3 +86,11 @@ Except as contained in this notice, the name of a copyright holder shall
 not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
+
+
+## 超级岛通知
+
+- **Shizuku API / Provider 13.1.5**：https://github.com/RikkaApps/Shizuku-API ，Apache-2.0。
+- **HiddenApiBypass 6.1**：https://github.com/LSPosed/AndroidHiddenApiBypass ，Apache-2.0。
+- **Xiaomi-SuperIsland-Playground**：https://github.com/HuberHaYu/Xiaomi-SuperIsland-Playground ，参考提交 `0390883c620597a33acf5039600f32567af077b3`。Copyright 2026 Huber_HaYu，Apache-2.0。`IslandAurogonGate.kt` 改编其 Aurogon/XMSF 验证机制，增加持久恢复标记与会话失败停止重试；未引入完整 SDK 或媒体模拟功能。原始许可证随应用保存在 `licenses/hyper-island/Apache-2.0.txt`。
+- **HyperIsland-ToolKit**：https://github.com/D4vidDf/HyperIsland-ToolKit ，参考提交 `73010c1e59d75a8d89cf4cdfa6ff887b7645037c` 的协议字段（Apache-2.0）；未直接复制实现或引入运行库。小米协议参考：https://dev.mi.com/xiaomihyperos/documentation/detail?pId=2131 。

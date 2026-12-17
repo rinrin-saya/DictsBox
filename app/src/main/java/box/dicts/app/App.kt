@@ -83,6 +83,7 @@ import box.dicts.app.ui.components.LocalBarBackdrop
 import box.dicts.app.ui.components.LocalBottomBarBackdrop
 import box.dicts.app.ui.components.LocalPageActive
 import box.dicts.app.ui.components.rememberBarBackdrop
+import box.dicts.app.ui.screens.NotificationSettingsScreen
 import box.dicts.app.ui.screens.ThemeSettingsScreen
 import box.dicts.app.ui.screens.SpecialFormatsScreen
 import box.dicts.app.ui.screens.SpecialFormatEditScreen
@@ -182,6 +183,8 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
         var detailNavigation by remember { mutableStateOf(AmbiguityDetailNavigation()) }
         var aboutOpen by remember { mutableStateOf(false) }
         var themeSettingsOpen by remember { mutableStateOf(false) }
+        var notificationSettingsOpen by remember { mutableStateOf(false) }
+        var settingsDetailIsNotification by remember { mutableStateOf(false) }
         var specialFormatsOpen by remember { mutableStateOf(false) }
         // Keep the outgoing page identity until its host finishes the exit animation.
         var settingsDetailIsSpecial by remember { mutableStateOf(false) }
@@ -311,6 +314,7 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                 aboutOpen = false
                 sourceLicensesOpen = false
                 themeSettingsOpen = false
+                notificationSettingsOpen = false
                 specialFormatsOpen = false
                 specialFormatEditOpen = false
                 specialFormatEdit = null
@@ -330,6 +334,7 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
         BackHandler(enabled = detailVisible) { detailNavigation = detailNavigation.dismiss() }
         BackHandler(enabled = specialFormatEditOpen) { specialFormatEditOpen = false }
         BackHandler(enabled = !specialFormatEditOpen && specialFormatsOpen) { specialFormatsOpen = false }
+        BackHandler(enabled = notificationSettingsOpen) { notificationSettingsOpen = false }
         BackHandler(enabled = themeSettingsOpen && !specialFormatsOpen) { themeSettingsOpen = false }
         BackHandler(enabled = sourceLicensesOpen) { sourceLicensesOpen = false }
         BackHandler(enabled = !sourceLicensesOpen && aboutOpen) { aboutOpen = false }
@@ -374,7 +379,7 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                 base = {
                                     Box(Modifier.fillMaxSize()) {
                                       MiuixDetailHost(
-                                        visible = themeSettingsOpen || specialFormatsOpen,
+                                        visible = themeSettingsOpen || specialFormatsOpen || notificationSettingsOpen,
                                         dismissImmediately = state.selectedTab != 4,
                                         base = {
                                         Box(Modifier.fillMaxSize()) {
@@ -530,8 +535,9 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                             }
                                                         },
                                                         onAbout = { aboutOpen = true },
-                                                        onOpenThemeSettings = { settingsDetailIsSpecial = false; specialFormatsOpen = false; themeSettingsOpen = true },
-                                                        onOpenSpecialFormats = { settingsDetailIsSpecial = true; themeSettingsOpen = false; specialFormatsOpen = true },
+                                                        onOpenNotificationSettings = { settingsDetailIsNotification = true; settingsDetailIsSpecial = false; themeSettingsOpen = false; specialFormatsOpen = false; notificationSettingsOpen = true },
+                                                        onOpenThemeSettings = { settingsDetailIsNotification = false; notificationSettingsOpen = false; settingsDetailIsSpecial = false; specialFormatsOpen = false; themeSettingsOpen = true },
+                                                        onOpenSpecialFormats = { settingsDetailIsNotification = false; notificationSettingsOpen = false; settingsDetailIsSpecial = true; themeSettingsOpen = false; specialFormatsOpen = true },
                                                         bottomPadding = bottomPadding,
                                                     )
                                                 }
@@ -574,7 +580,9 @@ fun DictApp(viewModel: MainViewModel, cloudViewModel: box.dicts.app.data.cloud.C
                                                     visible = specialFormatEditOpen,
                                                     dismissImmediately = !specialFormatsOpen,
                                                     base = {
-                                                        if (settingsDetailIsSpecial) {
+                                                        if (settingsDetailIsNotification) {
+                                                            NotificationSettingsScreen(state = state, onBack = { notificationSettingsOpen = false })
+                                                        } else if (settingsDetailIsSpecial) {
                                                             CompositionLocalProvider(LocalBarBackdrop provides specialFormatsBackdrop) {
                                                             SpecialFormatsScreen(
                                                                 state = state,

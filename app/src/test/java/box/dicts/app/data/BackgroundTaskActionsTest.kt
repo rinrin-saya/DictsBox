@@ -24,4 +24,23 @@ class BackgroundTaskActionsTest {
         assertFalse(registry.snapshot().supportsCancel); registry.cancel(id); assertFalse(stopped)
         registry.stopAll(); assertTrue(stopped)
     }
+    @Test fun categoriesKeepTheirProgressAndActionsIndependent() {
+        val registry = BackgroundTaskRegistry()
+        val ids = TaskCategory.entries.associateWith { category ->
+            registry.add(category.title, {}, {}, {}, {}, null, category)
+        }
+        ids.forEach { (category, id) -> registry.update(id, WorkProgress(category.title, id.toInt() * 10)) }
+        val snapshots = registry.snapshots()
+        assertEquals(3, snapshots.size)
+        snapshots.forEach { snapshot ->
+            assertEquals(ids[snapshot.category], snapshot.taskId)
+            assertEquals(snapshot.category.title, snapshot.title)
+            assertEquals(snapshot.category.title, snapshot.progress?.stage)
+            assertEquals(snapshot.category != TaskCategory.DICTIONARY, snapshot.supportsPauseResume)
+        }
+        registry.cancel(ids.getValue(TaskCategory.DICTIONARY))
+        registry.remove(ids.getValue(TaskCategory.DICTIONARY))
+        assertEquals(setOf(TaskCategory.DOWNLOAD, TaskCategory.UPLOAD), registry.snapshots().map { it.category }.toSet())
+        assertTrue(registry.snapshot(TaskCategory.DOWNLOAD).supportsCancel)
+    }
 }

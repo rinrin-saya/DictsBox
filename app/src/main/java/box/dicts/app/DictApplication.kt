@@ -15,6 +15,7 @@ class DictApplication : Application(), ViewModelStoreOwner {
 
     override fun onCreate() {
         super.onCreate()
+        box.dicts.app.data.TaskNotificationChannels.initialize(this)
         // No workers exist yet; remove only stale, unowned engine outputs.
         val legacyTemporaryFiles = AppTemporaryFiles.pruneProcessingOutputs(cacheDir)
         val temporaryFiles = AppTemporaryFiles.pruneProcessingOutputs(ProcessingArtifactCache(this).directory)

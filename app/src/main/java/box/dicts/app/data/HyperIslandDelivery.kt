@@ -1,0 +1,238 @@
+package box.dicts.app.data
+
+import android.app.Notification
+import android.app.NotificationManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.Icon
+import android.os.Bundle
+import android.view.View
+import android.widget.RemoteViews
+import box.dicts.app.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/** The ordinary foreground notification is posted synchronously before this optional enhancement. */
+internal class HyperIslandDelivery(context: Context, private val notificationId: Int) {
+    private val context = context.applicationContext
+    private val settings = HyperIslandSettings.get(context)
+    private val manager = requireNotNull(context.getSystemService(NotificationManager::class.java))
+    private data class Frame(val snapshot: TaskNotification, val notification: Notification)
+    private val frames = Channel<Frame>(Channel.CONFLATED)
+    private val ownership = Any()
+    private var closed = false
+    private var last: Frame? = null
+    private val ringArtwork = mutableMapOf<Boolean, Pair<Int, Icon>>()
+    @Volatile private var failedMode: IslandMode? = null
+    @Volatile private var validatedMode: IslandMode? = null
+    private val modeJob = scope.launch {
+        settings.mode.collect {
+            synchronized(ownership) {
+                failedMode = null
+                validatedMode = null
+                last?.let { frame -> if (!closed) frames.trySend(frame) }
+            }
+        }
+    }
+    init {
+        scope.launch {
+            for (frame in frames) transaction.withLock {
+                try { deliver(frame) }
+                catch (error: Exception) {
+                    failedMode = settings.mode.value
+                    synchronized(ownership) { last }?.let { current ->
+                        runCatching { publish(current, false, settings.mode.value) }
+                    }
+                    settings.report("超级岛发送失败：" + (error.message ?: error.javaClass.simpleName))
+                    android.util.Log.w("HyperIsland", "Optional notification enhancement failed", error)
+                }
+            }
+        }
+    }
+    fun prepare(snapshot: TaskNotification, notification: Notification): Notification {
+        val mode = settings.mode.value
+        return if (mode != IslandMode.OFF && failedMode != mode && settings.supported(context) &&
+            (mode != IslandMode.SHIZUKU || IslandShizuku.ready()) &&
+            (mode == IslandMode.DIRECT || validatedMode == mode)) {
+            runCatching { enrich(Frame(snapshot, notification)) }.getOrDefault(notification)
+        } else notification
+    }
+    fun submit(snapshot: TaskNotification, notification: Notification): Unit = synchronized(ownership) {
+        if (!closed) {
+            val frame = Frame(snapshot, notification)
+            last = frame
+            frames.trySend(frame)
+        }
+    }
+    private fun publish(frame: Frame, island: Boolean, expectedMode: IslandMode) = synchronized(ownership) {
+        if (closed || last !== frame || settings.mode.value != expectedMode) return@synchronized
+        val result = if (island) enrich(frame) else NotificationAppearance.apply(context, frame.snapshot, frame.notification)
+        manager.notify(notificationId, result)
+    }
+    private fun enrich(frame: Frame): Notification {
+        val notification = NotificationAppearance.apply(context, frame.snapshot, frame.notification).clone()
+        val resources = Bundle()
+        notification.actions.orEmpty().forEachIndexed { index, action ->
+            resources.putParcelable("miui.focus.action_$index", action)
+        }
+        notification.extras.putBundle("miui.focus.actions", resources)
+        notification.extras.putBundle("miui.focus.pics", Bundle().apply {
+            putParcelable("miui.focus.pic_logo", Icon.createWithResource(context, context.applicationInfo.icon))
+            frame.snapshot.progress?.percent?.coerceIn(0, 100)?.let { percent ->
+                putParcelable("miui.focus.pic_progress", progressRing(percent, compact = true))
+            }
+        })
+        val expanded = expandedView(frame.snapshot, notification)
+        notification.extras.putParcelable("miui.focus.rv.island.expand", expanded)
+        notification.extras.putParcelable("miui.focus.rv", expanded)
+        notification.extras.putParcelable("miui.focus.rvNight", expanded)
+        notification.extras.remove("miui.focus.param")
+        notification.extras.putString("miui.focus.param.custom", HyperIslandPayload.buildCustom(frame.snapshot))
+        notification.extras.putBoolean("miui.island.updateNoFloat", true)
+        return notification
+    }
+    internal fun expandedView(snapshot: TaskNotification, notification: Notification): RemoteViews =
+        RemoteViews(context.packageName, R.layout.notification_island_expanded).apply {
+            setTextViewText(R.id.island_title, snapshot.title)
+            setTextViewText(R.id.island_description, snapshot.text.replace(
+                Regex("""(?:\s*·\s*)?-?\d+(?:\.\d+)?\s*[%％]"""), "").trim())
+            notification.contentIntent?.let { setOnClickPendingIntent(R.id.island_content, it) }
+            val percent = snapshot.progress?.percent?.coerceIn(0, 100)
+            setViewVisibility(R.id.island_progress, if (percent == null) View.GONE else View.VISIBLE)
+            if (percent != null) {
+                setImageViewIcon(R.id.island_progress, progressRing(percent))
+                setContentDescription(R.id.island_progress, percent.toString())
+            }
+            val actions = notification.actions.orEmpty().filter {
+                snapshot.category != TaskCategory.DICTIONARY || it.title.toString() == "取消"
+            }.take(2)
+            setViewVisibility(R.id.island_buttons, if (actions.isEmpty()) View.GONE else View.VISIBLE)
+            val ids = listOf(R.id.island_action_first, R.id.island_action_second)
+            ids.forEachIndexed { index, id ->
+                val action = actions.getOrNull(index)
+                setViewVisibility(id, if (action == null) View.GONE else View.VISIBLE)
+                if (action != null) {
+                    setTextViewText(id, action.title)
+                    setOnClickPendingIntent(id, action.actionIntent)
+                    val blue = snapshot.category == TaskCategory.DICTIONARY || index == 1
+                    setInt(id, "setBackgroundResource", if (blue) R.drawable.island_button_blue else R.drawable.island_button_neutral)
+                }
+            }
+        }
+
+    // Compact artwork fills the available picture slot and uses larger digits.
+    @Synchronized private fun progressRing(percent: Int, compact: Boolean = false): Icon {
+        ringArtwork[compact]?.takeIf { it.first == percent }?.let { return it.second }
+        val bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = if (compact) 22f else 12f
+            strokeCap = Paint.Cap.ROUND
+            color = Color.rgb(64, 81, 108)
+        }
+        val inset = if (compact) 11f else 10f
+        val bounds = RectF(inset, inset, 192f - inset, 192f - inset)
+        canvas.drawOval(bounds, paint)
+        paint.color = Color.rgb(52, 130, 255)
+        if (percent > 0) canvas.drawArc(bounds, -90f, percent * 3.6f, false, paint)
+        paint.style = Paint.Style.FILL
+        paint.color = Color.WHITE
+        paint.textAlign = Paint.Align.CENTER
+        paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        paint.textSize = if (compact) { if (percent == 100) 88f else 108f }
+            else if (percent == 100) 72f else 84f
+        val baseline = 96f - (paint.ascent() + paint.descent()) / 2f
+        canvas.drawText(percent.toString(), 96f, baseline, paint)
+        return Icon.createWithBitmap(bitmap).also { ringArtwork[compact] = percent to it }
+    }
+
+    private suspend fun deliver(frame: Frame) {
+        val mode = settings.mode.value
+        if (synchronized(ownership) { closed || last !== frame }) return
+        if (mode == IslandMode.OFF || !settings.supported(context)) {
+            publish(frame, false, mode)
+            if (mode != IslandMode.OFF) settings.report("当前系统未检测到 Android 17 超级岛协议，已使用普通通知")
+            return
+        }
+        if (mode == IslandMode.SHIZUKU && !IslandShizuku.ready()) {
+            validatedMode = null
+            publish(frame, false, mode)
+            settings.report("Shizuku 未运行或授权已撤销，已保留普通通知")
+            return
+        }
+        if (failedMode == mode) return
+        if (mode == IslandMode.DIRECT) {
+            publish(frame, true, mode)
+            settings.report("已提交直接发送通知；是否上岛请在手机上确认")
+            return
+        }
+        if (validatedMode == mode) {
+            publish(frame, true, mode)
+            return
+        }
+        check(!settings.aurogonNeedsRestore) { "存在未恢复的联网状态，请先点击恢复" }
+        var remote: IslandShizuku.Connection? = null
+        val local = IslandAurogonGate(context)
+        try {
+            if (mode == IslandMode.SHIZUKU) remote = IslandShizuku.connect(context)
+            if (synchronized(ownership) { closed } || settings.mode.value != mode) return
+            val connection = remote
+            withIslandValidation(
+                arm = {
+                    if (connection != null) {
+                        val uid = context.packageManager.getPackageUid("com.xiaomi.xmsf", 0)
+                        check(connection.gate.arm(uid)) { "Shizuku 防火墙接口不可用，未发送超级岛通知" }
+                    } else local.arm()
+                },
+                publish = {
+                    synchronized(ownership) { last }?.let { current -> publish(current, true, mode) }
+                },
+                awaitValidation = { delay(220L) },
+                restore = {
+                    if (connection != null) runCatching { connection.gate.restore() }.getOrDefault(false)
+                    else local.restore()
+                },
+            )
+        } finally { remote?.release() }
+        validatedMode = mode
+        settings.report("已提交实验通知并恢复联网规则；是否上岛请在手机上确认")
+    }
+    fun close(removeNotification: Boolean = false) {
+        synchronized(ownership) {
+            closed = true
+            last = null
+            if (removeNotification) manager.cancel(notificationId)
+        }
+        frames.close()
+        modeJob.cancel()
+    }
+    companion object {
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val transaction = Mutex()
+        suspend fun restore(context: Context): String = transaction.withLock {
+            val local = IslandAurogonGate(context).restore()
+            var privileged = true
+            if (IslandShizuku.ready()) {
+                privileged = runCatching {
+                    val connection = IslandShizuku.connect(context)
+                    try { connection.gate.restore() } finally { connection.release() }
+                }.getOrDefault(false)
+            }
+            if (local && privileged) "已执行联网恢复；若此前异常仍持续，请重启手机"
+            else "联网恢复未完成，请保留 Shizuku 运行并重试，或重启手机"
+        }
+    }
+}
