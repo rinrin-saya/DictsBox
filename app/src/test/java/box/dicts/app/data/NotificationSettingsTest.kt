@@ -189,6 +189,73 @@ class NotificationSettingsTest {
         } finally { delivery.close(removeNotification = true) }
     }
 
+    @Test @Config(application = box.dicts.app.DictApplication::class)
+    fun everyCategoryKeepsForegroundProgressAndWakeLockAfterLeavingTheUi() {
+        val app = RuntimeEnvironment.getApplication() as box.dicts.app.DictApplication
+        HyperIslandSettings.get(app).selectStyle(NotificationStyle.STANDARD)
+        val tasks = app.backgroundTasks
+        val controller = org.robolectric.Robolectric.buildService(ForegroundTaskService::class.java).create()
+        val service = controller.get()
+        val shadow = org.robolectric.Shadows.shadowOf(service)
+        val wakeField = ForegroundTaskService::class.java.getDeclaredField("wakeLock").apply { isAccessible = true }
+        val leases = mutableListOf<ProgressLease>()
+        var stopped = 0
+        try {
+            for (category in TaskCategory.entries) {
+                val lease = tasks.beginCategorized(category, category.title, { stopped++ }, {}, null, null, null)
+                leases += lease
+            }
+            service.onStartCommand(android.content.Intent(app, ForegroundTaskService::class.java), 0, 1)
+            app.attachActivity()
+            app.detachActivity(false)
+            org.robolectric.Shadows.shadowOf(app.getSystemService(android.os.PowerManager::class.java)).setIsInteractive(false)
+            for ((index, category) in TaskCategory.entries.withIndex()) {
+                leases[index].update(WorkProgress("后台阶段", 42))
+                service.refresh()
+                assertEquals(category.notificationId, shadow.lastForegroundNotificationId)
+                assertEquals("后台阶段 · 42%", shadow.lastForegroundNotification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString())
+                assertTrue((wakeField.get(service) as android.os.PowerManager.WakeLock).isHeld)
+                assertTrue(tasks.running.value)
+                assertFalse(shadow.isForegroundStopped)
+                leases[index].close()
+            }
+            assertFalse(tasks.running.value)
+            assertFalse((wakeField.get(service) as? android.os.PowerManager.WakeLock)?.isHeld ?: false)
+            assertTrue(shadow.isForegroundStopped)
+            assertEquals(0, stopped)
+        } finally {
+            leases.forEach { it.close() }
+            controller.destroy()
+        }
+    }
+
+    @Test @Config(application = box.dicts.app.DictApplication::class)
+    fun notificationActionStartupAlsoAcquiresAndRefreshRestoresWakeLock() {
+        val app = RuntimeEnvironment.getApplication() as box.dicts.app.DictApplication
+        HyperIslandSettings.get(app).selectStyle(NotificationStyle.STANDARD)
+        val tasks = app.backgroundTasks
+        val lease = tasks.beginCategorized(TaskCategory.UPLOAD, "上传", {}, {}, {}, {}, null)
+        val controller = org.robolectric.Robolectric.buildService(ForegroundTaskService::class.java).create()
+        val service = controller.get()
+        val field = ForegroundTaskService::class.java.getDeclaredField("wakeLock").apply { isAccessible = true }
+        try {
+            service.onStartCommand(android.content.Intent(app, ForegroundTaskService::class.java)
+                .setAction("box.dicts.app.action.PAUSE_BACKGROUND_TASK")
+                .putExtra("box.dicts.app.extra.BACKGROUND_TASK_OWNER", tasks.instanceId)
+                .putExtra("box.dicts.app.extra.BACKGROUND_TASK_ID", requireNotNull(tasks.snapshot().taskId)), 0, 1)
+            assertTrue(tasks.snapshot().paused)
+            val first = field.get(service) as? android.os.PowerManager.WakeLock
+            assertNotNull(first)
+            assertTrue(requireNotNull(first).isHeld)
+            first.release()
+            service.refresh()
+            assertTrue((field.get(service) as android.os.PowerManager.WakeLock).isHeld)
+        } finally {
+            lease.close()
+            controller.destroy()
+        }
+    }
+
     @Test fun uploadCheckHasExpandedRingBeforeFileCountIsKnown() {
         val context = RuntimeEnvironment.getApplication()
         val delivery = HyperIslandDelivery(context, 19001)
