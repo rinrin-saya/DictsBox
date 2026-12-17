@@ -40,6 +40,7 @@ class ParallelDownloadTest {
         val waits = CopyOnWriteArrayList<Long>()
         private val fullRequests = AtomicInteger()
         private val failures = AtomicInteger(2)
+        val retryStarted = CountDownLatch(1)
         private val gate = CountDownLatch(workerCount)
         private val blockedReaders = CountDownLatch(workerCount - 1)
         private data class Response(val code: Int, var bytes: ByteArray, val headers: Map<String, String>,
@@ -70,7 +71,8 @@ class ParallelDownloadTest {
             }
             headers["Content-Range"] = "bytes ${range.first}-${range.last}/${body.size}"
             val bytes = body.copyOfRange(range.first.toInt(), range.last.toInt() + 1)
-            if (range.first == range.last) return Response(if (mode == "probe-status") 503 else 206, bytes, headers)
+            if (range == (0L..0L)) return Response(if (mode == "probe-status") 503 else 206, bytes, headers)
+            if (mode == "resume-changed" && range.first > 0L) headers["ETag"] = "\"version-2\""
             if (mode in listOf("later-status", "range-and-single-fail") && range.first >= ParallelDownload.CHUNK_BYTES) return Response(503, byteArrayOf(), headers)
             return when (mode) {
                 "range" -> Response(206, bytes, headers + ("Content-Range" to "bytes ${range.first + 1}-${range.last}/${body.size}"))
@@ -106,7 +108,7 @@ class ParallelDownloadTest {
             override fun getHeaderField(name: String): String? = response.headers.entries.firstOrNull { it.key.equals(name, true) }?.value
             override fun getInputStream(): InputStream {
                 val range = range(this)
-                val worker = range != null && range.first != range.last
+                val worker = range != null && range != (0L..0L)
                 if (range == null) assertTrue("Fallback must wait for all old range workers", workers.all { !it.isAlive })
                 if (worker) workers += Thread.currentThread()
                 val active = streams.incrementAndGet()
@@ -115,12 +117,17 @@ class ParallelDownloadTest {
                     private var started = false
                     private var closed = false
                     private var delivered = 0
-                    private val failAfterBuffer = worker && mode == "flaky" && range!!.first == 0L && failures.getAndDecrement() > 0
+                    private val failAfterBuffer = worker && mode in listOf("flaky", "resume-changed") &&
+                        range!!.first < ParallelDownload.CHUNK_BYTES && failures.getAndDecrement() > 0
+                    private var zeroReturned = false
                     private fun beforeRead() {
                         if (started) return
                         started = true
                         if (mode == "single-flaky" && failures.getAndDecrement() > 0) throw IOException("fixture transient read")
                         if (!worker) return
+                        if (mode == "tail-timeout" && range!!.first == ParallelDownload.CHUNK_BYTES) {
+                            assertTrue("Second block must run during the first block's retry wait", retryStarted.await(10, TimeUnit.SECONDS))
+                        }
                         if (barrier) {
                             gate.countDown()
                             assertTrue("All selected workers must enter their streams concurrently", gate.await(5, TimeUnit.SECONDS))
@@ -146,6 +153,15 @@ class ParallelDownloadTest {
                     override fun read(bytes: ByteArray, offset: Int, count: Int): Int {
                         beforeRead()
                         if (failAfterBuffer && delivered > 0) throw IOException("fixture interrupted block")
+                        if (worker && mode == "tail-timeout" && range!!.first == 0L &&
+                            delivered.toLong() == ParallelDownload.CHUNK_BYTES - 256 * 1024) {
+                            throw SocketTimeoutException("fixture stalled near end of block")
+                        }
+                        if (worker && mode == "zero") {
+                            assertFalse("A zero-byte read must not spin", zeroReturned)
+                            zeroReturned = true
+                            return 0
+                        }
                         return super.read(bytes, offset, count).also { if (it > 0) delivered += it }
                     }
                     override fun close() {
@@ -191,7 +207,10 @@ class ParallelDownloadTest {
         assertTrue(events.zipWithNext().all { (a, b) -> a.first <= b.first })
         assertTrue(events.all { it.second == body.size.toLong() && it.first <= body.size })
         assertTrue(server.requests.filter { server.range(it) != null }.all { it.getRequestProperty("If-Range") == "\"version-1\"" })
-        assertTrue(server.requests.all { it.connectTimeout == 30_000 && it.readTimeout == 120_000 })
+        server.requests.forEach { request ->
+            assertEquals(30_000, request.connectTimeout)
+            assertEquals(if (server.range(request) == null) 120_000 else 20_000, request.readTimeout)
+        }
         server.assertClosed()
     }
 
@@ -374,12 +393,63 @@ class ParallelDownloadTest {
             .download(RemoteAsset("a", "https://example.com/data", body.size.toLong(), digest()), target())
         assertArrayEquals(body, file.readBytes())
         val chunks = server.requests.mapNotNull { server.range(it) }.filter { it.first != it.last }
-        assertEquals(3, chunks.count { it.first == 0L })
+        assertEquals(listOf(0L, 65_536L, 131_072L), chunks.filter { it.last == ParallelDownload.CHUNK_BYTES - 1 }.map { it.first })
+        assertEquals(listOf(3_000L, 3_000L), server.waits)
         assertTrue(chunks.filter { it.first != 0L }.groupingBy { it }.eachCount().values.all { it == 1 })
         assertTrue(events.zipWithNext().all { (a, b) -> a <= b })
         assertTrue(events.all { it <= body.size })
         assertEquals(body.size.toLong(), events.last())
         server.assertClosed()
+    }
+
+    @Test fun interruptedBlockResumesOnlyTheMissingTailWhenOtherWorkersReach98Percent() {
+        val block = ParallelDownload.CHUNK_BYTES
+        val data = body.copyOf((2 * block).toInt())
+        val missing = 256L * 1024
+        val server = Fixture(data, "tail-timeout")
+        val messages = CopyOnWriteArrayList<String>()
+        val events = CopyOnWriteArrayList<Long>()
+        val reachedTail = CountDownLatch(1)
+        val client = GitHubCloudClient(onProgress = { messages += it }, onDownloadProgress = { bytes, _ ->
+            events += bytes
+            if (bytes == data.size - missing) reachedTail.countDown()
+        }).apply {
+            connectionFactory = server::open
+            resumeDirectory = temporary.newFolder()
+            downloadRetryWait = { milliseconds, active ->
+                server.waits += milliseconds
+                active()
+                server.retryStarted.countDown()
+                assertTrue(reachedTail.await(10, TimeUnit.SECONDS))
+                assertEquals(98L, events.last() * 100 / data.size)
+                active()
+            }
+        }
+        val expected = CloudChecks.hex(MessageDigest.getInstance("SHA-256").digest(data))
+        val file = client.download(RemoteAsset("data", "https://example.com/data", data.size.toLong(), expected), target())
+        assertArrayEquals(data, file.readBytes())
+        assertEquals(listOf(3_000L), server.waits)
+        val ranges = server.requests.mapNotNull { server.range(it) }.drop(1)
+        assertEquals(3, ranges.size)
+        assertEquals((block - missing)..(block - 1), ranges.last())
+        assertEquals(1, server.requests.count { server.range(it) == null })
+        assertTrue(messages.any { "已下载 8 MiB" in it && "3秒后重试该分块" in it })
+        assertTrue(messages.any { it == "正在重试中断的分块" })
+        assertEquals("下载完成", messages.last())
+        assertTrue(events.zipWithNext().all { (a, b) -> a <= b })
+        assertEquals(data.size.toLong(), events.last())
+        server.assertClosed()
+    }
+
+    @Test fun partialBlockRetryStillRejectsChangedVersionBeforeWritingTheSuffix() {
+        val server = Fixture(body, "resume-changed")
+        val file = target()
+        val client = server.client().apply { downloadWorkers = 1 }
+        val error = assertThrows(CloudException::class.java) { client.downloadUrl("https://example.com/data", file) }
+        assertTrue(error.message.orEmpty().contains("资源在传输时变化"))
+        assertEquals(65_536L..(ParallelDownload.CHUNK_BYTES - 1), server.range(server.requests.last()))
+        assertEquals(1, server.waits.size)
+        assertUnpublished(file, server)
     }
 
     @Test fun singleStreamRetriesStartFromZeroAndPublishOnlyTheCompleteResponse() {
@@ -554,12 +624,14 @@ class ParallelDownloadTest {
     }
 
     @Test fun shortOrInterruptedRangesRetryThreeTimesThenUseOneFreshSingleStream() {
-        for (mode in listOf("short", "io")) {
+        for (mode in listOf("short", "io", "zero")) {
             val server = Fixture(body, mode)
             val result = server.client().apply { downloadWorkers = 1 }
                 .download(RemoteAsset("a", "https://example.com/data", body.size.toLong(), digest()), target())
             assertArrayEquals(body, result.readBytes())
-            assertEquals(4, server.requests.mapNotNull { server.range(it) }.count { it.first == 0L && it.last > 0L })
+            val end = ParallelDownload.CHUNK_BYTES - 1
+            val retryStart = if (mode == "short") end else 0L
+            assertEquals(listOf(0L..0L, 0L..end) + List(3) { retryStart..end }, server.requests.mapNotNull { server.range(it) })
             assertEquals(2, server.requests.count { it.requested.get() && server.range(it) == null })
             assertEquals(List(4) { 3_000L }, server.waits)
             server.assertClosed()

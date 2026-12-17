@@ -23,6 +23,8 @@ internal object ParallelDownload {
     internal const val DEFAULT_WORKERS = 8
     internal const val CHUNK_BYTES = 8L * 1024 * 1024
     internal const val MIN_TRANSFER_BYTES = 4L * 1024 * 1024
+    // Only resumable ranges use this shorter per-read idle limit. Slow, active transfers can continue.
+    private const val RANGE_IDLE_TIMEOUT_MS = 20_000
     private const val MAX_REDIRECTS = 5
     private val contentRange = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)", RegexOption.IGNORE_CASE)
 
@@ -71,6 +73,7 @@ internal object ParallelDownload {
                 try {
                     connections.add(connection)
                     checkActive()
+                    connection.readTimeout = RANGE_IDLE_TIMEOUT_MS
                     connection.setRequestProperty("Range", "bytes=$start-$end")
                     if (etag != null) connection.setRequestProperty("If-Range", etag)
                     val status = DownloadRetry.network { connection.responseCode }
@@ -163,23 +166,31 @@ internal object ParallelDownload {
                         val index = claimBlock() ?: break
                         val start = index * CHUNK_BYTES
                         val end = minOf(start + CHUNK_BYTES, size) - 1
+                        val length = end - start + 1
+                        // One worker owns this block. Retain its written prefix and digest across network retries
+                        // only within this transfer. Only a complete, synced block becomes a checkpoint.
+                        var received = 0L
+                        val digest = MessageDigest.getInstance("SHA-256")
                         DownloadRetry.run(::checkActive, onRetry, wait = retryWait, onRetryCountdown = onRetryCountdown) {
-                            val connection = open(start, end)
+                            if (received == length) {
+                                // EOF/close failed after the last byte. Revalidate the block, never send an empty range.
+                                received = 0L
+                                digest.reset()
+                            }
+                            val resumeAt = start + received
+                            val connection = open(resumeAt, end)
                             try {
-                                validate(connection, start, end)
+                                validate(connection, resumeAt, end)
                                 RandomAccessFile(destination, "rw").use { output ->
-                                    output.seek(start)
+                                    output.seek(resumeAt)
                                     val input = DownloadRetry.network { connection.inputStream.buffered() }
-                                    val digest = MessageDigest.getInstance("SHA-256")
                                     DownloadRetry.useInput(input) {
                                         val buffer = ByteArray(64 * 1024)
-                                        var received = 0L
-                                        val length = end - start + 1
                                         while (true) {
                                             checkActive()
                                             val count = DownloadRetry.network { input.read(buffer) }
                                             if (count < 0) break
-                                            if (count == 0) continue
+                                            if (count == 0) throw DownloadRetry.NetworkFailure("分段下载未读到数据")
                                             if (count.toLong() > length - received) throw CloudException("分段下载超出请求范围，已拒绝保存")
                                             output.write(buffer, 0, count)
                                             digest.update(buffer, 0, count)

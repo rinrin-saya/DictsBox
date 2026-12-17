@@ -579,22 +579,33 @@ class GitHubCloudClient(
     private class DownloadMessages(private val emit: (String) -> Unit) {
         private val waiting = linkedMapOf<Thread, String>()
         private var regularMessage = "下载中"
+        private var downloaded: String? = null
         private var displayed: String? = null
 
         @Synchronized fun progress(message: String) {
             regularMessage = message
+            downloaded = null
+            publish()
+        }
+
+        @Synchronized fun bytes(count: Long) {
+            downloaded = "已下载 ${count / (1024 * 1024)} MiB"
             publish()
         }
 
         @Synchronized fun countdown(message: String?, resumed: String? = null) {
             val worker = Thread.currentThread()
             if (message != null) waiting[worker] = message
-            else if (waiting.remove(worker) != null && resumed != null) regularMessage = resumed
+            else if (waiting.remove(worker) != null && resumed != null) {
+                regularMessage = resumed
+                downloaded = null
+            }
             publish()
         }
 
         private fun publish() {
-            val message = waiting.values.firstOrNull() ?: regularMessage
+            // Healthy workers keep making progress while another range waits for its retry.
+            val message = listOfNotNull(downloaded, waiting.values.firstOrNull()).joinToString(" · ").ifEmpty { regularMessage }
             if (displayed == message) return
             displayed = message
             emit(message)
@@ -679,7 +690,7 @@ class GitHubCloudClient(
                                 val report: (Long) -> Unit = { bytes ->
                                     onDownloadProgress(bytes, progressSize)
                                     if (bytes >= nextProgress) {
-                                        messages.progress("已下载 ${bytes / (1024 * 1024)} MiB")
+                                        messages.bytes(bytes)
                                         nextProgress = bytes + 1024 * 1024
                                     }
                                 }
@@ -689,7 +700,8 @@ class GitHubCloudClient(
                                     onSupported = { workers -> connection.disconnect(); messages.progress(if (workers == 0) "校验已恢复的完整下载" else "动态分段下载（${workers}线程，8MiB分块）") },
                                     onBytes = report, requestedWorkers = downloadWorkers, checkpoint = checkpoint,
                                     retryWait = downloadRetryWait, onRetryCountdown = { attempt, seconds ->
-                                        messages.countdown(seconds?.let { "分块网络中断，${it}秒后重试 $attempt/${DownloadRetry.MAX_RETRIES}" })
+                                        messages.countdown(seconds?.let { "分块中断，${it}秒后重试该分块 $attempt/${DownloadRetry.MAX_RETRIES}" },
+                                            resumed = "正在重试中断的分块")
                                     }) }
                                 catch (_: DownloadRetry.Exhausted) { throw SingleStreamFallback() }
                                 if (!parallel) {
@@ -709,7 +721,10 @@ class GitHubCloudClient(
                                             checkCancelled()
                                             val read = if (parallel) input.read(buffer) else DownloadRetry.network { input.read(buffer) }
                                             if (read < 0) break
-                                            if (read == 0) continue
+                                            if (read == 0) {
+                                                if (parallel) throw IOException("读取已下载文件时未返回数据")
+                                                throw DownloadRetry.NetworkFailure("下载未读到数据")
+                                            }
                                             if (read.toLong() > CloudChecks.MAX_DOWNLOAD_BYTES - total) throw CloudException("下载实际大小超过512MiB")
                                             total += read
                                             if ((length >= 0 && total > length) || (expectedSize > 0 && total > expectedSize)) {

@@ -5,6 +5,8 @@ import org.json.JSONObject
 
 /** Xiaomi Focus V3 wire format; shared by all three delivery modes. */
 internal object HyperIslandPayload {
+    fun compactPercent(percent: Int): String = "$percent%"
+
     fun buildCustom(snapshot: TaskNotification): String {
         val param = JSONObject(build(snapshot, emptyList())).getJSONObject("param_v2")
         param.remove("coverInfo")
@@ -18,7 +20,7 @@ internal object HyperIslandPayload {
 
     fun build(snapshot: TaskNotification, actionTitles: List<String>): String {
         val percent = snapshot.progress?.percent?.coerceIn(0, 100)
-        val short = if (snapshot.paused) "已暂停" else percent?.let { "$it%" } ?: "处理中"
+        val short = if (snapshot.paused) "已暂停" else percent?.let(::compactPercent) ?: "处理中"
         val pic = JSONObject().put("type", 1).put("pic", "miui.focus.pic_logo")
         val left = JSONObject().put("type", 1).put("picInfo", pic)
             .put("textInfo", JSONObject().put("title", snapshot.title.take(40)).put("showHighlightColor", false))
@@ -28,8 +30,9 @@ internal object HyperIslandPayload {
             big.put("progressTextInfo", JSONObject()
                 .put("progressInfo", JSONObject().put("progress", percent ?: 0)
                     .put("colorReach", "#3482FF").put("colorUnReach", "#40516C").put("isCCW", true))
-                .put("textInfo", JSONObject().put("title", percent?.toString().orEmpty())
-                    .put("showHighlightColor", false)))
+                // Keep the number and % in one native label so SystemUI lays them out together.
+                .put("textInfo", JSONObject().put("title", percent?.let(::compactPercent).orEmpty())
+                    .put("narrowFont", percent != null).put("showHighlightColor", false)))
         }
         val island = JSONObject().put("islandProperty", 1).put("islandPriority", 2)
             .put("dismissIsland", false).put("needCloseAnimation", true)

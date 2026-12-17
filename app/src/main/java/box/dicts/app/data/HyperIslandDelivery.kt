@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Icon
@@ -158,7 +159,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         return "$number ${units[unit]}"
     }
 
-    // Compact artwork fills the picture slot with slightly smaller digits.
+    // Keep the compact picture resource consistent with the native percentage label.
     @Synchronized private fun progressRing(percent: Int, compact: Boolean = false): Icon {
         ringArtwork[compact]?.takeIf { it.first == percent }?.let { return it.second }
         val bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888)
@@ -176,12 +177,27 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         if (percent != 0) canvas.drawArc(bounds, -90f, if (percent < 0) 90f else percent * 3.6f, false, paint)
         paint.style = Paint.Style.FILL
         paint.color = Color.WHITE
-        paint.textAlign = Paint.Align.CENTER
-        paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        paint.textSize = if (compact) { if (percent == 100) 80f else 96f }
-            else if (percent == 100) 72f else 84f
-        val baseline = 96f - (paint.ascent() + paint.descent()) / 2f
-        if (percent >= 0) canvas.drawText(percent.toString(), 96f, baseline, paint)
+        if (compact) {
+            val text = HyperIslandPayload.compactPercent(percent)
+            paint.typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            paint.textSize = 84f
+            val ink = Rect()
+            paint.getTextBounds(text, 0, text.length, ink)
+            // Fit the entire ink rectangle inside the ring, including the corners of 100%.
+            val diameter = bounds.width() - paint.strokeWidth - 8f
+            val diagonal = Math.hypot(ink.width().toDouble(), ink.height().toDouble()).toFloat()
+            if (diagonal > diameter) {
+                paint.textSize *= diameter / diagonal
+                paint.getTextBounds(text, 0, text.length, ink)
+            }
+            canvas.drawText(text, bounds.centerX() - ink.exactCenterX(), bounds.centerY() - ink.exactCenterY(), paint)
+        } else if (percent >= 0) {
+            paint.textAlign = Paint.Align.CENTER
+            paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            paint.textSize = if (percent == 100) 72f else 84f
+            val baseline = 96f - (paint.ascent() + paint.descent()) / 2f
+            canvas.drawText(percent.toString(), 96f, baseline, paint)
+        }
         return Icon.createWithBitmap(bitmap).also { ringArtwork[compact] = percent to it }
     }
 
