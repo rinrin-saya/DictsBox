@@ -132,18 +132,18 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             }
         }
 
-    // Compact artwork fills the available picture slot and uses larger digits.
+    // Compact artwork fills the picture slot with slightly smaller digits.
     @Synchronized private fun progressRing(percent: Int, compact: Boolean = false): Icon {
         ringArtwork[compact]?.takeIf { it.first == percent }?.let { return it.second }
         val bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = if (compact) 22f else 12f
+            strokeWidth = if (compact) 26f else 12f
             strokeCap = Paint.Cap.ROUND
             color = Color.rgb(64, 81, 108)
         }
-        val inset = if (compact) 11f else 10f
+        val inset = if (compact) 13f else 10f
         val bounds = RectF(inset, inset, 192f - inset, 192f - inset)
         canvas.drawOval(bounds, paint)
         paint.color = Color.rgb(52, 130, 255)
@@ -152,7 +152,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         paint.color = Color.WHITE
         paint.textAlign = Paint.Align.CENTER
         paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        paint.textSize = if (compact) { if (percent == 100) 88f else 108f }
+        paint.textSize = if (compact) { if (percent == 100) 80f else 96f }
             else if (percent == 100) 72f else 84f
         val baseline = 96f - (paint.ascent() + paint.descent()) / 2f
         canvas.drawText(percent.toString(), 96f, baseline, paint)
