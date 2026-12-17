@@ -79,6 +79,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     private val autoSave = ConfigurationAutosaver(::persistConfiguration, { error ->
         _state.update { it.copy(error = error.message ?: "自动保存失败") }
     })
+    private var confirmationLease: java.io.Closeable? = null
     private var uploadProfile: CloudProfile? = null
     private var job: Job? = null
     @Volatile private var worker: Job? = null
@@ -209,6 +210,15 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                     withContext(Dispatchers.IO) { pruneStages() }
                     worker = null
                     _state.update { it.copy(busy = false, uploading = false, cancellable = true, backups = backups.listFiles()?.count { file -> File(file, "READY").isFile && File(file, "restore.json").isFile } ?: 0) }
+                    withContext(Dispatchers.Main.immediate) {
+                        val preview = _state.value.upload
+                        if (upload && preview != null && confirmationLease == null && !cleared) {
+                            confirmationLease = backgroundWork.beginUploadConfirmation("确认上传",
+                                if (preview.conflicts.isNotEmpty()) "覆盖" else "上传",
+                                onCancel = { if (!_state.value.busy && _state.value.upload === preview) dismissUpload() },
+                                onConfirm = { if (!_state.value.busy && _state.value.upload === preview) confirmUpload(preview.conflicts.isNotEmpty()) })
+                        }
+                    }
                 }
             }
             }
@@ -247,6 +257,8 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     }
 
     override fun onCleared() {
+        confirmationLease?.close()
+        confirmationLease = null
         cleared = true
         job?.cancel()
         autoSave.close()
@@ -373,12 +385,15 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     }
 
     fun dismissUpload() {
+        confirmationLease?.close()
+        confirmationLease = null
         uploadClient = null; uploadSources = null; uploadProfile = null
         _state.update { it.copy(upload = null) }
     }
 
     /** The Upload button performs its scan internally; no separate preview action is exposed. */
-    fun prepareUpload() = launchOperation("检查上传文件", upload = true) {
+    fun prepareUpload() = launchOperation("检查上传文件", upload = true) { report ->
+        report(WorkProgress("枚举上传文件"))
         dismissUpload()
         val profile = _state.value.profile
         profile.commitIdentity() // Validate restored metadata before reading files or contacting GitHub.
@@ -387,11 +402,16 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         val sources = uploadStore.uploadSources(Uri.parse(profile.sourceTree), blacklist)
         val connection = client()
         val last = profile.lastCommit.takeIf { profile.lastTarget == profile.targetKey() && it.isNotEmpty() }
+        connection.onCheckProgress = { completed, total ->
+            report(WorkProgress("检查文件 · $completed/$total", if (total > 0) (completed * 100L / total).toInt() else null))
+        }
         val preview = connection.previewUploadSources(profile.location(), sources, last)
         if (preview.remoteAhead.isNotEmpty()) throw CloudException("远端已有更新，请先下载对齐：\n" + preview.remoteAhead.take(10).joinToString("\n"))
         if (!preview.hasChanges) { notice("没有需要上传的更改"); return@launchOperation }
         uploadSources = sources; uploadClient = connection; uploadProfile = profile
-        _state.update { it.copy(upload = preview) }
+        withContext(Dispatchers.Main.immediate) {
+            _state.update { it.copy(upload = preview) }
+        }
     }
 
     fun confirmUpload(allowConflicts: Boolean) = launchOperation("上传中", upload = true) { report ->
@@ -406,6 +426,9 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         dismissUpload() // Consume the plan even when a later verification/write fails.
         // The client outlives the preview job. Bind progress to the confirmation lease only.
         report(WorkProgress("核对文件"))
+        connection.onCheckProgress = { completed, total ->
+            report(WorkProgress("核对文件 · $completed/$total", if (total > 0) (completed * 100L / total).toInt() else null))
+        }
         connection.onUploadProgress = { completed, total ->
             _state.update { it.copy(uploadedFiles = completed, uploadTotalFiles = total) }
             report(WorkProgress.upload(completed, total))

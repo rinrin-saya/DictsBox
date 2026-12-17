@@ -25,6 +25,9 @@ fun interface BackgroundWork {
         onCancel: (() -> Unit)?, onPause: (() -> Unit)?, onResume: (() -> Unit)?, secondaryAction: String?,
     ): Closeable = begin(label, onStop, onCancel, onPause, onResume, secondaryAction)
 
+    fun beginUploadConfirmation(label: String, confirmTitle: String, onCancel: () -> Unit, onConfirm: () -> Unit): Closeable =
+        beginCategorized(TaskCategory.UPLOAD, label, onCancel, onCancel, null, onConfirm, null)
+
     /** Synchronize an app-initiated resume without invoking the notification callback again. */
     fun clearPaused(label: String): Boolean = false
 
@@ -32,7 +35,7 @@ fun interface BackgroundWork {
 }
 
 /** A percentage describes the current stage only. Never put paths or remote names here. */
-internal data class WorkProgress(val stage: String, val percent: Int? = null) {
+internal data class WorkProgress(val stage: String, val percent: Int? = null, val confirmationTitle: String? = null) {
     companion object {
         fun upload(completed: Int, total: Int): WorkProgress = when {
             total <= 0 -> WorkProgress("核对文件")
@@ -66,6 +69,7 @@ internal data class TaskNotification(
     val paused: Boolean = false,
     val secondaryAction: String? = null,
     val category: TaskCategory = TaskCategory.DICTIONARY,
+    val confirmationTitle: String? = null,
 )
 
 internal fun CoroutineScope.launchWithBackgroundWork(
@@ -173,6 +177,7 @@ internal class BackgroundTaskRegistry {
             paused = entry.paused,
             secondaryAction = entry.secondaryAction,
             category = entry.category,
+            confirmationTitle = progress?.confirmationTitle,
         )
     }
     fun cancel(id: Long) {
@@ -199,6 +204,15 @@ internal class BackgroundTaskRegistry {
             entry.paused = false
             return true
         }
+    }
+    fun confirm(id: Long) {
+        val callback = synchronized(this) {
+            val entry = entries[id] ?: return
+            if (stopping || entry.cancelling || entry.progress?.confirmationTitle == null) return
+            entry.cancelling = true
+            entry.onResume
+        }
+        callback?.invoke()
     }
     fun resume(id: Long) {
         val callback = synchronized(this) {

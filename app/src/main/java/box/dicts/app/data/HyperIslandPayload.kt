@@ -17,11 +17,15 @@ internal object HyperIslandPayload {
         val short = if (snapshot.paused) "已暂停" else percent?.let { "$it%" } ?: "处理中"
         val pic = JSONObject().put("type", 1).put("pic", "miui.focus.pic_logo")
         val left = JSONObject().put("type", 1).put("picInfo", pic)
-            .put("textInfo", JSONObject().put("title", snapshot.title.take(40)))
+            .put("textInfo", JSONObject().put("title", snapshot.title.take(40)).put("showHighlightColor", false))
         val big = JSONObject().put("imageTextInfoLeft", left)
-        if (percent != null) {
-            big.put("picInfo", JSONObject().put("type", 1).put("pic", "miui.focus.pic_progress")
-                .put("contentDescription", percent.toString()))
+        if (percent != null || snapshot.category == TaskCategory.UPLOAD) {
+            // Native text participates in SystemUI's status-bar contrast updates, unlike bitmap digits.
+            big.put("progressTextInfo", JSONObject()
+                .put("progressInfo", JSONObject().put("progress", percent ?: 0)
+                    .put("colorReach", "#3482FF").put("colorUnReach", "#40516C").put("isCCW", true))
+                .put("textInfo", JSONObject().put("title", percent?.toString().orEmpty())
+                    .put("showHighlightColor", false)))
         }
         val island = JSONObject().put("islandProperty", 1).put("islandPriority", 2)
             .put("dismissIsland", false).put("needCloseAnimation", true)
@@ -32,7 +36,7 @@ internal object HyperIslandPayload {
             .take(2).forEach { (index, title) ->
             val action = JSONObject().put("type", 2).put("actionTitle", title)
                 .put("action", "miui.focus.action_$index").put("clickWithCollapse", false)
-            if (title == "暂停" || title == "继续" || snapshot.category == TaskCategory.DICTIONARY) {
+            if (title == "暂停" || title == "继续" || title == "上传" || title == "覆盖" || snapshot.category == TaskCategory.DICTIONARY) {
                 action.put("actionBgColor", "#3482FF").put("actionBgColorDark", "#3482FF")
                     .put("actionBgPressColor", "#2868CC").put("actionBgPressColorDark", "#2868CC")
                     .put("actionTitleColor", "#FFFFFF").put("actionTitleColorDark", "#FFFFFF")

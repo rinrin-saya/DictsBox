@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 private const val ACTION_CANCEL_TASK = "box.dicts.app.action.CANCEL_BACKGROUND_TASK"
 private const val ACTION_PAUSE_TASK = "box.dicts.app.action.PAUSE_BACKGROUND_TASK"
+private const val ACTION_CONFIRM_UPLOAD = "box.dicts.app.action.CONFIRM_UPLOAD"
 private const val ACTION_RESUME_TASK = "box.dicts.app.action.RESUME_BACKGROUND_TASK"
 private const val EXTRA_TASK_ID = "box.dicts.app.extra.BACKGROUND_TASK_ID"
 private const val EXTRA_TASK_OWNER = "box.dicts.app.extra.BACKGROUND_TASK_OWNER"
@@ -97,11 +98,17 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
             }
         }
     }
+    override fun beginUploadConfirmation(label: String, confirmTitle: String, onCancel: () -> Unit, onConfirm: () -> Unit): ProgressLease =
+        beginCategorized(TaskCategory.UPLOAD, label, onCancel, onCancel, null, onConfirm, null).also {
+            it.update(WorkProgress("等待确认上传", confirmationTitle = confirmTitle))
+        }
+
     fun snapshot() = registry.snapshot()
     fun snapshots() = registry.snapshots()
     fun labels(): List<String> = registry.labels()
     fun handleNotificationAction(action: String?, id: Long) {
         when (action) {
+            ACTION_CONFIRM_UPLOAD -> registry.confirm(id)
             ACTION_CANCEL_TASK -> registry.cancel(id)
             ACTION_PAUSE_TASK -> registry.pause(id)
             ACTION_RESUME_TASK -> registry.resume(id)
@@ -227,6 +234,8 @@ class ForegroundTaskService : Service() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
         snapshot.taskId?.let { taskId ->
             if (snapshot.supportsCancel) builder.addAction(0, "取消", taskAction(taskId, ACTION_CANCEL_TASK, 1))
+            if (snapshot.confirmationTitle != null) builder.addAction(0, snapshot.confirmationTitle,
+                taskAction(taskId, ACTION_CONFIRM_UPLOAD, 3))
             if (snapshot.category != TaskCategory.DICTIONARY && snapshot.supportsPauseResume) {
                 val action = if (snapshot.paused) ACTION_RESUME_TASK else ACTION_PAUSE_TASK
                 builder.addAction(0, if (snapshot.paused) "继续" else "暂停", taskAction(taskId, action, 2))

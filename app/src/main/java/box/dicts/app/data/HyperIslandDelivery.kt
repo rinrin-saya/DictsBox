@@ -110,10 +110,11 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
                 Regex("""(?:\s*·\s*)?-?\d+(?:\.\d+)?\s*[%％]"""), "").trim())
             notification.contentIntent?.let { setOnClickPendingIntent(R.id.island_content, it) }
             val percent = snapshot.progress?.percent?.coerceIn(0, 100)
-            setViewVisibility(R.id.island_progress, if (percent == null) View.GONE else View.VISIBLE)
-            if (percent != null) {
-                setImageViewIcon(R.id.island_progress, progressRing(percent))
-                setContentDescription(R.id.island_progress, percent.toString())
+            val checking = snapshot.category == TaskCategory.UPLOAD && snapshot.progress != null
+            setViewVisibility(R.id.island_progress, if (percent != null || checking) View.VISIBLE else View.GONE)
+            if (percent != null || checking) {
+                setImageViewIcon(R.id.island_progress, progressRing(percent ?: -1))
+                setContentDescription(R.id.island_progress, percent?.toString() ?: "检查中")
             }
             val actions = notification.actions.orEmpty().filter {
                 snapshot.category != TaskCategory.DICTIONARY || it.title.toString() == "取消"
@@ -147,7 +148,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         val bounds = RectF(inset, inset, 192f - inset, 192f - inset)
         canvas.drawOval(bounds, paint)
         paint.color = Color.rgb(52, 130, 255)
-        if (percent > 0) canvas.drawArc(bounds, -90f, percent * 3.6f, false, paint)
+        if (percent != 0) canvas.drawArc(bounds, -90f, if (percent < 0) 90f else percent * 3.6f, false, paint)
         paint.style = Paint.Style.FILL
         paint.color = Color.WHITE
         paint.textAlign = Paint.Align.CENTER
@@ -155,7 +156,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         paint.textSize = if (compact) { if (percent == 100) 80f else 96f }
             else if (percent == 100) 72f else 84f
         val baseline = 96f - (paint.ascent() + paint.descent()) / 2f
-        canvas.drawText(percent.toString(), 96f, baseline, paint)
+        if (percent >= 0) canvas.drawText(percent.toString(), 96f, baseline, paint)
         return Icon.createWithBitmap(bitmap).also { ringArtwork[compact] = percent to it }
     }
 

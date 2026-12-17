@@ -36,6 +36,7 @@ class GitHubCloudClient(
     internal var resumeNamespace: String = ""
     internal var downloadWorkers: Int = ParallelDownload.DEFAULT_WORKERS
     internal var downloadRetryWait: (Long, () -> Unit) -> Unit = DownloadRetry::pause
+    internal var onCheckProgress: (Int, Int) -> Unit = { _, _ -> }
     internal var onUploadProgress: (Int, Int) -> Unit = { _, _ -> }
     private class SingleStreamFallback : RuntimeException()
     private val accessToken = token.trim()
@@ -340,6 +341,7 @@ class GitHubCloudClient(
         val result = linkedMapOf<String, UploadFingerprint>()
         val folded = hashSetOf<String>()
         var total = 0L
+        onCheckProgress(0, files.size)
         for ((path, source) in files.toSortedMap()) {
             checkCancelled()
             SafePackage.safeRelativePath(path)
@@ -349,6 +351,7 @@ class GitHubCloudClient(
             total += stamp.size
             if (total > CloudChecks.MAX_DOWNLOAD_BYTES) throw CloudException("快照总大小超过512MiB")
             result[path] = stamp
+            onCheckProgress(result.size, files.size)
         }
         checkStructure(result.keys, RemoteSnapshot(null, emptyMap(), emptySet()))
         return result

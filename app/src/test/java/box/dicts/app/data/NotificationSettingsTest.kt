@@ -133,4 +133,19 @@ class NotificationSettingsTest {
             }
         } finally { delivery.close() }
     }
+    @Test fun uploadCheckHasExpandedRingBeforeFileCountIsKnown() {
+        val context = RuntimeEnvironment.getApplication()
+        val delivery = HyperIslandDelivery(context, 19001)
+        try {
+            val notification = android.app.Notification.Builder(context, TaskCategory.UPLOAD.channelId)
+                .setSmallIcon(context.applicationInfo.icon).build()
+            val view = delivery.expandedView(TaskNotification("检查上传文件", "枚举文件",
+                WorkProgress("枚举文件"), category = TaskCategory.UPLOAD), notification)
+                .apply(context, android.widget.FrameLayout(context))
+            val ring = view.findViewById<android.widget.ImageView>(box.dicts.app.R.id.island_progress)
+            assertEquals(android.view.View.VISIBLE, ring.visibility)
+            assertEquals("检查中", ring.contentDescription.toString())
+            assertNotNull(ring.drawable)
+        } finally { delivery.close() }
+    }
 }

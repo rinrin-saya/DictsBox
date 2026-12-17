@@ -14,7 +14,7 @@ class HyperIslandTest {
         assertEquals(3, param.getInt("protocol"))
         assertEquals("已暂停", param.getString("ticker"))
         assertEquals("65", param.getJSONObject("param_island").getJSONObject("bigIslandArea")
-            .getJSONObject("picInfo").getString("contentDescription"))
+            .getJSONObject("progressTextInfo").getJSONObject("textInfo").getString("title"))
         val expanded = param.getJSONObject("coverInfo")
         assertEquals("miui.focus.pic_logo", expanded.getString("picCover"))
         assertFalse(param.has("chatInfo"))
@@ -70,22 +70,33 @@ class HyperIslandTest {
     @Test fun progressIsClamped() {
         val param = JSONObject(HyperIslandPayload.build(TaskNotification("任务", "", WorkProgress("阶段", 200)), emptyList()))
             .getJSONObject("param_v2")
-        val ring = param.getJSONObject("param_island").getJSONObject("bigIslandArea").getJSONObject("picInfo")
-        assertEquals("100", ring.getString("contentDescription"))
+        val ring = param.getJSONObject("param_island").getJSONObject("bigIslandArea").getJSONObject("progressTextInfo")
+        assertEquals(100, ring.getJSONObject("progressInfo").getInt("progress"))
+        assertEquals("100", ring.getJSONObject("textInfo").getString("title"))
     }
 
-    @Test fun compactAndExpandedUseTheSameNumericRingForProgressBoundaries() {
+    @Test fun compactDigitsUseNativeContrastAndRemainNumeric() {
         for (percent in listOf(-1, 0, 15, 65, 100, 200)) {
-            val snapshot = TaskNotification("任务", "处理", WorkProgress("阶段", percent))
-            val param = JSONObject(HyperIslandPayload.build(snapshot, emptyList())).getJSONObject("param_v2")
-            val expanded = param.getJSONObject("picInfo")
-            val compact = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
-            assertFalse(compact.has("imageTextInfoRight"))
-            assertEquals("miui.focus.pic_progress", compact.getJSONObject("picInfo").getString("pic"))
-            assertEquals(compact.getJSONObject("picInfo").getString("pic"), expanded.getString("pic"))
-            assertEquals(expanded.getString("pic"), expanded.getString("picDark"))
-            assertEquals(percent.coerceIn(0, 100).toString(),
-                compact.getJSONObject("picInfo").getString("contentDescription"))
+            val param = JSONObject(HyperIslandPayload.buildCustom(TaskNotification("任务", "", WorkProgress("阶段", percent))))
+            val area = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
+            val ring = area.getJSONObject("progressTextInfo")
+            assertEquals(percent.coerceIn(0, 100), ring.getJSONObject("progressInfo").getInt("progress"))
+            assertEquals(percent.coerceIn(0, 100).toString(), ring.getJSONObject("textInfo").getString("title"))
+            assertFalse(ring.getJSONObject("textInfo").getBoolean("showHighlightColor"))
+            assertFalse(area.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getBoolean("showHighlightColor"))
+        }
+    }
+
+    @Test fun uploadCheckingShowsRingWithoutInventingAPercentage() {
+        val param = JSONObject(HyperIslandPayload.buildCustom(TaskNotification("检查上传文件", "枚举文件",
+            WorkProgress("枚举文件"), category = TaskCategory.UPLOAD)))
+        val ring = param.getJSONObject("param_island").getJSONObject("bigIslandArea").getJSONObject("progressTextInfo")
+        assertEquals("", ring.getJSONObject("textInfo").getString("title"))
+        for (title in listOf("上传", "覆盖")) {
+            val buttons = JSONObject(HyperIslandPayload.build(TaskNotification("确认上传", "", category = TaskCategory.UPLOAD),
+                listOf("取消", title))).getJSONObject("param_v2").getJSONArray("textButton")
+            assertEquals(title, buttons.getJSONObject(1).getString("actionTitle"))
+            assertEquals("#3482FF", buttons.getJSONObject(1).getString("actionBgColor"))
         }
     }
 
