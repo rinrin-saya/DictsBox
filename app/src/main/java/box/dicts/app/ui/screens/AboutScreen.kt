@@ -1,5 +1,6 @@
 package box.dicts.app.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -8,6 +9,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -16,6 +20,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -55,7 +60,10 @@ fun AboutScreen(
     versionCode: Long,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val p = DictTheme.palette
+    val notificationSettings = remember { box.dicts.app.data.HyperIslandSettings.get(context) }
+    var nameTaps by remember { mutableStateOf(0) }
     val backdrop = if (isRuntimeShaderSupported()) rememberLayerBackdrop() else null
     val cardModifier = if (backdrop != null) {
         Modifier
@@ -112,6 +120,18 @@ fun AboutScreen(
                     Spacer(Modifier.height(12.dp))
                     Text(
                         text = "DictsBox",
+                        modifier = Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            nameTaps += 1
+                            if (nameTaps == 5) {
+                                nameTaps = 0
+                                val visible = notificationSettings.toggleNotificationVisibility()
+                                Toast.makeText(context, if (visible) "已显示通知设置" else "已隐藏通知设置",
+                                    Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         fontSize = 35.sp,
                         fontWeight = FontWeight.Bold,
                         color = p.text,

@@ -15,10 +15,15 @@ import android.os.Looper
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import java.util.concurrent.atomic.AtomicBoolean
 import box.dicts.app.DictApplication
 import box.dicts.app.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -50,10 +55,15 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
         onPause: (() -> Unit)?,
         onResume: (() -> Unit)?,
         secondaryAction: String?,
+    ): ProgressLease = beginCategorized(TaskCategory.DICTIONARY, label, onStop, onCancel, onPause, onResume, secondaryAction)
+
+    override fun beginCategorized(
+        category: TaskCategory, label: String, onStop: () -> Unit,
+        onCancel: (() -> Unit)?, onPause: (() -> Unit)?, onResume: (() -> Unit)?, secondaryAction: String?,
     ): ProgressLease {
         check(Looper.myLooper() == Looper.getMainLooper()) { "后台任务必须从主线程启动" }
         val first = registry.labels().isEmpty()
-        val id = registry.add(label, onStop, onCancel, onPause, onResume, secondaryAction)
+        val id = registry.add(label, onStop, onCancel, onPause, onResume, secondaryAction, category)
         try {
             if (first) ContextCompat.startForegroundService(context, Intent(context, ForegroundTaskService::class.java))
             _running.value = true
@@ -88,6 +98,7 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
         }
     }
     fun snapshot() = registry.snapshot()
+    fun snapshots() = registry.snapshots()
     fun labels(): List<String> = registry.labels()
     fun handleNotificationAction(action: String?, id: Long) {
         when (action) {
@@ -111,6 +122,9 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
 class ForegroundTaskService : Service() {
     private val tasks get() = (application as DictApplication).backgroundTasks
     private val notifications get() = requireNotNull(getSystemService(NotificationManager::class.java))
+    private val notificationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val islands = mutableMapOf<TaskCategory, HyperIslandDelivery>()
+    private var foregroundCategory: TaskCategory? = null
     private var started = false
     private var shuttingDown = false
     private var wakeLock: PowerManager.WakeLock? = null
@@ -118,20 +132,17 @@ class ForegroundTaskService : Service() {
     override fun onCreate() {
         super.onCreate()
         tasks.service = this
-        notifications.createNotificationChannel(NotificationChannel(CHANNEL, "词库后台任务", NotificationManager.IMPORTANCE_LOW))
+        notificationScope.launch {
+            HyperIslandSettings.get(this@ForegroundTaskService).style.collect { refresh() }
+        }
+        TaskNotificationChannels.initialize(this)
     }
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         shuttingDown = false
         try {
             // Even already-finished short tasks must satisfy the foreground-start deadline.
-            postNotification { notification ->
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-                } else {
-                    startForeground(NOTIFICATION, notification)
-                }
-            }
+            postNotifications(forceForeground = true)
             started = true
             if (intent?.action != null) {
                 runCatching {
@@ -163,7 +174,7 @@ class ForegroundTaskService : Service() {
             return
         }
         try {
-            postNotification { notifications.notify(NOTIFICATION, it) }
+            postNotifications()
         } catch (error: Exception) {
             // The foreground service is already running. A failed refresh must not abort its work.
             android.util.Log.w("ForegroundTaskService", "无法刷新后台任务通知", error)
@@ -179,29 +190,34 @@ class ForegroundTaskService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
-    private fun postNotification(post: (Notification) -> Unit) {
-        val snapshot = tasks.snapshot()
-        if (snapshot.progress != null && Build.VERSION.SDK_INT >= 36) {
-            try {
-                if (NotificationManagerCompat.from(this).canPostPromotedNotifications()) {
-                    val candidate = notification(snapshot, promote = true)
-                    if (NotificationCompat.hasPromotableCharacteristics(candidate)) {
-                        post(candidate)
-                        return
-                    }
-                }
-            } catch (error: Exception) {
-                android.util.Log.w("ForegroundTaskService", "实时通知不可用，改用普通进度通知", error)
-            }
+    private fun postNotifications(forceForeground: Boolean = false) {
+        val snapshots = tasks.snapshots().ifEmpty { listOf(TaskNotification("词库处理", "任务已结束")) }
+        val active = snapshots.map { it.category }.toSet()
+        val primary = foregroundCategory?.takeIf { it in active } ?: snapshots.first().category
+        for (snapshot in snapshots) {
+            val category = snapshot.category
+            val island = islands.getOrPut(category) { HyperIslandDelivery(this, category.notificationId) }
+            val ordinary = notification(snapshot)
+            val prepared = island.prepare(snapshot, NotificationAppearance.apply(this, snapshot, ordinary))
+            if (category == primary && (forceForeground || foregroundCategory != primary)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(category.notificationId, prepared, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                } else startForeground(category.notificationId, prepared)
+                foregroundCategory = primary
+            } else notifications.notify(category.notificationId, prepared)
+            island.submit(snapshot, ordinary)
         }
-        post(notification(snapshot, promote = false))
+        // Move foreground ownership first, then remove categories whose last lease finished.
+        for (category in islands.keys.toList()) if (category !in active) {
+            islands.remove(category)?.close(removeNotification = true)
+        }
     }
 
-    private fun notification(snapshot: TaskNotification, promote: Boolean): Notification {
+    private fun notification(snapshot: TaskNotification): Notification {
         val returnToApp = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val builder = NotificationCompat.Builder(this, CHANNEL)
+        val builder = NotificationCompat.Builder(this, snapshot.category.channelId)
             .setSmallIcon(applicationInfo.icon)
             .setContentTitle(snapshot.title)
             .setContentText(snapshot.text)
@@ -211,7 +227,7 @@ class ForegroundTaskService : Service() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
         snapshot.taskId?.let { taskId ->
             if (snapshot.supportsCancel) builder.addAction(0, "取消", taskAction(taskId, ACTION_CANCEL_TASK, 1))
-            if (snapshot.supportsPauseResume) {
+            if (snapshot.category != TaskCategory.DICTIONARY && snapshot.supportsPauseResume) {
                 val action = if (snapshot.paused) ACTION_RESUME_TASK else ACTION_PAUSE_TASK
                 builder.addAction(0, if (snapshot.paused) "继续" else "暂停", taskAction(taskId, action, 2))
             }
@@ -228,10 +244,6 @@ class ForegroundTaskService : Service() {
         snapshot.progress?.let { progress ->
             builder.setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .setProgress(100, progress.percent ?: 0, progress.percent == null)
-            if (promote) {
-                builder.setRequestPromotedOngoing(true)
-                    .setShortCriticalText(progress.percent?.let { "$it%" } ?: progress.stage.substringBefore(" · ").take(4))
-            }
         }
         return builder.build()
     }
@@ -244,6 +256,7 @@ class ForegroundTaskService : Service() {
         shuttingDown = true
         started = false
         releaseWakeLock()
+        closeNotifications()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -252,6 +265,8 @@ class ForegroundTaskService : Service() {
         wakeLock = null
     }
     override fun onDestroy() {
+        notificationScope.cancel()
+        closeNotifications()
         if (tasks.service === this) {
             tasks.service = null
             if (!shuttingDown) tasks.stopAll()
@@ -259,8 +274,20 @@ class ForegroundTaskService : Service() {
         releaseWakeLock()
         super.onDestroy()
     }
-    private companion object {
-        const val CHANNEL = "dictionary-background-tasks"
-        const val NOTIFICATION = 1001
+    private fun closeNotifications() {
+        islands.values.forEach { it.close(removeNotification = true) }
+        islands.clear()
+        foregroundCategory = null
+    }
+}
+
+internal object TaskNotificationChannels {
+    fun initialize(context: Context) {
+        val manager = requireNotNull(context.getSystemService(NotificationManager::class.java))
+        TaskCategory.entries.forEach {
+            manager.createNotificationChannel(NotificationChannel(it.channelId, it.title, NotificationManager.IMPORTANCE_LOW))
+        }
+        manager.deleteNotificationChannel("dictionary-background-tasks")
+        manager.deleteNotificationChannel("hyper-island-test")
     }
 }

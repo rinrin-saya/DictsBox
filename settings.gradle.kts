@@ -1,4 +1,8 @@
 pluginManagement {
+    // Revalidate cached artifact lookups before resolving build dependencies on CI.
+    if (providers.environmentVariable("CI").isPresent) {
+        gradle.startParameter.isRefreshDependencies = true
+    }
     repositories {
         google()
         mavenCentral()

@@ -63,8 +63,13 @@ android {
         }
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+
     buildFeatures {
         compose = true
+        aidl = true
     }
 
     // Release signing: use the release keystore when its path is provided (CI),
@@ -114,6 +119,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     implementation("androidx.datastore:datastore-preferences:1.3.0")
     implementation("androidx.graphics:graphics-path:1.1.0")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.1")
     // Legacy engine is an Android test oracle only; production has no QuickJS runtime.
     androidTestImplementation(group = "", name = "quickjs-android-0.9.2-16kb", ext = "aar")
 
