@@ -34,8 +34,15 @@ fun interface BackgroundWork {
     companion object { val None = BackgroundWork { _, _ -> Closeable { } } }
 }
 
+internal data class DownloadTransfer(val downloadedBytes: Long, val totalBytes: Long?, val bytesPerSecond: Long?)
+
 /** A percentage describes the current stage only. Never put paths or remote names here. */
-internal data class WorkProgress(val stage: String, val percent: Int? = null, val confirmationTitle: String? = null) {
+internal data class WorkProgress(
+    val stage: String,
+    val percent: Int? = null,
+    val confirmationTitle: String? = null,
+    val download: DownloadTransfer? = null,
+) {
     companion object {
         fun upload(completed: Int, total: Int): WorkProgress = when {
             total <= 0 -> WorkProgress("核对文件")

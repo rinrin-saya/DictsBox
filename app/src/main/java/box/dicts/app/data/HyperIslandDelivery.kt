@@ -112,8 +112,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     internal fun expandedView(snapshot: TaskNotification, notification: Notification): RemoteViews =
         RemoteViews(context.packageName, R.layout.notification_island_expanded).apply {
             setTextViewText(R.id.island_title, snapshot.title)
-            setTextViewText(R.id.island_description, snapshot.text.replace(
-                Regex("""(?:\s*·\s*)?-?\d+(?:\.\d+)?\s*[%％]"""), "").trim())
+            setTextViewText(R.id.island_description, expandedDescription(snapshot))
             notification.contentIntent?.let { setOnClickPendingIntent(R.id.island_content, it) }
             val percent = snapshot.progress?.percent?.coerceIn(0, 100)
             val checking = snapshot.category == TaskCategory.UPLOAD && snapshot.progress != null
@@ -138,6 +137,26 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
                 }
             }
         }
+
+    private fun expandedDescription(snapshot: TaskNotification): String {
+        val transfer = snapshot.progress?.download
+        if (snapshot.category != TaskCategory.DOWNLOAD || transfer == null || snapshot.paused) {
+            return snapshot.text.replace(
+                Regex("""(?:\s*·\s*)?-?\d+(?:\.\d+)?\s*[%％]"""), "").trim()
+        }
+        val total = transfer.totalBytes?.let(::islandSize) ?: "总大小未知"
+        val speed = transfer.bytesPerSecond?.let { "${islandSize(it)}/s" } ?: "—"
+        return "${islandSize(transfer.downloadedBytes)}/$total｜$speed"
+    }
+
+    private fun islandSize(bytes: Long): String {
+        val units = arrayOf("B", "KiB", "MiB", "GiB")
+        var value = bytes.toDouble()
+        var unit = 0
+        while (value >= 1024 && unit < units.lastIndex) { value /= 1024; unit++ }
+        val number = String.format(java.util.Locale.ROOT, "%.2f", value).trimEnd('0').trimEnd('.')
+        return "$number ${units[unit]}"
+    }
 
     // Compact artwork fills the picture slot with slightly smaller digits.
     @Synchronized private fun progressRing(percent: Int, compact: Boolean = false): Icon {

@@ -133,6 +133,40 @@ class NotificationSettingsTest {
             }
         } finally { delivery.close() }
     }
+
+    @Test fun expandedDownloadShowsSizesAndRateWhileOrdinaryTextKeepsTheStage() {
+        val context = RuntimeEnvironment.getApplication()
+        val delivery = HyperIslandDelivery(context, 19004)
+        try {
+            val notification = android.app.Notification.Builder(context, TaskCategory.DOWNLOAD.channelId)
+                .setSmallIcon(context.applicationInfo.icon).build()
+            val registry = BackgroundTaskRegistry()
+            val id = registry.add("下载中", {}, null, {}, {}, null, TaskCategory.DOWNLOAD)
+            fun description(snapshot: TaskNotification): String {
+                val view = delivery.expandedView(snapshot, notification).apply(context, android.widget.FrameLayout(context))
+                return view.findViewById<android.widget.TextView>(box.dicts.app.R.id.island_description).text.toString()
+            }
+            val transfer = DownloadTransfer(1_572_864, 4_194_304, 524_288)
+            val progress = WorkProgress("下载中 · 任务 1/2", 37, download = transfer)
+            registry.update(id, progress)
+            val snapshot = registry.snapshot()
+            assertEquals("下载中 · 任务 1/2 · 37%", snapshot.text)
+            assertEquals("1.5 MiB/4 MiB｜512 KiB/s", description(snapshot))
+            assertEquals("下载中 · 任务 1/2", description(snapshot.copy(category = TaskCategory.UPLOAD)))
+            assertTrue(registry.update(id, progress.copy(download = transfer.copy(downloadedBytes = 1_589_248))))
+            assertEquals("1.52 MiB/4 MiB｜512 KiB/s", description(registry.snapshot()))
+            registry.pause(id)
+            assertEquals("下载中 · 任务 1/2 · 已暂停", description(registry.snapshot()))
+            registry.resume(id)
+            registry.update(id, WorkProgress("下载中", download = DownloadTransfer(0, null, null)))
+            assertEquals("0 B/总大小未知｜—", description(registry.snapshot()))
+            registry.update(id, WorkProgress("下载中", download = DownloadTransfer(512, null, 256)))
+            assertEquals("512 B/总大小未知｜256 B/s", description(registry.snapshot()))
+            registry.update(id, WorkProgress("解压中 · 任务 1/2"))
+            assertEquals("解压中 · 任务 1/2", description(registry.snapshot()))
+        } finally { delivery.close() }
+    }
+
     @Test fun islandDismissalWaitsForExitAndCannotRemoveANewerCategoryOwner() {
         val context = RuntimeEnvironment.getApplication()
         val manager = context.getSystemService(android.app.NotificationManager::class.java)

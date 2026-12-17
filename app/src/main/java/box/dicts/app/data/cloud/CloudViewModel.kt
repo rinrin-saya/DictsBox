@@ -3,9 +3,11 @@ package box.dicts.app.data.cloud
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import box.dicts.app.data.BackgroundWork
+import box.dicts.app.data.DownloadTransfer
 import box.dicts.app.data.ReportProgress
 import box.dicts.app.data.WorkProgress
 import box.dicts.app.data.TASK_ACTION_UPLOAD_OPTIONS
@@ -556,14 +558,17 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         report: ReportProgress): Boolean {
         var offset = 0L
         var repositoryTotal: Long? = null
+        val speed = DownloadSpeedMeter()
         val connection = GitHubCloudClient(configuration.current().downloadToken.orEmpty(), { message ->
             status(message)
             taskProgress(task.id) { it.copy(message = message) }
         }, ::check, { bytes, total ->
+            val transfer = DownloadTransfer(offset + bytes, repositoryTotal ?: total,
+                speed.sample(bytes, SystemClock.elapsedRealtime()))
             taskProgress(task.id) { it.copy(phase = DownloadPhase.DOWNLOADING,
-                downloadedBytes = offset + bytes, totalBytes = repositoryTotal ?: total) }
+                downloadedBytes = transfer.downloadedBytes, totalBytes = transfer.totalBytes) }
             val fraction = _state.value.downloadProgress[task.id]?.indicatorProgress
-            report(WorkProgress("下载中", fraction?.let { (it * 100).toInt() }))
+            report(WorkProgress("下载中", fraction?.let { (it * 100).toInt() }, download = transfer))
         }).apply {
             resumeDirectory = downloadResumes
             resumeNamespace = task.id
