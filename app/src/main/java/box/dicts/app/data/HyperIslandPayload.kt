@@ -46,7 +46,7 @@ internal object HyperIslandPayload {
                     .put("colorReach", "#3482FF").put("colorUnReach", "#40516C").put("isCCW", true))
                 // Keep the number and % in one native label so SystemUI lays them out together.
                 .put("textInfo", JSONObject().put("title", percent?.let(::compactPercent).orEmpty())
-                    .put("narrowFont", percent != null).put("showHighlightColor", false)))
+                    .put("narrowFont", false).put("showHighlightColor", false)))
         }
         val island = JSONObject().put("islandProperty", 1).put("islandPriority", 2)
             .put("dismissIsland", false).put("needCloseAnimation", true)

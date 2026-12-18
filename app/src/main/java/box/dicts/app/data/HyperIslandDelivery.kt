@@ -204,7 +204,8 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         paint.color = Color.WHITE
         if (showPercent) {
             val text = HyperIslandPayload.compactPercent(percent)
-            paint.typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            // Match the expanded title TextView: default sans-serif, bold.
+            paint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
             paint.textSize = 84f
             val ink = Rect()
             paint.getTextBounds(text, 0, text.length, ink)
