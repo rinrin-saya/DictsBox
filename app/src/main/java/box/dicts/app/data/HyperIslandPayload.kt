@@ -25,7 +25,8 @@ internal object HyperIslandPayload {
         }
         val pic = JSONObject().put("type", 1).put("pic", "miui.focus.pic_logo")
         val textInfo = JSONObject().put("title", snapshot.title.take(40)).put("narrowFont", false).put("showHighlightColor", false)
-        if (confirmation && snapshot.text.isNotBlank()) textInfo.put("content", snapshot.text.take(100))
+        // Keep the supporting description in the native left text component; the progress ring occupies the separate B area.
+        if (snapshot.text.isNotBlank()) textInfo.put("content", snapshot.text.take(100))
         val left = JSONObject().put("type", 1).put("picInfo", pic).put("textInfo", textInfo)
         val big = JSONObject().put("imageTextInfoLeft", left)
         if (!confirmation && (percent != null || snapshot.category == TaskCategory.UPLOAD)) {

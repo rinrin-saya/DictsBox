@@ -13,8 +13,13 @@ class HyperIslandTest {
             .getJSONObject("param_v2")
         assertEquals(3, param.getInt("protocol"))
         assertEquals("已暂停", param.getString("ticker"))
-        assertEquals("65%", param.getJSONObject("param_island").getJSONObject("bigIslandArea")
-            .getJSONObject("progressTextInfo").getJSONObject("textInfo").getString("title"))
+        val big = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
+        val leftText = big.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
+        assertEquals(snapshot.title, leftText.getString("title"))
+        assertEquals(snapshot.text, leftText.getString("content"))
+        val ring = big.getJSONObject("progressTextInfo")
+        assertEquals(65, ring.getJSONObject("progressInfo").getInt("progress"))
+        assertEquals("65%", ring.getJSONObject("textInfo").getString("title"))
         val expanded = param.getJSONObject("coverInfo")
         assertEquals("miui.focus.pic_logo", expanded.getString("picCover"))
         assertFalse(param.has("chatInfo"))
@@ -159,7 +164,7 @@ class HyperIslandTest {
         assertEquals(listOf("arm", "publish", "restore"), calls)
     }
 
-    @Test fun failedRestorationIsNotReportedAsSuccess() = runBlocking {
+    @Test fun failedRestorationIsNotReportedAsSuccess() {
         var failed = false
         try { withIslandValidation({}, {}, {}, { false }) }
         catch (_: IllegalStateException) { failed = true }
