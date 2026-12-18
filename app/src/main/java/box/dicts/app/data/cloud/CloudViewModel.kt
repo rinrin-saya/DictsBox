@@ -91,7 +91,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     private var downloaded = emptyMap<String, File>()
     private var install: CloudDirectoryStore.InstallPlan? = null
     private val stages = File(context.cacheDir, "cloud-staging")
-    // Paused bytes may resume until Android clears/evicts cache; never resume SAF writes.
+    // Retired block caches are only opened for safe cleanup; new downloads use stages.
     private val downloadResumes = File(context.cacheDir, "cloud-downloads")
     private val legacyDownloadResumes = File(context.noBackupFilesDir, "cloud-downloads")
     private val backups = File(context.noBackupFilesDir, "cloud-recovery").apply { mkdirs() }
@@ -101,9 +101,9 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     fun reloadConfiguration() {
         launchOperation("读取配置", requiresConfiguration = false, foreground = false) {
             try {
-                if (!DownloadCacheMaintenance.migrateLegacy(legacyDownloadResumes, downloadResumes)) {
-                    notice("部分旧下载断点尚未迁移，将在下次读取配置时重试")
-                }
+                val oldCachesCleaned = listOf(legacyDownloadResumes, downloadResumes)
+                    .map(DownloadCacheMaintenance::discardLegacy).all { it }
+                if (!oldCachesCleaned) notice("部分旧下载缓存未能清理，将在下次读取配置时重试")
                 val saved = preferences.load()
                 configuration.replaceLoaded(Configuration(saved.profile, saved.token.takeIf { saved.error == null },
                     saved.downloadToken.takeIf { saved.downloadError == null }))
@@ -542,9 +542,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                     if (terminalCleanup) {
                         // Writers have returned: release the final task as well as its predecessors.
                         clearDownload()
-                        val stagesCleaned = pruneStages()
-                        val checkpointsCleaned = DownloadCacheMaintenance.discardTask(downloadResumes, task.id)
-                        if (!stagesCleaned || !checkpointsCleaned) taskProgress(task.id) { progress ->
+                        if (!pruneStages()) taskProgress(task.id) { progress ->
                             progress.copy(message = listOf(progress.message, "部分下载缓存未能清理，将在下次任务或启动时重试")
                                 .filter { it.isNotBlank() }.joinToString("；"))
                         }
@@ -570,8 +568,6 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
             val fraction = _state.value.downloadProgress[task.id]?.indicatorProgress
             report(WorkProgress("下载中", fraction?.let { (it * 100).toInt() }, download = transfer))
         }).apply {
-            resumeDirectory = downloadResumes
-            resumeNamespace = task.id
             downloadConnectionFactory?.let { connectionFactory = it }
         }
         if (selectedAsset != null) {

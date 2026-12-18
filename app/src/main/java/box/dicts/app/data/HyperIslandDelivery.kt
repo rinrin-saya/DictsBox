@@ -174,7 +174,8 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         val bounds = RectF(inset, inset, 192f - inset, 192f - inset)
         canvas.drawOval(bounds, paint)
         paint.color = Color.rgb(52, 130, 255)
-        if (percent != 0) canvas.drawArc(bounds, -90f, if (percent < 0) 90f else percent * 3.6f, false, paint)
+        // Canvas zero degrees is the right-hand, three-o'clock position; positive sweeps stay clockwise.
+        if (percent != 0) canvas.drawArc(bounds, 0f, if (percent < 0) 90f else percent * 3.6f, false, paint)
         paint.style = Paint.Style.FILL
         paint.color = Color.WHITE
         if (compact) {
