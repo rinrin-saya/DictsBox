@@ -75,14 +75,14 @@ class HyperIslandTest {
         assertEquals("100%", ring.getJSONObject("textInfo").getString("title"))
     }
 
-    @Test fun compactPercentUsesOneNarrowNativeLabelAndKeepsContrast() {
+    @Test fun compactPercentUsesDefaultNativeFontAndKeepsContrast() {
         for (percent in listOf(-1, 0, 1, 9, 10, 65, 98, 99, 100, 200)) {
             val param = JSONObject(HyperIslandPayload.buildCustom(TaskNotification("任务", "", WorkProgress("阶段", percent))))
             val area = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
             val ring = area.getJSONObject("progressTextInfo")
             assertEquals(percent.coerceIn(0, 100), ring.getJSONObject("progressInfo").getInt("progress"))
             assertEquals("${percent.coerceIn(0, 100)}%", ring.getJSONObject("textInfo").getString("title"))
-            assertTrue(ring.getJSONObject("textInfo").getBoolean("narrowFont"))
+            assertFalse(ring.getJSONObject("textInfo").getBoolean("narrowFont"))
             assertFalse(ring.getJSONObject("textInfo").getBoolean("showHighlightColor"))
             assertFalse(area.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getBoolean("showHighlightColor"))
         }
