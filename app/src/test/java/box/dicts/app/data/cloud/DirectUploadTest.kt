@@ -209,4 +209,13 @@ class DirectUploadTest {
         assertEquals(count, requests.size)
     }
 
+    @Test fun checkingReportsMeasuredFileProgressBeforeAnyUpload() {
+        val bytes = "hello".toByteArray()
+        val (client, requests) = fake(blob(bytes))
+        val events = mutableListOf<Pair<Int, Int>>()
+        client.onCheckProgress = { completed, total -> events += completed to total }
+        client.previewUploadSources(location, sources { mapOf("a.yaml" to source { bytes }, "b.yaml" to source("memory:b") { bytes }) }, null)
+        assertEquals(listOf(0 to 2, 1 to 2, 2 to 2), events)
+        assertTrue(requests.all { it.requestMethod == "GET" })
+    }
 }

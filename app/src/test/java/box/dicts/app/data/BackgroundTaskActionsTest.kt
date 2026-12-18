@@ -43,4 +43,20 @@ class BackgroundTaskActionsTest {
         assertEquals(setOf(TaskCategory.DOWNLOAD, TaskCategory.UPLOAD), registry.snapshots().map { it.category }.toSet())
         assertTrue(registry.snapshot(TaskCategory.DOWNLOAD).supportsCancel)
     }
+    @Test fun uploadConfirmationIsBoundToItsLeaseAndCanOnlyRunOnce() {
+        val registry = BackgroundTaskRegistry()
+        var confirmations = 0
+        var cancellations = 0
+        val id = registry.add("确认上传", {}, { cancellations++ }, null, { confirmations++ }, null, TaskCategory.UPLOAD)
+        registry.update(id, WorkProgress("等待确认", confirmationTitle = "覆盖"))
+        assertEquals("覆盖", registry.snapshot().confirmationTitle)
+        registry.confirm(id); registry.confirm(id); registry.cancel(id)
+        assertEquals(1, confirmations)
+        assertEquals(0, cancellations)
+        registry.remove(id)
+        registry.confirm(id)
+        val next = registry.add("新上传", {}, {}, null, { confirmations++ }, null, TaskCategory.UPLOAD)
+        registry.confirm(next)
+        assertEquals(1, confirmations)
+    }
 }

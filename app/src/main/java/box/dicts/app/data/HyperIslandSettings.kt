@@ -9,7 +9,8 @@ import kotlinx.coroutines.flow.asStateFlow
 internal class HyperIslandSettings internal constructor(context: Context) {
     private val prefs = context.getSharedPreferences("hyper-island", Context.MODE_PRIVATE)
     private val legacyMode = runCatching {
-        IslandMode.valueOf(prefs.getString("mode", null) ?: "OFF")
+        val saved = prefs.getString("mode", null) ?: "OFF"
+        if (saved == "AUROGON") IslandMode.DIRECT else IslandMode.valueOf(saved)
     }.getOrDefault(IslandMode.OFF)
     private val selectedStyle = MutableStateFlow(runCatching {
         NotificationStyle.valueOf(prefs.getString("style", null) ?: if (legacyMode == IslandMode.OFF)
@@ -18,11 +19,6 @@ internal class HyperIslandSettings internal constructor(context: Context) {
     val style = selectedStyle.asStateFlow()
     private val useShizuku = MutableStateFlow(prefs.getBoolean("shizuku", legacyMode == IslandMode.SHIZUKU))
     val shizuku = useShizuku.asStateFlow()
-    private val localRoute = MutableStateFlow(runCatching {
-        IslandMode.valueOf(prefs.getString("local-route", null) ?: if (legacyMode == IslandMode.DIRECT)
-            "DIRECT" else "AUROGON")
-    }.getOrDefault(IslandMode.AUROGON).let { if (it == IslandMode.DIRECT) it else IslandMode.AUROGON })
-    val route = localRoute.asStateFlow()
     private val selected = MutableStateFlow(effectiveMode())
     val mode = selected.asStateFlow()
     private val unlocked = MutableStateFlow(prefs.getBoolean("notification-unlocked", false))
@@ -33,7 +29,7 @@ internal class HyperIslandSettings internal constructor(context: Context) {
     private fun effectiveMode(): IslandMode = when {
         selectedStyle.value != NotificationStyle.HYPER_ISLAND -> IslandMode.OFF
         useShizuku.value -> IslandMode.SHIZUKU
-        else -> localRoute.value
+        else -> IslandMode.DIRECT
     }
     fun selectStyle(style: NotificationStyle) {
         prefs.edit().putString("style", style.name).apply()
@@ -44,13 +40,6 @@ internal class HyperIslandSettings internal constructor(context: Context) {
     fun setShizuku(enabled: Boolean) {
         prefs.edit().putBoolean("shizuku", enabled).apply()
         useShizuku.value = enabled
-        selected.value = effectiveMode()
-    }
-    fun selectRoute(mode: IslandMode) {
-        require(mode == IslandMode.DIRECT || mode == IslandMode.AUROGON)
-        prefs.edit().putString("local-route", mode.name).putBoolean("shizuku", false).apply()
-        useShizuku.value = false
-        localRoute.value = mode
         selected.value = effectiveMode()
     }
     fun toggleNotificationVisibility(): Boolean {
