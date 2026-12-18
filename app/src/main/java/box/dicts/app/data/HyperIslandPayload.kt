@@ -56,10 +56,9 @@ internal object HyperIslandPayload {
         actionTitles.withIndex().filter { snapshot.category != TaskCategory.DICTIONARY || it.value == "取消" }
             .take(2).forEach { (index, title) ->
             val actionKey = "miui.focus.action_$index"
-            val action = JSONObject().put("type", if (systemTextButtons) 1 else 2)
-                .put("actionTitle", title).put("action", actionKey)
+            val action = JSONObject().put("actionTitle", title).put("action", actionKey)
             if (systemTextButtons) action.put("actionIntent", actionKey).put("actionIntentType", 3)
-            else action.put("clickWithCollapse", false)
+            else action.put("type", 2).put("clickWithCollapse", false)
             if (!systemTextButtons && (title == "暂停" || title == "继续" || title == "上传" || title == "覆盖" || snapshot.category == TaskCategory.DICTIONARY)) {
                 action.put("actionBgColor", "#3482FF").put("actionBgColorDark", "#3482FF")
                     .put("actionBgPressColor", "#2868CC").put("actionBgPressColorDark", "#2868CC")
