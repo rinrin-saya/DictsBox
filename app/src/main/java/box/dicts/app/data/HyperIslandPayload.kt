@@ -7,8 +7,10 @@ import org.json.JSONObject
 internal object HyperIslandPayload {
     fun compactPercent(percent: Int): String = "$percent%"
 
-    fun buildCustom(snapshot: TaskNotification, expand: Boolean = false): String {
-        val param = JSONObject(build(snapshot, emptyList(), expand)).getJSONObject("param_v2")
+    fun buildCustom(snapshot: TaskNotification, expand: Boolean = false, actionTitles: List<String> = emptyList()): String {
+        val useSystemTextButtons = snapshot.category == TaskCategory.UPLOAD &&
+            snapshot.confirmationTitle != null && actionTitles.isNotEmpty()
+        val param = JSONObject(build(snapshot, actionTitles, expand, useSystemTextButtons)).getJSONObject("param_v2")
         param.remove("coverInfo")
         param.remove("picInfo")
         return param.toString()
@@ -18,7 +20,7 @@ internal object HyperIslandPayload {
         getJSONObject("param_island").put("dismissIsland", true).put("needCloseAnimation", true)
     }.toString()
 
-    fun build(snapshot: TaskNotification, actionTitles: List<String>, expand: Boolean = false): String {
+    fun build(snapshot: TaskNotification, actionTitles: List<String>, expand: Boolean = false, systemTextButtons: Boolean = false): String {
         val percent = snapshot.progress?.percent?.coerceIn(0, 100)
         val confirmation = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
         val short = when {
@@ -27,8 +29,9 @@ internal object HyperIslandPayload {
             else -> percent?.let(::compactPercent) ?: "处理中"
         }
         val pic = JSONObject().put("type", 1).put("pic", "miui.focus.pic_logo")
-        val left = JSONObject().put("type", 1).put("picInfo", pic)
-            .put("textInfo", JSONObject().put("title", snapshot.title.take(40)).put("showHighlightColor", false))
+        val textInfo = JSONObject().put("title", snapshot.title.take(40)).put("showHighlightColor", false)
+        if (confirmation && snapshot.text.isNotBlank()) textInfo.put("content", snapshot.text.take(100))
+        val left = JSONObject().put("type", 1).put("picInfo", pic).put("textInfo", textInfo)
         val big = JSONObject().put("imageTextInfoLeft", left)
         if (!confirmation && (percent != null || snapshot.category == TaskCategory.UPLOAD)) {
             // Native text participates in SystemUI's status-bar contrast updates, unlike bitmap digits.
@@ -48,7 +51,7 @@ internal object HyperIslandPayload {
             .take(2).forEach { (index, title) ->
             val action = JSONObject().put("type", 2).put("actionTitle", title)
                 .put("action", "miui.focus.action_$index").put("clickWithCollapse", false)
-            if (title == "暂停" || title == "继续" || title == "上传" || title == "覆盖" || snapshot.category == TaskCategory.DICTIONARY) {
+            if (!systemTextButtons && (title == "暂停" || title == "继续" || title == "上传" || title == "覆盖" || snapshot.category == TaskCategory.DICTIONARY)) {
                 action.put("actionBgColor", "#3482FF").put("actionBgColorDark", "#3482FF")
                     .put("actionBgPressColor", "#2868CC").put("actionBgPressColorDark", "#2868CC")
                     .put("actionTitleColor", "#FFFFFF").put("actionTitleColorDark", "#FFFFFF")
