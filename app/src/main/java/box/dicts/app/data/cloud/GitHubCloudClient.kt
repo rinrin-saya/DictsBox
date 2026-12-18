@@ -19,6 +19,7 @@ import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -37,11 +38,17 @@ class GitHubCloudClient(
     internal var onUploadProgress: (Int, Int) -> Unit = { _, _ -> }
     private val accessToken = token.trim()
     private val plans = IdentityHashMap<UploadPreview, UploadPlan>()
+    private val activeDownloadConnection = AtomicReference<HttpURLConnection?>()
 
     init {
         require(accessToken.length <= 4096 && accessToken.none { it.isWhitespace() || Character.isISOControl(it) }) {
             "Token格式无效"
         }
+    }
+
+    /** Disconnect a blocking download read so cancellation does not wait for the idle timeout. */
+    internal fun cancelActiveDownload() {
+        activeDownloadConnection.get()?.disconnect()
     }
 
     fun releaseAssets(repository: String, tag: String = "latest", latest: Boolean = tag == "latest"): List<RemoteAsset> = guardedDownload {
@@ -633,6 +640,7 @@ class GitHubCloudClient(
                     checkCancelled()
                     if (!visited.add(url.toExternalForm())) throw CloudException("下载重定向循环")
                     val connection = downloadConnection(url, sendAuthorization)
+                    activeDownloadConnection.set(connection)
                     try {
                         checkCancelled()
                         val status = DownloadRetry.network { connection.responseCode }
@@ -701,7 +709,10 @@ class GitHubCloudClient(
                         checkCancelled()
                         ready = true
                         break
-                    } finally { connection.disconnect() }
+                    } finally {
+                        activeDownloadConnection.compareAndSet(connection, null)
+                        connection.disconnect()
+                    }
                 }
                 if (!ready) throw CloudException("下载重定向次数过多")
             }

@@ -85,6 +85,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     private var uploadProfile: CloudProfile? = null
     private var job: Job? = null
     @Volatile private var worker: Job? = null
+    @Volatile private var activeDownloadClient: GitHubCloudClient? = null
     @Volatile private var cleared = false
     private var uploadClient: GitHubCloudClient? = null
     private var uploadSources: UploadSources? = null
@@ -218,7 +219,8 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                             confirmationLease = backgroundWork.beginUploadConfirmation("确认上传",
                                 if (preview.conflicts.isNotEmpty()) "覆盖" else "上传",
                                 onCancel = { if (!_state.value.busy && _state.value.upload === preview) dismissUpload() },
-                                onConfirm = { if (!_state.value.busy && _state.value.upload === preview) confirmUpload(preview.conflicts.isNotEmpty()) })
+                                onConfirm = { if (!_state.value.busy && _state.value.upload === preview) confirmUpload(preview.conflicts.isNotEmpty()) },
+                                summary = "新增 ${preview.added.size} 个，修改 ${preview.changed.size} 个")
                         }
                     }
                 }
@@ -263,13 +265,19 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         confirmationLease = null
         cleared = true
         job?.cancel()
+        activeDownloadClient?.cancelActiveDownload()
         autoSave.close()
         // An active operation cleans after its streams close; otherwise there is no IO to race.
         if (!_state.value.busy) pruneStages()
         super.onCleared()
     }
 
-    fun cancel() { if (_state.value.cancellable) job?.cancel() }
+    fun cancel() {
+        if (_state.value.cancellable) {
+            job?.cancel()
+            activeDownloadClient?.cancelActiveDownload()
+        }
+    }
 
     fun openUploadOptions() { _state.update { it.copy(uploadPageRequest = it.uploadPageRequest + 1) } }
 
@@ -570,6 +578,8 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         }).apply {
             downloadConnectionFactory?.let { connectionFactory = it }
         }
+        activeDownloadClient = connection
+        try {
         if (selectedAsset != null) {
             stagePackage(connection.download(selectedAsset, File(stage(), "payload")), selectedAsset.name, task.id, report)
             return true
@@ -617,6 +627,9 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
             }
         }
         return true
+        } finally {
+            if (activeDownloadClient === connection) activeDownloadClient = null
+        }
     }
 
     fun stripOuterDirectory() {

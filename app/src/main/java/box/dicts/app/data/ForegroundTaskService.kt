@@ -98,9 +98,10 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
             }
         }
     }
-    override fun beginUploadConfirmation(label: String, confirmTitle: String, onCancel: () -> Unit, onConfirm: () -> Unit): ProgressLease =
+    override fun beginUploadConfirmation(label: String, confirmTitle: String, onCancel: () -> Unit, onConfirm: () -> Unit,
+        summary: String?): ProgressLease =
         beginCategorized(TaskCategory.UPLOAD, label, onCancel, onCancel, null, onConfirm, null).also {
-            it.update(WorkProgress("等待确认上传", confirmationTitle = confirmTitle))
+            it.update(WorkProgress(summary ?: "等待确认上传", confirmationTitle = confirmTitle))
         }
 
     fun snapshot() = registry.snapshot()
@@ -245,7 +246,7 @@ class ForegroundTaskService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             builder.addAction(0, "上传", uploadOptions)
         }
-        snapshot.progress?.let { progress ->
+        snapshot.progress?.takeUnless { snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null }?.let { progress ->
             builder.setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .setProgress(100, progress.percent ?: 0, progress.percent == null)
         }

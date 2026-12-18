@@ -134,27 +134,64 @@ class NotificationSettingsTest {
 
     @Test
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
-    fun expandedRingKeepsItsCenterEmptyAndStartsClockwiseAtThreeOclock() {
+    fun expandedRingShowsPercentOnlyForDownloadsAndStartsClockwiseAtThreeOclock() {
         val context = RuntimeEnvironment.getApplication()
         val delivery = HyperIslandDelivery(context, 19005)
         try {
-            val notification = android.app.Notification.Builder(context, TaskCategory.UPLOAD.channelId)
+            val uploadNotification = android.app.Notification.Builder(context, TaskCategory.UPLOAD.channelId)
+                .setSmallIcon(context.applicationInfo.icon).build()
+            val downloadNotification = android.app.Notification.Builder(context, TaskCategory.DOWNLOAD.channelId)
                 .setSmallIcon(context.applicationInfo.icon).build()
             for (percent in listOf(0, 1, 25, 65, 100)) {
-                val view = delivery.expandedView(TaskNotification("检查文件", "检查文件",
-                    WorkProgress("检查文件", percent), category = TaskCategory.UPLOAD), notification)
+                val upload = delivery.expandedView(TaskNotification("检查文件", "检查文件",
+                    WorkProgress("检查文件", percent), category = TaskCategory.UPLOAD), uploadNotification)
                     .apply(context, android.widget.FrameLayout(context))
-                val ring = view.findViewById<android.widget.ImageView>(box.dicts.app.R.id.island_progress)
-                val bitmap = (ring.drawable as android.graphics.drawable.BitmapDrawable).bitmap
+                val uploadRing = upload.findViewById<android.widget.ImageView>(box.dicts.app.R.id.island_progress)
+                val uploadBitmap = (uploadRing.drawable as android.graphics.drawable.BitmapDrawable).bitmap
                 for (x in 64..128) for (y in 64..128) {
-                    assertEquals(0, android.graphics.Color.alpha(bitmap.getPixel(x, y)))
+                    assertEquals(0, android.graphics.Color.alpha(uploadBitmap.getPixel(x, y)))
                 }
-                assertEquals(percent.toString(), ring.contentDescription.toString())
+                assertEquals(percent.toString(), uploadRing.contentDescription.toString())
+                val download = delivery.expandedView(TaskNotification("下载", "下载中",
+                    WorkProgress("下载中", percent), category = TaskCategory.DOWNLOAD), downloadNotification)
+                    .apply(context, android.widget.FrameLayout(context))
+                val downloadRing = download.findViewById<android.widget.ImageView>(box.dicts.app.R.id.island_progress)
+                val downloadBitmap = (downloadRing.drawable as android.graphics.drawable.BitmapDrawable).bitmap
+                var whiteCenterPixels = 0
+                for (x in 64..128) for (y in 64..128) {
+                    val pixel = downloadBitmap.getPixel(x, y)
+                    if (android.graphics.Color.alpha(pixel) > 0 && android.graphics.Color.red(pixel) > 240 &&
+                        android.graphics.Color.green(pixel) > 240 && android.graphics.Color.blue(pixel) > 240) whiteCenterPixels++
+                }
+                assertTrue("Download ring should show its percentage", whiteCenterPixels > 0)
+                assertEquals(percent.toString(), downloadRing.contentDescription.toString())
                 if (percent == 25) {
-                    assertEquals(android.graphics.Color.rgb(52, 130, 255), bitmap.getPixel(157, 157))
-                    assertEquals(android.graphics.Color.rgb(64, 81, 108), bitmap.getPixel(157, 35))
+                    assertEquals(android.graphics.Color.rgb(52, 130, 255), uploadBitmap.getPixel(157, 157))
+                    assertEquals(android.graphics.Color.rgb(64, 81, 108), uploadBitmap.getPixel(157, 35))
                 }
             }
+        } finally { delivery.close() }
+    }
+
+    @Test fun uploadConfirmationShowsCountsWithoutAnyProgressRing() {
+        val context = RuntimeEnvironment.getApplication()
+        val delivery = HyperIslandDelivery(context, 19007)
+        try {
+            val summary = "新增 4 个，修改 2 个"
+            val confirmation = TaskNotification("确认上传", summary,
+                WorkProgress(summary, confirmationTitle = "上传"), taskId = 7L,
+                category = TaskCategory.UPLOAD, confirmationTitle = "上传")
+            val notification = android.app.Notification.Builder(context, TaskCategory.UPLOAD.channelId)
+                .setSmallIcon(context.applicationInfo.icon).build()
+            val view = delivery.expandedView(confirmation, notification).apply(context, android.widget.FrameLayout(context))
+            assertEquals(android.view.View.GONE,
+                view.findViewById<android.widget.ImageView>(box.dicts.app.R.id.island_progress).visibility)
+            assertEquals(summary, view.findViewById<android.widget.TextView>(box.dicts.app.R.id.island_description).text.toString())
+            val param = org.json.JSONObject(HyperIslandPayload.build(confirmation, listOf("取消", "上传")))
+                .getJSONObject("param_v2")
+            assertEquals("确认上传", param.getString("ticker"))
+            assertFalse(param.has("picInfo"))
+            assertFalse(param.getJSONObject("param_island").getJSONObject("bigIslandArea").has("progressTextInfo"))
         } finally { delivery.close() }
     }
 

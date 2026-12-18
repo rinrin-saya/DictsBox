@@ -20,12 +20,17 @@ internal object HyperIslandPayload {
 
     fun build(snapshot: TaskNotification, actionTitles: List<String>, expand: Boolean = false): String {
         val percent = snapshot.progress?.percent?.coerceIn(0, 100)
-        val short = if (snapshot.paused) "已暂停" else percent?.let(::compactPercent) ?: "处理中"
+        val confirmation = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
+        val short = when {
+            snapshot.paused -> "已暂停"
+            confirmation -> "确认上传"
+            else -> percent?.let(::compactPercent) ?: "处理中"
+        }
         val pic = JSONObject().put("type", 1).put("pic", "miui.focus.pic_logo")
         val left = JSONObject().put("type", 1).put("picInfo", pic)
             .put("textInfo", JSONObject().put("title", snapshot.title.take(40)).put("showHighlightColor", false))
         val big = JSONObject().put("imageTextInfoLeft", left)
-        if (percent != null || snapshot.category == TaskCategory.UPLOAD) {
+        if (!confirmation && (percent != null || snapshot.category == TaskCategory.UPLOAD)) {
             // Native text participates in SystemUI's status-bar contrast updates, unlike bitmap digits.
             big.put("progressTextInfo", JSONObject()
                 .put("progressInfo", JSONObject().put("progress", percent ?: 0)
@@ -60,7 +65,7 @@ internal object HyperIslandPayload {
                 .put("title", snapshot.title.take(40)).put("content", snapshot.text.take(100)))
             .put("param_island", island)
         if (actions.length() > 0) param.put("textButton", actions)
-        if (percent != null) param.put("picInfo", JSONObject().put("type", 1)
+        if (percent != null && !confirmation) param.put("picInfo", JSONObject().put("type", 1)
             .put("pic", "miui.focus.pic_progress").put("picDark", "miui.focus.pic_progress"))
         return JSONObject().put("param_v2", param).toString()
     }

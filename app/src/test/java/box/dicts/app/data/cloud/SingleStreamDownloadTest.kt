@@ -10,6 +10,10 @@ import java.net.UnknownHostException
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
 import org.junit.Assert.*
 import org.junit.Rule
@@ -27,11 +31,13 @@ class SingleStreamDownloadTest {
         val requests = mutableListOf<Reply>()
         val waits = mutableListOf<Long>()
         val messages = mutableListOf<String>()
+        val readStarted = CountDownLatch(1)
+        private val releaseRead = CountDownLatch(1)
         var streams = 0
         var maximumStreams = 0
         fun open(url: URL): HttpURLConnection = Reply(url, requests.size + 1).also { requests += it }
         inner class Reply(url: URL, val attempt: Int) : HttpURLConnection(url) {
-            var disconnected = false
+            @Volatile var disconnected = false
             private val data = when (mode) {
                 "short" -> body.copyOf(body.size - 1)
                 "long", "long-close" -> body.copyOf(body.size + 1)
@@ -40,7 +46,7 @@ class SingleStreamDownloadTest {
             }
             override fun connect() {}
             override fun usingProxy() = false
-            override fun disconnect() { disconnected = true }
+            override fun disconnect() { disconnected = true; releaseRead.countDown() }
             override fun getResponseCode() = mode.toIntOrNull() ?: 200
             override fun getContentLengthLong() = when (mode) {
                 "unknown" -> -1L
@@ -67,6 +73,15 @@ class SingleStreamDownloadTest {
                 return object : ByteArrayInputStream(data) {
                     private var closed = false
                     override fun read(bytes: ByteArray, offset: Int, count: Int): Int {
+                        if (mode == "blocked" && pos == 0) {
+                            readStarted.countDown()
+                            try {
+                                if (!releaseRead.await(5, TimeUnit.SECONDS) || disconnected) throw IOException("disconnected")
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                throw IOException("interrupted")
+                            }
+                        }
                         if (mode == "io" || (mode == "flaky" && attempt <= 2 && pos >= 65_536)) {
                             throw SocketTimeoutException("https://example.com/private?signature=must-not-leak")
                         }
@@ -214,6 +229,26 @@ class SingleStreamDownloadTest {
         }
         assertThrows(CancellationException::class.java) { client.downloadUrl("https://example.com/data", file) }
         assertEquals(1, server.requests.size)
+        assertUnpublished(file, server)
+    }
+
+    @Test fun activeDownloadCancellationDisconnectsABlockedReadImmediately() {
+        val server = Fixture(body, "blocked")
+        val file = target()
+        val cancelled = AtomicBoolean(false)
+        val failure = AtomicReference<Throwable?>()
+        val client = server.client(check = { if (cancelled.get()) throw CancellationException() })
+        val worker = Thread {
+            try { client.downloadUrl("https://example.com/data", file) }
+            catch (error: Throwable) { failure.set(error) }
+        }
+        worker.start()
+        assertTrue("download should enter its blocking read", server.readStarted.await(5, TimeUnit.SECONDS))
+        cancelled.set(true)
+        client.cancelActiveDownload()
+        worker.join(5_000)
+        assertFalse("cancellation should not wait for the read timeout", worker.isAlive)
+        assertTrue(failure.get() is CancellationException)
         assertUnpublished(file, server)
     }
 

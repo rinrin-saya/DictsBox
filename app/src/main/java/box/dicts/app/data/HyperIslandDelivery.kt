@@ -39,7 +39,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     @Volatile private var islandPublished = false
     private var last: Frame? = null
     private var expandedConfirmation: Long? = null
-    private val ringArtwork = mutableMapOf<Boolean, Pair<Int, Icon>>()
+    private val ringArtwork = mutableMapOf<Pair<Boolean, Boolean>, Pair<Int, Icon>>()
     @Volatile private var failedMode: IslandMode? = null
     @Volatile private var validatedMode: IslandMode? = null
     private val modeJob = scope.launch {
@@ -123,10 +123,13 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             setTextViewText(R.id.island_description, expandedDescription(snapshot))
             notification.contentIntent?.let { setOnClickPendingIntent(R.id.island_content, it) }
             val percent = snapshot.progress?.percent?.coerceIn(0, 100)
-            val checking = snapshot.category == TaskCategory.UPLOAD && snapshot.progress != null
-            setViewVisibility(R.id.island_progress, if (percent != null || checking) View.VISIBLE else View.GONE)
-            if (percent != null || checking) {
-                setImageViewIcon(R.id.island_progress, progressRing(percent ?: -1))
+            val confirmation = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
+            val checking = snapshot.category == TaskCategory.UPLOAD && snapshot.progress != null && !confirmation
+            val showProgress = !confirmation && (percent != null || checking)
+            setViewVisibility(R.id.island_progress, if (showProgress) View.VISIBLE else View.GONE)
+            if (showProgress) {
+                val showPercent = snapshot.category == TaskCategory.DOWNLOAD && percent != null
+                setImageViewIcon(R.id.island_progress, progressRing(percent ?: -1, showPercent = showPercent))
                 setContentDescription(R.id.island_progress, percent?.toString() ?: "检查中")
             }
             val actions = notification.actions.orEmpty().filter {
@@ -167,8 +170,9 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     }
 
     // Keep the compact picture resource consistent with the native percentage label.
-    @Synchronized private fun progressRing(percent: Int, compact: Boolean = false): Icon {
-        ringArtwork[compact]?.takeIf { it.first == percent }?.let { return it.second }
+    @Synchronized private fun progressRing(percent: Int, compact: Boolean = false, showPercent: Boolean = compact): Icon {
+        val artworkKey = compact to showPercent
+        ringArtwork[artworkKey]?.takeIf { it.first == percent }?.let { return it.second }
         val bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -185,7 +189,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         if (percent != 0) canvas.drawArc(bounds, 0f, if (percent < 0) 90f else percent * 3.6f, false, paint)
         paint.style = Paint.Style.FILL
         paint.color = Color.WHITE
-        if (compact) {
+        if (showPercent) {
             val text = HyperIslandPayload.compactPercent(percent)
             paint.typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
             paint.textSize = 84f
@@ -199,8 +203,8 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
                 paint.getTextBounds(text, 0, text.length, ink)
             }
             canvas.drawText(text, bounds.centerX() - ink.exactCenterX(), bounds.centerY() - ink.exactCenterY(), paint)
-        } // Expanded artwork intentionally leaves the ring's center empty.
-        return Icon.createWithBitmap(bitmap).also { ringArtwork[compact] = percent to it }
+        }
+        return Icon.createWithBitmap(bitmap).also { ringArtwork[artworkKey] = percent to it }
     }
 
     private suspend fun deliver(frame: Frame) {

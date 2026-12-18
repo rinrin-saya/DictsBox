@@ -25,8 +25,11 @@ fun interface BackgroundWork {
         onCancel: (() -> Unit)?, onPause: (() -> Unit)?, onResume: (() -> Unit)?, secondaryAction: String?,
     ): Closeable = begin(label, onStop, onCancel, onPause, onResume, secondaryAction)
 
-    fun beginUploadConfirmation(label: String, confirmTitle: String, onCancel: () -> Unit, onConfirm: () -> Unit): Closeable =
-        beginCategorized(TaskCategory.UPLOAD, label, onCancel, onCancel, null, onConfirm, null)
+    fun beginUploadConfirmation(label: String, confirmTitle: String, onCancel: () -> Unit, onConfirm: () -> Unit,
+        summary: String? = null): Closeable =
+        beginCategorized(TaskCategory.UPLOAD, label, onCancel, onCancel, null, onConfirm, null).also { lease ->
+            (lease as? ProgressLease)?.update(WorkProgress(summary ?: "等待确认上传", confirmationTitle = confirmTitle))
+        }
 
     /** Synchronize an app-initiated resume without invoking the notification callback again. */
     fun clearPaused(label: String): Boolean = false
