@@ -132,6 +132,21 @@ class DownloadTasksTest {
         assertTrue(DownloadTasks.readSelection(JSONObject().put("selectedDownloadIds", JSONArray().put("deleted")), tasks).isEmpty())
     }
 
+    @Test fun downloadRateExcludesRestoredBytesAndResetsOnRetryOrNextFile() {
+        val meter = DownloadSpeedMeter()
+        val restored = 8L * 1024 * 1024
+        assertNull(meter.sample(0, 0))
+        assertNull(meter.sample(restored, 800))
+        assertNull(meter.sample(restored + 128, 900))
+        assertEquals(1024L, meter.sample(restored + 512, 1300))
+        assertEquals(1024L, meter.sample(restored + 768, 1400))
+        assertEquals(2048L, meter.sample(restored + 2560, 2300))
+        assertNull(meter.sample(0, 2400))
+        assertNull(meter.sample(512, 2500))
+        assertEquals(512L, meter.sample(1024, 3500))
+        assertNull(meter.sample(128, 3600))
+    }
+
     @Test fun progressStaysFullAfterTransferThroughWritingAndCompletion() {
         val downloaded = DownloadTaskProgress(phase = DownloadPhase.DOWNLOADING, downloadedBytes = 4_194_304, totalBytes = 4_194_304)
         for (phase in listOf(DownloadPhase.EXTRACTING, DownloadPhase.WRITING, DownloadPhase.COMPLETE)) {

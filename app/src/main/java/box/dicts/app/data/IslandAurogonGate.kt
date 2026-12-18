@@ -11,7 +11,7 @@ import org.lsposed.hiddenapibypass.HiddenApiBypass
  * Provided AS IS, without warranties or conditions of any kind.
  * Source: 0390883c620597a33acf5039600f32567af077b3,
  * island-super-island/.../XiaomiAurogonNetworkGate.java
- * Modified: durable recovery marker; no automatic retry on each progress update.
+ * Modified: recovery only for old installations; new notifications never arm this gate.
  */
 internal class IslandAurogonGate(context: Context) {
     private val context = context.applicationContext
@@ -22,11 +22,6 @@ internal class IslandAurogonGate(context: Context) {
         val uid = context.packageManager.getPackageUid("com.xiaomi.xmsf", 0)
         check(uid >= 10000)
         HiddenApiBypass.invoke(ConnectivityManager::class.java, manager, "updateAurogonUidRule", uid, blocked)
-    }
-    fun arm() {
-        check(!settings.aurogonNeedsRestore) { "请先恢复小米推送联网状态" }
-        settings.aurogonNeedsRestore = true
-        setBlocked(true)
     }
     fun restore(): Boolean {
         if (!settings.aurogonNeedsRestore) return true
