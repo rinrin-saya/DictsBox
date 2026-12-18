@@ -220,7 +220,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                                 if (preview.conflicts.isNotEmpty()) "覆盖" else "上传",
                                 onCancel = { if (!_state.value.busy && _state.value.upload === preview) dismissUpload() },
                                 onConfirm = { if (!_state.value.busy && _state.value.upload === preview) confirmUpload(preview.conflicts.isNotEmpty()) },
-                                summary = "新增 ${preview.added.size} 个，修改 ${preview.changed.size} 个")
+                                summary = "新增 ${preview.added.size} · 修改 ${preview.changed.size}")
                         }
                     }
                 }

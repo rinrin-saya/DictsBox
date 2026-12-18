@@ -27,9 +27,10 @@ class HyperIslandTest {
         assertEquals("取消", actions.getJSONObject(0).getString("actionTitle"))
         assertEquals("继续", actions.getJSONObject(1).getString("actionTitle"))
         assertEquals("miui.focus.action_1", actions.getJSONObject(1).getString("action"))
-        assertEquals(2, actions.getJSONObject(1).getInt("type"))
-        assertFalse(actions.getJSONObject(1).has("actionIntent"))
-        assertFalse(actions.getJSONObject(1).getBoolean("clickWithCollapse"))
+        assertEquals(3, actions.getJSONObject(1).getInt("actionIntentType"))
+        assertEquals("miui.focus.action_1", actions.getJSONObject(1).getString("actionIntent"))
+        assertEquals("#3482FF", actions.getJSONObject(1).getString("actionBgColorString"))
+        assertFalse(actions.getJSONObject(0).has("actionBgColorString"))
     }
 
     @Test fun unknownProgressDoesNotClaimZeroAndTextIsEscaped() {
@@ -43,7 +44,7 @@ class HyperIslandTest {
         assertEquals("处理中", param.getString("ticker"))
     }
 
-    @Test fun dictionaryHasOnlyBlueCancelAndCustomLayoutKeepsIslandProgress() {
+    @Test fun dictionaryHasOnlyBlueCancelAndUsesNativeTitleStyle() {
         val snapshot = TaskNotification("词库处理", "处理第 1 个文件", WorkProgress("处理", 15))
         val param = JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "暂停")))
             .getJSONObject("param_v2")
@@ -51,11 +52,10 @@ class HyperIslandTest {
         assertEquals(1, buttons.length())
         assertEquals("取消", buttons.getJSONObject(0).getString("actionTitle"))
         assertEquals("miui.focus.action_0", buttons.getJSONObject(0).getString("action"))
-        assertEquals("#3482FF", buttons.getJSONObject(0).getString("actionBgColor"))
-        val custom = JSONObject(HyperIslandPayload.buildCustom(snapshot))
-        assertTrue(custom.has("param_island"))
-        assertFalse(custom.has("coverInfo"))
-        assertFalse(custom.getBoolean("showSmallIcon"))
+        assertEquals("#3482FF", buttons.getJSONObject(0).getString("actionBgColorString"))
+        assertEquals(3, buttons.getJSONObject(0).getInt("actionIntentType"))
+        assertFalse(param.getJSONObject("param_island").getJSONObject("bigIslandArea")
+            .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getBoolean("narrowFont"))
     }
 
     @Test fun uploadOptionUsesItsOriginalNotificationAction() {
@@ -64,7 +64,7 @@ class HyperIslandTest {
         val button = param.getJSONArray("textButton").getJSONObject(0)
         assertEquals("上传", button.getString("actionTitle"))
         assertEquals("miui.focus.action_0", button.getString("action"))
-        assertFalse(button.has("actionIntentType"))
+        assertEquals(3, button.getInt("actionIntentType"))
     }
 
     @Test fun progressIsClamped() {
@@ -77,7 +77,8 @@ class HyperIslandTest {
 
     @Test fun compactPercentUsesDefaultNativeFontAndKeepsContrast() {
         for (percent in listOf(-1, 0, 1, 9, 10, 65, 98, 99, 100, 200)) {
-            val param = JSONObject(HyperIslandPayload.buildCustom(TaskNotification("任务", "", WorkProgress("阶段", percent))))
+            val param = JSONObject(HyperIslandPayload.build(TaskNotification("任务", "", WorkProgress("阶段", percent)), emptyList()))
+                .getJSONObject("param_v2")
             val area = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
             val ring = area.getJSONObject("progressTextInfo")
             assertEquals(percent.coerceIn(0, 100), ring.getJSONObject("progressInfo").getInt("progress"))
@@ -89,23 +90,23 @@ class HyperIslandTest {
     }
 
     @Test fun uploadCheckingShowsRingWithoutInventingAPercentage() {
-        val param = JSONObject(HyperIslandPayload.buildCustom(TaskNotification("检查文件", "枚举文件",
-            WorkProgress("枚举文件"), category = TaskCategory.UPLOAD)))
+        val param = JSONObject(HyperIslandPayload.build(TaskNotification("检查文件", "枚举文件",
+            WorkProgress("枚举文件"), category = TaskCategory.UPLOAD), emptyList())).getJSONObject("param_v2")
         val ring = param.getJSONObject("param_island").getJSONObject("bigIslandArea").getJSONObject("progressTextInfo")
         assertEquals("", ring.getJSONObject("textInfo").getString("title"))
         for (title in listOf("上传", "覆盖")) {
             val buttons = JSONObject(HyperIslandPayload.build(TaskNotification("确认上传", "", category = TaskCategory.UPLOAD),
                 listOf("取消", title))).getJSONObject("param_v2").getJSONArray("textButton")
             assertEquals(title, buttons.getJSONObject(1).getString("actionTitle"))
-            assertEquals("#3482FF", buttons.getJSONObject(1).getString("actionBgColor"))
+            assertEquals("#3482FF", buttons.getJSONObject(1).getString("actionBgColorString"))
         }
     }
 
     @Test fun dismissalRequestsAnimationWithoutChangingRunningFramesOrOtherCategories() {
         for (category in TaskCategory.entries) {
             val snapshot = TaskNotification(category.title, "阶段说明", WorkProgress("阶段", 65), category = category)
-            val running = JSONObject(HyperIslandPayload.buildCustom(snapshot))
-            val dismiss = JSONObject(HyperIslandPayload.dismissCustom(snapshot))
+            val running = JSONObject(HyperIslandPayload.build(snapshot, emptyList())).getJSONObject("param_v2")
+            val dismiss = JSONObject(HyperIslandPayload.dismissSystem(snapshot, emptyList())).getJSONObject("param_v2")
             val island = dismiss.getJSONObject("param_island")
             assertTrue(island.getBoolean("dismissIsland"))
             assertTrue(island.getBoolean("needCloseAnimation"))
@@ -121,12 +122,12 @@ class HyperIslandTest {
             WorkProgress("等待确认上传", confirmationTitle = "上传"), taskId = 7L,
             category = TaskCategory.UPLOAD, confirmationTitle = "上传")
         for (expand in listOf(false, true)) {
-            val custom = JSONObject(HyperIslandPayload.buildCustom(snapshot, expand))
-            assertEquals(expand, custom.getBoolean("enableFloat"))
-            assertEquals(expand, custom.getBoolean("islandFirstFloat"))
-            assertTrue(custom.getBoolean("updatable"))
+            val native = JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "上传"), expand)).getJSONObject("param_v2")
+            assertEquals(expand, native.getBoolean("enableFloat"))
+            assertEquals(expand, native.getBoolean("islandFirstFloat"))
+            assertTrue(native.getBoolean("updatable"))
         }
-        val dismiss = JSONObject(HyperIslandPayload.dismissCustom(snapshot))
+        val dismiss = JSONObject(HyperIslandPayload.dismissSystem(snapshot, listOf("取消", "上传"))).getJSONObject("param_v2")
         assertFalse(dismiss.getBoolean("enableFloat"))
         assertFalse(dismiss.getBoolean("islandFirstFloat"))
         assertTrue(dismiss.getJSONObject("param_island").getBoolean("dismissIsland"))
