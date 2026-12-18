@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 private const val ACTION_CANCEL_TASK = "box.dicts.app.action.CANCEL_BACKGROUND_TASK"
 private const val ACTION_PAUSE_TASK = "box.dicts.app.action.PAUSE_BACKGROUND_TASK"
+private const val ACTION_CONFIRM_UPLOAD = "box.dicts.app.action.CONFIRM_UPLOAD"
 private const val ACTION_RESUME_TASK = "box.dicts.app.action.RESUME_BACKGROUND_TASK"
 private const val EXTRA_TASK_ID = "box.dicts.app.extra.BACKGROUND_TASK_ID"
 private const val EXTRA_TASK_OWNER = "box.dicts.app.extra.BACKGROUND_TASK_OWNER"
@@ -97,11 +98,18 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
             }
         }
     }
+    override fun beginUploadConfirmation(label: String, confirmTitle: String, onCancel: () -> Unit, onConfirm: () -> Unit,
+        summary: String?): ProgressLease =
+        beginCategorized(TaskCategory.UPLOAD, label, onCancel, onCancel, null, onConfirm, null).also {
+            it.update(WorkProgress(summary ?: "等待确认上传", confirmationTitle = confirmTitle))
+        }
+
     fun snapshot() = registry.snapshot()
     fun snapshots() = registry.snapshots()
     fun labels(): List<String> = registry.labels()
     fun handleNotificationAction(action: String?, id: Long) {
         when (action) {
+            ACTION_CONFIRM_UPLOAD -> registry.confirm(id)
             ACTION_CANCEL_TASK -> registry.cancel(id)
             ACTION_PAUSE_TASK -> registry.pause(id)
             ACTION_RESUME_TASK -> registry.resume(id)
@@ -142,7 +150,7 @@ class ForegroundTaskService : Service() {
         shuttingDown = false
         try {
             // Even already-finished short tasks must satisfy the foreground-start deadline.
-            postNotifications(forceForeground = true)
+            postNotifications()
             started = true
             if (intent?.action != null) {
                 runCatching {
@@ -151,17 +159,10 @@ class ForegroundTaskService : Service() {
                     }
                 }
                     .onFailure { android.util.Log.w("ForegroundTaskService", "无法执行后台任务通知操作", it) }
-                if (tasks.labels().isEmpty()) shutdown() else refresh()
-                return START_NOT_STICKY
             }
-            if (tasks.labels().isEmpty()) shutdown() else {
-                if (wakeLock?.isHeld != true) {
-                    wakeLock = requireNotNull(getSystemService(PowerManager::class.java))
-                        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, packageName + ":dictionary-tasks")
-                        .apply { setReferenceCounted(false); acquire(6 * 60 * 60 * 1000L) }
-                }
-            }
-        } catch (_: Exception) {
+            if (tasks.labels().isEmpty()) shutdown() else refresh()
+        } catch (error: Exception) {
+            android.util.Log.e("ForegroundTaskService", "无法维持后台任务前台服务", error)
             tasks.stopAll()
             shutdown()
         }
@@ -174,6 +175,7 @@ class ForegroundTaskService : Service() {
             return
         }
         try {
+            ensureWakeLock()
             postNotifications()
         } catch (error: Exception) {
             // The foreground service is already running. A failed refresh must not abort its work.
@@ -190,16 +192,17 @@ class ForegroundTaskService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
-    private fun postNotifications(forceForeground: Boolean = false) {
+    private fun postNotifications() {
         val snapshots = tasks.snapshots().ifEmpty { listOf(TaskNotification("词库处理", "任务已结束")) }
         val active = snapshots.map { it.category }.toSet()
         val primary = foregroundCategory?.takeIf { it in active } ?: snapshots.first().category
-        for (snapshot in snapshots) {
+        // Reassert the foreground owner before updating any secondary category.
+        for (snapshot in snapshots.sortedBy { if (it.category == primary) 0 else 1 }) {
             val category = snapshot.category
             val island = islands.getOrPut(category) { HyperIslandDelivery(this, category.notificationId) }
             val ordinary = notification(snapshot)
             val prepared = island.prepare(snapshot, NotificationAppearance.apply(this, snapshot, ordinary))
-            if (category == primary && (forceForeground || foregroundCategory != primary)) {
+            if (category == primary) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(category.notificationId, prepared, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
                 } else startForeground(category.notificationId, prepared)
@@ -227,6 +230,8 @@ class ForegroundTaskService : Service() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
         snapshot.taskId?.let { taskId ->
             if (snapshot.supportsCancel) builder.addAction(0, "取消", taskAction(taskId, ACTION_CANCEL_TASK, 1))
+            if (snapshot.confirmationTitle != null) builder.addAction(0, snapshot.confirmationTitle,
+                taskAction(taskId, ACTION_CONFIRM_UPLOAD, 3))
             if (snapshot.category != TaskCategory.DICTIONARY && snapshot.supportsPauseResume) {
                 val action = if (snapshot.paused) ACTION_RESUME_TASK else ACTION_PAUSE_TASK
                 builder.addAction(0, if (snapshot.paused) "继续" else "暂停", taskAction(taskId, action, 2))
@@ -241,7 +246,7 @@ class ForegroundTaskService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             builder.addAction(0, "上传", uploadOptions)
         }
-        snapshot.progress?.let { progress ->
+        snapshot.progress?.takeUnless { snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null }?.let { progress ->
             builder.setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .setProgress(100, progress.percent ?: 0, progress.percent == null)
         }
@@ -253,12 +258,19 @@ class ForegroundTaskService : Service() {
         shutdown()
     }
     private fun shutdown() {
+        if (shuttingDown) return
         shuttingDown = true
         started = false
         releaseWakeLock()
-        closeNotifications()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        val animated = closeNotifications()
+        stopForeground(if (animated) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+    private fun ensureWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        wakeLock = requireNotNull(getSystemService(PowerManager::class.java))
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, packageName + ":dictionary-tasks")
+            .apply { setReferenceCounted(false); acquire(6 * 60 * 60 * 1000L) }
     }
     private fun releaseWakeLock() {
         wakeLock?.let { if (it.isHeld) it.release() }
@@ -274,10 +286,15 @@ class ForegroundTaskService : Service() {
         releaseWakeLock()
         super.onDestroy()
     }
-    private fun closeNotifications() {
-        islands.values.forEach { it.close(removeNotification = true) }
+    private fun closeNotifications(): Boolean {
+        var foregroundAnimating = false
+        islands.forEach { (category, island) ->
+            val animated = island.close(removeNotification = true)
+            if (category == foregroundCategory) foregroundAnimating = animated
+        }
         islands.clear()
         foregroundCategory = null
+        return foregroundAnimating
     }
 }
 

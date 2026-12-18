@@ -112,6 +112,26 @@ data class DownloadTaskProgress(
         DownloadPhase.EXTRACTING, DownloadPhase.WRITING, DownloadPhase.COMPLETE) || downloadedBytes > 0L
 }
 
+/** File-local counters restart on retries. The first positive count may include restored blocks. */
+internal class DownloadSpeedMeter {
+    private var lastBytes = 0L
+    private var sampleBytes = 0L
+    private var sampleTimeMs = 0L
+    private var bytesPerSecond: Long? = null
+
+    fun sample(bytes: Long, nowMs: Long): Long? {
+        val reset = lastBytes == 0L || bytes < lastBytes
+        lastBytes = bytes
+        val elapsed = nowMs - sampleTimeMs
+        if (reset || elapsed >= 500L) {
+            bytesPerSecond = if (reset) null else (bytes - sampleBytes) * 1000L / elapsed
+            sampleBytes = bytes
+            sampleTimeMs = nowMs
+        }
+        return bytesPerSecond
+    }
+}
+
 /** Execute in saved list order. Stop once; never replay an uncertain or completed operation. */
 internal object DownloadBatch {
     fun selected(tasks: List<DownloadTask>, ids: Set<String>): List<DownloadTask> = tasks.filter { it.id in ids }

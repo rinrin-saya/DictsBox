@@ -3,9 +3,11 @@ package box.dicts.app.data.cloud
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import box.dicts.app.data.BackgroundWork
+import box.dicts.app.data.DownloadTransfer
 import box.dicts.app.data.ReportProgress
 import box.dicts.app.data.WorkProgress
 import box.dicts.app.data.TASK_ACTION_UPLOAD_OPTIONS
@@ -79,16 +81,18 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     private val autoSave = ConfigurationAutosaver(::persistConfiguration, { error ->
         _state.update { it.copy(error = error.message ?: "自动保存失败") }
     })
+    private var confirmationLease: java.io.Closeable? = null
     private var uploadProfile: CloudProfile? = null
     private var job: Job? = null
     @Volatile private var worker: Job? = null
+    @Volatile private var activeDownloadClient: GitHubCloudClient? = null
     @Volatile private var cleared = false
     private var uploadClient: GitHubCloudClient? = null
     private var uploadSources: UploadSources? = null
     private var downloaded = emptyMap<String, File>()
     private var install: CloudDirectoryStore.InstallPlan? = null
     private val stages = File(context.cacheDir, "cloud-staging")
-    // Paused bytes may resume until Android clears/evicts cache; never resume SAF writes.
+    // Retired block caches are only opened for safe cleanup; new downloads use stages.
     private val downloadResumes = File(context.cacheDir, "cloud-downloads")
     private val legacyDownloadResumes = File(context.noBackupFilesDir, "cloud-downloads")
     private val backups = File(context.noBackupFilesDir, "cloud-recovery").apply { mkdirs() }
@@ -98,9 +102,9 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     fun reloadConfiguration() {
         launchOperation("读取配置", requiresConfiguration = false, foreground = false) {
             try {
-                if (!DownloadCacheMaintenance.migrateLegacy(legacyDownloadResumes, downloadResumes)) {
-                    notice("部分旧下载断点尚未迁移，将在下次读取配置时重试")
-                }
+                val oldCachesCleaned = listOf(legacyDownloadResumes, downloadResumes)
+                    .map(DownloadCacheMaintenance::discardLegacy).all { it }
+                if (!oldCachesCleaned) notice("部分旧下载缓存未能清理，将在下次读取配置时重试")
                 val saved = preferences.load()
                 configuration.replaceLoaded(Configuration(saved.profile, saved.token.takeIf { saved.error == null },
                     saved.downloadToken.takeIf { saved.downloadError == null }))
@@ -209,6 +213,16 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                     withContext(Dispatchers.IO) { pruneStages() }
                     worker = null
                     _state.update { it.copy(busy = false, uploading = false, cancellable = true, backups = backups.listFiles()?.count { file -> File(file, "READY").isFile && File(file, "restore.json").isFile } ?: 0) }
+                    withContext(Dispatchers.Main.immediate) {
+                        val preview = _state.value.upload
+                        if (upload && preview != null && confirmationLease == null && !cleared) {
+                            confirmationLease = backgroundWork.beginUploadConfirmation("确认上传",
+                                if (preview.conflicts.isNotEmpty()) "覆盖" else "上传",
+                                onCancel = { if (!_state.value.busy && _state.value.upload === preview) dismissUpload() },
+                                onConfirm = { if (!_state.value.busy && _state.value.upload === preview) confirmUpload(preview.conflicts.isNotEmpty()) },
+                                summary = "新增 ${preview.added.size} · 修改 ${preview.changed.size}")
+                        }
+                    }
                 }
             }
             }
@@ -247,15 +261,23 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     }
 
     override fun onCleared() {
+        confirmationLease?.close()
+        confirmationLease = null
         cleared = true
         job?.cancel()
+        activeDownloadClient?.cancelActiveDownload()
         autoSave.close()
         // An active operation cleans after its streams close; otherwise there is no IO to race.
         if (!_state.value.busy) pruneStages()
         super.onCleared()
     }
 
-    fun cancel() { if (_state.value.cancellable) job?.cancel() }
+    fun cancel() {
+        if (_state.value.cancellable) {
+            job?.cancel()
+            activeDownloadClient?.cancelActiveDownload()
+        }
+    }
 
     fun openUploadOptions() { _state.update { it.copy(uploadPageRequest = it.uploadPageRequest + 1) } }
 
@@ -373,12 +395,15 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     }
 
     fun dismissUpload() {
+        confirmationLease?.close()
+        confirmationLease = null
         uploadClient = null; uploadSources = null; uploadProfile = null
         _state.update { it.copy(upload = null) }
     }
 
     /** The Upload button performs its scan internally; no separate preview action is exposed. */
-    fun prepareUpload() = launchOperation("检查上传文件", upload = true) {
+    fun prepareUpload() = launchOperation("检查文件", upload = true) { report ->
+        report(WorkProgress("检查文件"))
         dismissUpload()
         val profile = _state.value.profile
         profile.commitIdentity() // Validate restored metadata before reading files or contacting GitHub.
@@ -387,11 +412,16 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         val sources = uploadStore.uploadSources(Uri.parse(profile.sourceTree), blacklist)
         val connection = client()
         val last = profile.lastCommit.takeIf { profile.lastTarget == profile.targetKey() && it.isNotEmpty() }
+        connection.onCheckProgress = { completed, total ->
+            report(WorkProgress("检查文件 · $completed/$total", if (total > 0) (completed * 100L / total).toInt() else null))
+        }
         val preview = connection.previewUploadSources(profile.location(), sources, last)
         if (preview.remoteAhead.isNotEmpty()) throw CloudException("远端已有更新，请先下载对齐：\n" + preview.remoteAhead.take(10).joinToString("\n"))
         if (!preview.hasChanges) { notice("没有需要上传的更改"); return@launchOperation }
         uploadSources = sources; uploadClient = connection; uploadProfile = profile
-        _state.update { it.copy(upload = preview) }
+        withContext(Dispatchers.Main.immediate) {
+            _state.update { it.copy(upload = preview) }
+        }
     }
 
     fun confirmUpload(allowConflicts: Boolean) = launchOperation("上传中", upload = true) { report ->
@@ -406,6 +436,9 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         dismissUpload() // Consume the plan even when a later verification/write fails.
         // The client outlives the preview job. Bind progress to the confirmation lease only.
         report(WorkProgress("核对文件"))
+        connection.onCheckProgress = { completed, total ->
+            report(WorkProgress("核对文件 · $completed/$total", if (total > 0) (completed * 100L / total).toInt() else null))
+        }
         connection.onUploadProgress = { completed, total ->
             _state.update { it.copy(uploadedFiles = completed, uploadTotalFiles = total) }
             report(WorkProgress.upload(completed, total))
@@ -517,9 +550,7 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
                     if (terminalCleanup) {
                         // Writers have returned: release the final task as well as its predecessors.
                         clearDownload()
-                        val stagesCleaned = pruneStages()
-                        val checkpointsCleaned = DownloadCacheMaintenance.discardTask(downloadResumes, task.id)
-                        if (!stagesCleaned || !checkpointsCleaned) taskProgress(task.id) { progress ->
+                        if (!pruneStages()) taskProgress(task.id) { progress ->
                             progress.copy(message = listOf(progress.message, "部分下载缓存未能清理，将在下次任务或启动时重试")
                                 .filter { it.isNotBlank() }.joinToString("；"))
                         }
@@ -533,19 +564,22 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
         report: ReportProgress): Boolean {
         var offset = 0L
         var repositoryTotal: Long? = null
+        val speed = DownloadSpeedMeter()
         val connection = GitHubCloudClient(configuration.current().downloadToken.orEmpty(), { message ->
             status(message)
             taskProgress(task.id) { it.copy(message = message) }
         }, ::check, { bytes, total ->
+            val transfer = DownloadTransfer(offset + bytes, repositoryTotal ?: total,
+                speed.sample(bytes, SystemClock.elapsedRealtime()))
             taskProgress(task.id) { it.copy(phase = DownloadPhase.DOWNLOADING,
-                downloadedBytes = offset + bytes, totalBytes = repositoryTotal ?: total) }
+                downloadedBytes = transfer.downloadedBytes, totalBytes = transfer.totalBytes) }
             val fraction = _state.value.downloadProgress[task.id]?.indicatorProgress
-            report(WorkProgress("下载中", fraction?.let { (it * 100).toInt() }))
+            report(WorkProgress("下载中", fraction?.let { (it * 100).toInt() }, download = transfer))
         }).apply {
-            resumeDirectory = downloadResumes
-            resumeNamespace = task.id
             downloadConnectionFactory?.let { connectionFactory = it }
         }
+        activeDownloadClient = connection
+        try {
         if (selectedAsset != null) {
             stagePackage(connection.download(selectedAsset, File(stage(), "payload")), selectedAsset.name, task.id, report)
             return true
@@ -593,6 +627,9 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
             }
         }
         return true
+        } finally {
+            if (activeDownloadClient === connection) activeDownloadClient = null
+        }
     }
 
     fun stripOuterDirectory() {

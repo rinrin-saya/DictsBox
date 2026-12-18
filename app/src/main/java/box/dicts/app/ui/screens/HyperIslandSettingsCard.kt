@@ -12,7 +12,6 @@ import androidx.compose.ui.unit.sp
 import box.dicts.app.data.HyperIslandSettings
 import box.dicts.app.data.DictUiState
 import box.dicts.app.data.NotificationStyle
-import box.dicts.app.data.IslandMode
 import box.dicts.app.data.IslandShizuku
 import box.dicts.app.ui.components.DictCard
 import box.dicts.app.ui.theme.DictTheme
@@ -37,19 +36,14 @@ internal fun NotificationSettingsScreen(state: DictUiState, onBack: () -> Unit) 
     val store = remember { HyperIslandSettings.get(context) }
     val style by store.style.collectAsState()
     val shizuku by store.shizuku.collectAsState()
-    val route by store.route.collectAsState()
     var menuOpen by remember { mutableStateOf(false) }
     val styleAnchor = rememberGlassPopupAnchor()
     val pageBackdrop = rememberBarBackdrop(state.blurBars)
     BackHandler(enabled = menuOpen) { menuOpen = false }
-    val selectImplementation: (IslandMode) -> Unit = { implementation ->
-        if (implementation == IslandMode.SHIZUKU) {
-            store.setShizuku(true)
-            if (!IslandShizuku.ready()) {
-                Toast.makeText(context, IslandShizuku.requestPermission(), Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            store.selectRoute(implementation)
+    val setShizuku: (Boolean) -> Unit = { enabled ->
+        store.setShizuku(enabled)
+        if (enabled && !IslandShizuku.ready()) {
+            Toast.makeText(context, IslandShizuku.requestPermission(), Toast.LENGTH_SHORT).show()
         }
     }
     Box(Modifier.fillMaxSize()) {
@@ -73,23 +67,13 @@ internal fun NotificationSettingsScreen(state: DictUiState, onBack: () -> Unit) 
                             onClick = { menuOpen = true },
                         )
                         if (style == NotificationStyle.HYPER_ISLAND) {
-                            for (implementation in listOf(IslandMode.SHIZUKU, IslandMode.AUROGON, IslandMode.DIRECT)) {
-                                val checked = if (implementation == IslandMode.SHIZUKU) shizuku
-                                    else !shizuku && route == implementation
-                                BasicComponent(
-                                    title = if (implementation == IslandMode.SHIZUKU)
-                                        "绕过超级岛限制（仅 Shizuku）" else implementation.title,
-                                    summary = if (implementation == IslandMode.SHIZUKU)
-                                        "绕过超级岛系统签名验证限制" else null,
-                                    insideMargin = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
-                                    endActions = {
-                                        DictSwitch(checked) { enabled ->
-                                            if (enabled) selectImplementation(implementation)
-                                        }
-                                    },
-                                    onClick = { selectImplementation(implementation) },
-                                )
-                            }
+                            BasicComponent(
+                                title = "绕过超级岛限制（仅 Shizuku）",
+                                summary = "绕过超级岛系统签名验证限制",
+                                insideMargin = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
+                                endActions = { DictSwitch(shizuku) { setShizuku(it) } },
+                                onClick = { setShizuku(!shizuku) },
+                            )
                         }
                     }
                 }
