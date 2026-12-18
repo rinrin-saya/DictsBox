@@ -116,6 +116,26 @@ class HyperIslandTest {
         }
     }
 
+    @Test fun uploadConfirmationUsesSystemTextButtonsWithoutAppColors() {
+        val snapshot = TaskNotification("确认上传", "新增 0 个，修改 1 个",
+            WorkProgress("等待确认上传", confirmationTitle = "上传"), taskId = 7L,
+            category = TaskCategory.UPLOAD, confirmationTitle = "上传")
+        val param = JSONObject(HyperIslandPayload.buildCustom(snapshot, expand = true, actionTitles = listOf("取消", "上传")))
+        val buttons = param.getJSONArray("textButton")
+        assertEquals(2, buttons.length())
+        assertEquals("取消", buttons.getJSONObject(0).getString("actionTitle"))
+        assertEquals("miui.focus.action_0", buttons.getJSONObject(0).getString("action"))
+        assertEquals("上传", buttons.getJSONObject(1).getString("actionTitle"))
+        assertEquals("miui.focus.action_1", buttons.getJSONObject(1).getString("action"))
+        for (index in 0 until buttons.length()) {
+            assertFalse(buttons.getJSONObject(index).has("actionBgColor"))
+            assertFalse(buttons.getJSONObject(index).has("actionTitleColor"))
+        }
+        assertEquals("新增 0 个，修改 1 个", param.getJSONObject("param_island")
+            .getJSONObject("bigIslandArea").getJSONObject("imageTextInfoLeft")
+            .getJSONObject("textInfo").getString("content"))
+    }
+
     @Test fun confirmationExpansionUsesBothOfficialFlagsAndDismissalNeverExpands() {
         val snapshot = TaskNotification("确认上传", "等待确认上传",
             WorkProgress("等待确认上传", confirmationTitle = "上传"), taskId = 7L,
