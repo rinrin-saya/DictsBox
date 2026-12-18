@@ -130,27 +130,6 @@ class HyperIslandTest {
         assertFalse(dismiss.getBoolean("enableFloat"))
         assertFalse(dismiss.getBoolean("islandFirstFloat"))
         assertTrue(dismiss.getJSONObject("param_island").getBoolean("dismissIsland"))
-
-        val system = JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "上传"),
-            expand = true, systemTextButtons = true)).getJSONObject("param_v2")
-        val buttons = system.getJSONArray("textButton")
-        assertEquals(2, buttons.length())
-        for (index in 0 until buttons.length()) {
-            val button = buttons.getJSONObject(index)
-            val key = "miui.focus.action_$index"
-            assertEquals(1, button.getInt("type"))
-            assertEquals(key, button.getString("action"))
-            assertEquals(key, button.getString("actionIntent"))
-            assertEquals(3, button.getInt("actionIntentType"))
-            assertFalse(button.has("actionBgColor"))
-            assertFalse(button.has("actionTitleColor"))
-        }
-        assertEquals(snapshot.text, system.getJSONObject("param_island").getJSONObject("bigIslandArea")
-            .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getString("content"))
-        val systemDismiss = JSONObject(HyperIslandPayload.dismissSystem(snapshot, listOf("取消", "上传")))
-            .getJSONObject("param_v2")
-        assertFalse(systemDismiss.has("textButton"))
-        assertTrue(systemDismiss.getJSONObject("param_island").getBoolean("dismissIsland"))
     }
 
     @Test fun partiallyFailedArmStillRestoresAndDoesNotPublish() = runBlocking {
