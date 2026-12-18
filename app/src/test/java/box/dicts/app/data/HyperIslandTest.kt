@@ -89,7 +89,7 @@ class HyperIslandTest {
     }
 
     @Test fun uploadCheckingShowsRingWithoutInventingAPercentage() {
-        val param = JSONObject(HyperIslandPayload.buildCustom(TaskNotification("检查上传文件", "枚举文件",
+        val param = JSONObject(HyperIslandPayload.buildCustom(TaskNotification("检查文件", "枚举文件",
             WorkProgress("枚举文件"), category = TaskCategory.UPLOAD)))
         val ring = param.getJSONObject("param_island").getJSONObject("bigIslandArea").getJSONObject("progressTextInfo")
         assertEquals("", ring.getJSONObject("textInfo").getString("title"))
@@ -114,6 +114,22 @@ class HyperIslandTest {
             assertEquals(running.getJSONObject("param_island").getJSONObject("bigIslandArea").toString(),
                 island.getJSONObject("bigIslandArea").toString())
         }
+    }
+
+    @Test fun confirmationExpansionUsesBothOfficialFlagsAndDismissalNeverExpands() {
+        val snapshot = TaskNotification("确认上传", "等待确认上传",
+            WorkProgress("等待确认上传", confirmationTitle = "上传"), taskId = 7L,
+            category = TaskCategory.UPLOAD, confirmationTitle = "上传")
+        for (expand in listOf(false, true)) {
+            val custom = JSONObject(HyperIslandPayload.buildCustom(snapshot, expand))
+            assertEquals(expand, custom.getBoolean("enableFloat"))
+            assertEquals(expand, custom.getBoolean("islandFirstFloat"))
+            assertTrue(custom.getBoolean("updatable"))
+        }
+        val dismiss = JSONObject(HyperIslandPayload.dismissCustom(snapshot))
+        assertFalse(dismiss.getBoolean("enableFloat"))
+        assertFalse(dismiss.getBoolean("islandFirstFloat"))
+        assertTrue(dismiss.getJSONObject("param_island").getBoolean("dismissIsland"))
     }
 
     @Test fun partiallyFailedArmStillRestoresAndDoesNotPublish() = runBlocking {

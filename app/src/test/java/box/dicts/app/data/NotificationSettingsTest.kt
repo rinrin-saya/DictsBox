@@ -28,7 +28,6 @@ class NotificationSettingsTest {
         settings.selectStyle(NotificationStyle.HYPER_ISLAND)
         assertEquals(IslandMode.SHIZUKU, settings.mode.value)
         settings.setShizuku(false)
-        settings.selectRoute(IslandMode.DIRECT)
         assertEquals(IslandMode.DIRECT, settings.mode.value)
         settings.setShizuku(true)
         settings.setShizuku(false)
@@ -42,25 +41,27 @@ class NotificationSettingsTest {
         assertFalse(reopened.shizuku.value)
     }
 
-    @Test fun selectingAnImplementationReplacesShizukuAndPersistsTheChoice() {
+    @Test fun retiredLocalRoutesUseDirectDeliveryAndKeepTheRecoveryMarker() {
         val context = RuntimeEnvironment.getApplication()
-        context.getSharedPreferences("hyper-island", Context.MODE_PRIVATE).edit().clear().commit()
-        val settings = HyperIslandSettings(context)
-        settings.selectStyle(NotificationStyle.HYPER_ISLAND)
-        settings.setShizuku(true)
-        assertEquals(IslandMode.SHIZUKU, settings.mode.value)
-
-        settings.selectRoute(IslandMode.DIRECT)
-        assertFalse(settings.shizuku.value)
-        assertEquals(IslandMode.DIRECT, settings.mode.value)
-        assertEquals(IslandMode.DIRECT, HyperIslandSettings(context).mode.value)
-
-        settings.setShizuku(true)
-        assertEquals(IslandMode.SHIZUKU, settings.mode.value)
-        settings.selectRoute(IslandMode.AUROGON)
-        assertFalse(settings.shizuku.value)
-        assertEquals(IslandMode.AUROGON, settings.mode.value)
-        assertEquals(IslandMode.AUROGON, HyperIslandSettings(context).mode.value)
+        val prefs = context.getSharedPreferences("hyper-island", Context.MODE_PRIVATE)
+        for (legacy in listOf(true, false)) {
+            for (route in listOf("AUROGON", "DIRECT")) {
+                val editor = prefs.edit().clear().putBoolean("aurogon-needs-restore", true)
+                if (legacy) editor.putString("mode", route)
+                else editor.putString("style", "HYPER_ISLAND").putString("local-route", route)
+                editor.commit()
+                val settings = HyperIslandSettings(context)
+                assertEquals(NotificationStyle.HYPER_ISLAND, settings.style.value)
+                assertFalse(settings.shizuku.value)
+                assertEquals(IslandMode.DIRECT, settings.mode.value)
+                assertTrue(settings.aurogonNeedsRestore)
+                settings.setShizuku(true)
+                assertEquals(IslandMode.SHIZUKU, settings.mode.value)
+                settings.setShizuku(false)
+                assertEquals(IslandMode.DIRECT, HyperIslandSettings(context).mode.value)
+                assertTrue(HyperIslandSettings(context).aurogonNeedsRestore)
+            }
+        }
     }
 
     @Test fun hidingAndRevealingEntryPreservesNotificationChoicesAcrossReopens() {
@@ -68,7 +69,6 @@ class NotificationSettingsTest {
         context.getSharedPreferences("hyper-island", Context.MODE_PRIVATE).edit().clear().commit()
         val settings = HyperIslandSettings(context)
         settings.selectStyle(NotificationStyle.HYPER_ISLAND)
-        settings.selectRoute(IslandMode.DIRECT)
         settings.setShizuku(true)
         assertTrue(settings.toggleNotificationVisibility())
         assertFalse(settings.toggleNotificationVisibility())
@@ -77,14 +77,12 @@ class NotificationSettingsTest {
         assertFalse(hidden.notificationUnlocked.value)
         assertEquals(NotificationStyle.HYPER_ISLAND, hidden.style.value)
         assertEquals(IslandMode.SHIZUKU, hidden.mode.value)
-        assertEquals(IslandMode.DIRECT, hidden.route.value)
         assertTrue(hidden.toggleNotificationVisibility())
 
         val visible = HyperIslandSettings(context)
         assertTrue(visible.notificationUnlocked.value)
         assertEquals(NotificationStyle.HYPER_ISLAND, visible.style.value)
         assertEquals(IslandMode.SHIZUKU, visible.mode.value)
-        assertEquals(IslandMode.DIRECT, visible.route.value)
     }
 
     @Test fun existingDefaultRetainsLiveActivityAndHidesEntry() {
@@ -130,6 +128,72 @@ class NotificationSettingsTest {
                 assertEquals((36 * context.resources.displayMetrics.density).toInt(), first.layoutParams.height)
                 val second = view.findViewById<android.widget.TextView>(box.dicts.app.R.id.island_action_second)
                 assertEquals(if (category == TaskCategory.DICTIONARY) android.view.View.GONE else android.view.View.VISIBLE, second.visibility)
+            }
+        } finally { delivery.close() }
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun expandedRingKeepsItsCenterEmptyAndStartsClockwiseAtThreeOclock() {
+        val context = RuntimeEnvironment.getApplication()
+        val delivery = HyperIslandDelivery(context, 19005)
+        try {
+            val notification = android.app.Notification.Builder(context, TaskCategory.UPLOAD.channelId)
+                .setSmallIcon(context.applicationInfo.icon).build()
+            for (percent in listOf(0, 1, 25, 65, 100)) {
+                val view = delivery.expandedView(TaskNotification("检查文件", "检查文件",
+                    WorkProgress("检查文件", percent), category = TaskCategory.UPLOAD), notification)
+                    .apply(context, android.widget.FrameLayout(context))
+                val ring = view.findViewById<android.widget.ImageView>(box.dicts.app.R.id.island_progress)
+                val bitmap = (ring.drawable as android.graphics.drawable.BitmapDrawable).bitmap
+                for (x in 64..128) for (y in 64..128) {
+                    assertEquals(0, android.graphics.Color.alpha(bitmap.getPixel(x, y)))
+                }
+                assertEquals(percent.toString(), ring.contentDescription.toString())
+                if (percent == 25) {
+                    assertEquals(android.graphics.Color.rgb(52, 130, 255), bitmap.getPixel(157, 157))
+                    assertEquals(android.graphics.Color.rgb(64, 81, 108), bitmap.getPixel(157, 35))
+                }
+            }
+        } finally { delivery.close() }
+    }
+
+    @Test fun uploadConfirmationRequestsExpansionOnlyOnItsFirstSuccessfulPublication() {
+        val context = RuntimeEnvironment.getApplication()
+        val id = 19006
+        val manager = context.getSystemService(android.app.NotificationManager::class.java)
+        val delivery = HyperIslandDelivery(context, id)
+        try {
+            val notification = android.app.Notification.Builder(context, TaskCategory.UPLOAD.channelId)
+                .setSmallIcon(context.applicationInfo.icon).build()
+            val owner = HyperIslandDelivery::class.java.getDeclaredField("ownership").apply { isAccessible = true }
+            val last = HyperIslandDelivery::class.java.getDeclaredField("last").apply { isAccessible = true }
+            val publish = HyperIslandDelivery::class.java.getDeclaredMethod("publish", last.type,
+                java.lang.Boolean.TYPE, IslandMode::class.java).apply { isAccessible = true }
+            val checking = TaskNotification("检查文件", "检查文件", WorkProgress("检查文件", 100),
+                taskId = 1L, category = TaskCategory.UPLOAD)
+            val confirmation = checking.copy(title = "确认上传", text = "等待确认上传",
+                progress = WorkProgress("等待确认上传", confirmationTitle = "上传"), confirmationTitle = "上传")
+            synchronized(owner.get(delivery)) {
+                fun send(snapshot: TaskNotification, island: Boolean = true): Boolean {
+                    delivery.submit(snapshot, notification)
+                    publish.invoke(delivery, last.get(delivery), island, HyperIslandSettings.get(context).mode.value)
+                    val sent = manager.activeNotifications.single { it.id == id }.notification
+                    if (!island) return sent.extras.containsKey("miui.focus.param.custom")
+                    val param = org.json.JSONObject(sent.extras.getString("miui.focus.param.custom"))
+                    val expand = param.getBoolean("enableFloat")
+                    assertEquals(expand, param.getBoolean("islandFirstFloat"))
+                    assertEquals(!expand, sent.extras.getBoolean("miui.island.updateNoFloat"))
+                    return expand
+                }
+                assertFalse(send(checking))
+                assertFalse(send(confirmation, island = false)) // Ordinary fallback must not consume the request.
+                assertTrue(send(confirmation))
+                assertFalse(send(confirmation))
+                assertFalse(send(confirmation.copy(paused = true)))
+                assertFalse(send(confirmation.copy(taskId = 2L, category = TaskCategory.DOWNLOAD)))
+                assertTrue(send(confirmation.copy(taskId = 2L)))
+                assertFalse(send(confirmation.copy(taskId = 2L)))
             }
         } finally { delivery.close() }
     }
@@ -296,7 +360,7 @@ class NotificationSettingsTest {
         try {
             val notification = android.app.Notification.Builder(context, TaskCategory.UPLOAD.channelId)
                 .setSmallIcon(context.applicationInfo.icon).build()
-            val view = delivery.expandedView(TaskNotification("检查上传文件", "枚举文件",
+            val view = delivery.expandedView(TaskNotification("检查文件", "枚举文件",
                 WorkProgress("枚举文件"), category = TaskCategory.UPLOAD), notification)
                 .apply(context, android.widget.FrameLayout(context))
             val ring = view.findViewById<android.widget.ImageView>(box.dicts.app.R.id.island_progress)

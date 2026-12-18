@@ -394,8 +394,8 @@ class CloudViewModel(context: Context, private val backgroundWork: BackgroundWor
     }
 
     /** The Upload button performs its scan internally; no separate preview action is exposed. */
-    fun prepareUpload() = launchOperation("检查上传文件", upload = true) { report ->
-        report(WorkProgress("枚举上传文件"))
+    fun prepareUpload() = launchOperation("检查文件", upload = true) { report ->
+        report(WorkProgress("检查文件"))
         dismissUpload()
         val profile = _state.value.profile
         profile.commitIdentity() // Validate restored metadata before reading files or contacting GitHub.

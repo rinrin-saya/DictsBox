@@ -3,12 +3,12 @@ package box.dicts.app.data
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Xiaomi Focus V3 wire format; shared by all three delivery modes. */
+/** Xiaomi Focus V3 wire format for ordinary and Shizuku-assisted delivery. */
 internal object HyperIslandPayload {
     fun compactPercent(percent: Int): String = "$percent%"
 
-    fun buildCustom(snapshot: TaskNotification): String {
-        val param = JSONObject(build(snapshot, emptyList())).getJSONObject("param_v2")
+    fun buildCustom(snapshot: TaskNotification, expand: Boolean = false): String {
+        val param = JSONObject(build(snapshot, emptyList(), expand)).getJSONObject("param_v2")
         param.remove("coverInfo")
         param.remove("picInfo")
         return param.toString()
@@ -18,7 +18,7 @@ internal object HyperIslandPayload {
         getJSONObject("param_island").put("dismissIsland", true).put("needCloseAnimation", true)
     }.toString()
 
-    fun build(snapshot: TaskNotification, actionTitles: List<String>): String {
+    fun build(snapshot: TaskNotification, actionTitles: List<String>, expand: Boolean = false): String {
         val percent = snapshot.progress?.percent?.coerceIn(0, 100)
         val short = if (snapshot.paused) "已暂停" else percent?.let(::compactPercent) ?: "处理中"
         val pic = JSONObject().put("type", 1).put("pic", "miui.focus.pic_logo")
@@ -51,8 +51,9 @@ internal object HyperIslandPayload {
             actions.put(action)
         }
         val param = JSONObject().put("protocol", 3).put("business", "dictsbox_" + snapshot.category.channelId)
-            .put("updatable", true).put("ticker", short).put("enableFloat", false)
-            .put("islandFirstFloat", false).put("isShowNotification", true)
+            .put("updatable", true).put("ticker", short)
+            // Official guide: enableFloat is for updates; islandFirstFloat covers a new notification.
+            .put("enableFloat", expand).put("islandFirstFloat", expand).put("isShowNotification", true)
             .put("showSmallIcon", false)
             // Cover artwork has no chat-avatar application badge.
             .put("coverInfo", JSONObject().put("picCover", "miui.focus.pic_logo")

@@ -38,6 +38,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     private var closed = false
     @Volatile private var islandPublished = false
     private var last: Frame? = null
+    private var expandedConfirmation: Long? = null
     private val ringArtwork = mutableMapOf<Boolean, Pair<Int, Icon>>()
     @Volatile private var failedMode: IslandMode? = null
     @Volatile private var validatedMode: IslandMode? = null
@@ -68,7 +69,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     fun prepare(snapshot: TaskNotification, notification: Notification): Notification {
         claimNotification()
         val mode = settings.mode.value
-        return if (mode != IslandMode.OFF && failedMode != mode && settings.supported(context) &&
+        return if (mode != IslandMode.OFF && failedMode != mode && !settings.aurogonNeedsRestore && settings.supported(context) &&
             (mode != IslandMode.SHIZUKU || IslandShizuku.ready()) &&
             (mode == IslandMode.DIRECT || validatedMode == mode)) {
             runCatching { enrich(Frame(snapshot, notification)).also { islandPublished = true } }.getOrDefault(notification)
@@ -84,11 +85,17 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     }
     private fun publish(frame: Frame, island: Boolean, expectedMode: IslandMode) = synchronized(ownership) {
         if (closed || last !== frame || settings.mode.value != expectedMode) return@synchronized
-        val result = if (island) enrich(frame) else NotificationAppearance.apply(context, frame.snapshot, frame.notification)
+        val confirmation = frame.snapshot.taskId?.takeIf {
+            frame.snapshot.category == TaskCategory.UPLOAD && frame.snapshot.confirmationTitle != null && !frame.snapshot.paused
+        }
+        val expand = island && confirmation != null && expandedConfirmation != confirmation
+        val result = if (island) enrich(frame, expand) else NotificationAppearance.apply(context, frame.snapshot, frame.notification)
         manager.notify(notificationId, result)
+        // Consume only after notify succeeds. prepare() always stays quiet and does not consume this request.
+        if (expand) expandedConfirmation = confirmation
         islandPublished = island
     }
-    private fun enrich(frame: Frame): Notification {
+    private fun enrich(frame: Frame, expand: Boolean = false): Notification {
         val notification = NotificationAppearance.apply(context, frame.snapshot, frame.notification).clone()
         val resources = Bundle()
         notification.actions.orEmpty().forEachIndexed { index, action ->
@@ -106,8 +113,8 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         notification.extras.putParcelable("miui.focus.rv", expanded)
         notification.extras.putParcelable("miui.focus.rvNight", expanded)
         notification.extras.remove("miui.focus.param")
-        notification.extras.putString("miui.focus.param.custom", HyperIslandPayload.buildCustom(frame.snapshot))
-        notification.extras.putBoolean("miui.island.updateNoFloat", true)
+        notification.extras.putString("miui.focus.param.custom", HyperIslandPayload.buildCustom(frame.snapshot, expand))
+        notification.extras.putBoolean("miui.island.updateNoFloat", !expand)
         return notification
     }
     internal fun expandedView(snapshot: TaskNotification, notification: Notification): RemoteViews =
@@ -192,13 +199,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
                 paint.getTextBounds(text, 0, text.length, ink)
             }
             canvas.drawText(text, bounds.centerX() - ink.exactCenterX(), bounds.centerY() - ink.exactCenterY(), paint)
-        } else if (percent >= 0) {
-            paint.textAlign = Paint.Align.CENTER
-            paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            paint.textSize = if (percent == 100) 72f else 84f
-            val baseline = 96f - (paint.ascent() + paint.descent()) / 2f
-            canvas.drawText(percent.toString(), 96f, baseline, paint)
-        }
+        } // Expanded artwork intentionally leaves the ring's center empty.
         return Icon.createWithBitmap(bitmap).also { ringArtwork[compact] = percent to it }
     }
 
@@ -217,6 +218,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             return
         }
         if (failedMode == mode) return
+        check(IslandAurogonGate(context).restore()) { "旧版联网规则未能恢复，请重启手机后重试" }
         if (mode == IslandMode.DIRECT) {
             publish(frame, true, mode)
             settings.report("已提交直接发送通知；是否上岛请在手机上确认")
@@ -226,30 +228,23 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             publish(frame, true, mode)
             return
         }
-        check(!settings.aurogonNeedsRestore) { "存在未恢复的联网状态，请先点击恢复" }
-        var remote: IslandShizuku.Connection? = null
-        val local = IslandAurogonGate(context)
+        val remote = IslandShizuku.connect(context)
         try {
-            if (mode == IslandMode.SHIZUKU) remote = IslandShizuku.connect(context)
             if (synchronized(ownership) { closed } || settings.mode.value != mode) return
-            val connection = remote
             withIslandValidation(
                 arm = {
-                    if (connection != null) {
-                        val uid = context.packageManager.getPackageUid("com.xiaomi.xmsf", 0)
-                        check(connection.gate.arm(uid)) { "Shizuku 防火墙接口不可用，未发送超级岛通知" }
-                    } else local.arm()
+                    val uid = context.packageManager.getPackageUid("com.xiaomi.xmsf", 0)
+                    check(remote.gate.arm(uid)) { "Shizuku 防火墙接口不可用，未发送超级岛通知" }
                 },
                 publish = {
-                    synchronized(ownership) { last }?.let { current -> publish(current, true, mode) }
+                    synchronized(ownership) { last }?.let { current ->
+                        publish(current, true, mode)
+                    }
                 },
                 awaitValidation = { delay(220L) },
-                restore = {
-                    if (connection != null) runCatching { connection.gate.restore() }.getOrDefault(false)
-                    else local.restore()
-                },
+                restore = { runCatching { remote.gate.restore() }.getOrDefault(false) },
             )
-        } finally { remote?.release() }
+        } finally { remote.release() }
         validatedMode = mode
         settings.report("已提交实验通知并恢复联网规则；是否上岛请在手机上确认")
     }
