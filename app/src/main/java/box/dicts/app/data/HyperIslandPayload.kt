@@ -20,6 +20,14 @@ internal object HyperIslandPayload {
         getJSONObject("param_island").put("dismissIsland", true).put("needCloseAnimation", true)
     }.toString()
 
+    fun dismissSystem(snapshot: TaskNotification, actionTitles: List<String>): String =
+        JSONObject(build(snapshot, actionTitles, systemTextButtons = true)).apply {
+            getJSONObject("param_v2").apply {
+                remove("textButton")
+                getJSONObject("param_island").put("dismissIsland", true).put("needCloseAnimation", true)
+            }
+        }.toString()
+
     fun build(snapshot: TaskNotification, actionTitles: List<String>, expand: Boolean = false, systemTextButtons: Boolean = false): String {
         val percent = snapshot.progress?.percent?.coerceIn(0, 100)
         val confirmation = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
@@ -49,8 +57,11 @@ internal object HyperIslandPayload {
         val actions = JSONArray()
         actionTitles.withIndex().filter { snapshot.category != TaskCategory.DICTIONARY || it.value == "取消" }
             .take(2).forEach { (index, title) ->
-            val action = JSONObject().put("type", 2).put("actionTitle", title)
-                .put("action", "miui.focus.action_$index").put("clickWithCollapse", false)
+            val actionKey = "miui.focus.action_$index"
+            val action = JSONObject().put("type", if (systemTextButtons) 1 else 2)
+                .put("actionTitle", title).put("action", actionKey)
+            if (systemTextButtons) action.put("actionIntent", actionKey).put("actionIntentType", 3)
+            else action.put("clickWithCollapse", false)
             if (!systemTextButtons && (title == "暂停" || title == "继续" || title == "上传" || title == "覆盖" || snapshot.category == TaskCategory.DICTIONARY)) {
                 action.put("actionBgColor", "#3482FF").put("actionBgColorDark", "#3482FF")
                     .put("actionBgPressColor", "#2868CC").put("actionBgPressColorDark", "#2868CC")

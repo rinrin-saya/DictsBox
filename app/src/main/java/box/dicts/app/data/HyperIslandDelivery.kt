@@ -116,15 +116,17 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             notification.extras.putParcelable("miui.focus.rv.island.expand", expanded)
             notification.extras.putParcelable("miui.focus.rv", expanded)
             notification.extras.putParcelable("miui.focus.rvNight", expanded)
+            notification.extras.remove("miui.focus.param")
+            notification.extras.putString("miui.focus.param.custom", HyperIslandPayload.buildCustom(frame.snapshot, expand))
         } else {
-            // Let HyperOS render upload-confirmation text buttons from the native Focus payload.
+            // Native Focus template actions let SystemUI draw and theme the confirmation buttons.
             notification.extras.remove("miui.focus.rv.island.expand")
             notification.extras.remove("miui.focus.rv")
             notification.extras.remove("miui.focus.rvNight")
+            notification.extras.remove("miui.focus.param.custom")
+            notification.extras.putString("miui.focus.param", HyperIslandPayload.build(
+                frame.snapshot, confirmationActions.map { it.title.toString() }, expand, systemTextButtons = true))
         }
-        notification.extras.remove("miui.focus.param")
-        notification.extras.putString("miui.focus.param.custom",
-            HyperIslandPayload.buildCustom(frame.snapshot, expand, confirmationActions.map { it.title.toString() }))
         notification.extras.putBoolean("miui.island.updateNoFloat", !expand)
         return notification
     }
@@ -278,20 +280,24 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
                 if (removalOwners[notificationId] !== ownership) false else {
                     val dismiss = if (islandPublished && frame != null) runCatching {
                         enrich(frame).apply {
+                            val actionTitles = actions.orEmpty().map { it.title.toString() }
                             val nativeConfirmation = frame.snapshot.category == TaskCategory.UPLOAD &&
-                                frame.snapshot.confirmationTitle != null && actions.orEmpty().isNotEmpty()
+                                frame.snapshot.confirmationTitle != null && actionTitles.isNotEmpty()
                             actions = emptyArray()
                             if (nativeConfirmation) {
                                 extras.remove("miui.focus.rv.island.expand")
                                 extras.remove("miui.focus.rv")
                                 extras.remove("miui.focus.rvNight")
+                                extras.remove("miui.focus.param.custom")
+                                extras.putString("miui.focus.param",
+                                    HyperIslandPayload.dismissSystem(frame.snapshot, actionTitles))
                             } else {
                                 val inactive = expandedView(frame.snapshot, this)
                                 extras.putParcelable("miui.focus.rv.island.expand", inactive)
                                 extras.putParcelable("miui.focus.rv", inactive)
                                 extras.putParcelable("miui.focus.rvNight", inactive)
+                                extras.putString("miui.focus.param.custom", HyperIslandPayload.dismissCustom(frame.snapshot))
                             }
-                            extras.putString("miui.focus.param.custom", HyperIslandPayload.dismissCustom(frame.snapshot))
                             extras.remove("miui.focus.actions")
                         }
                     }.getOrNull() else null
