@@ -164,7 +164,7 @@ class HyperIslandTest {
         assertEquals(listOf("arm", "publish", "restore"), calls)
     }
 
-    @Test fun failedRestorationIsNotReportedAsSuccess() {
+    @Test fun failedRestorationIsNotReportedAsSuccess() = runBlocking {
         var failed = false
         try { withIslandValidation({}, {}, {}, { false }) }
         catch (_: IllegalStateException) { failed = true }
