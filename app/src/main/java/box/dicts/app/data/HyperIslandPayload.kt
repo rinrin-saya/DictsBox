@@ -7,10 +7,8 @@ import org.json.JSONObject
 internal object HyperIslandPayload {
     fun compactPercent(percent: Int): String = "$percent%"
 
-    fun buildCustom(snapshot: TaskNotification, expand: Boolean = false, actionTitles: List<String> = emptyList()): String {
-        val useSystemTextButtons = snapshot.category == TaskCategory.UPLOAD &&
-            snapshot.confirmationTitle != null && actionTitles.isNotEmpty()
-        val param = JSONObject(build(snapshot, actionTitles, expand, useSystemTextButtons)).getJSONObject("param_v2")
+    fun buildCustom(snapshot: TaskNotification, expand: Boolean = false): String {
+        val param = JSONObject(build(snapshot, emptyList(), expand)).getJSONObject("param_v2")
         param.remove("coverInfo")
         param.remove("picInfo")
         return param.toString()
