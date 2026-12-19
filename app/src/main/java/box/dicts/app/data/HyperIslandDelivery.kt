@@ -119,7 +119,14 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             notification.extras.putParcelable("miui.focus.rv.island.expand", expandedLight)
             notification.extras.putParcelable("miui.focus.rv", expandedLight)
             notification.extras.putParcelable("miui.focus.rvNight", expandedDark)
-            notification.extras.remove("miui.focus.param")
+            // Keep the native payload for the title, icon, buttons, collapsed island, and system chrome.
+            // The custom RemoteViews supplies only the dynamic description and progress artwork.
+            notification.extras.putString("miui.focus.param", HyperIslandPayload.build(
+                frame.snapshot,
+                notification.actions.orEmpty().map { it.title.toString() },
+                expand,
+                systemTextButtons = true,
+            ))
             notification.extras.putString("miui.focus.param.custom", HyperIslandPayload.buildCustom(frame.snapshot, expand))
         } else {
             // Native Focus template actions let SystemUI draw and theme the confirmation buttons.
@@ -309,8 +316,10 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
                                 manager.activeNotifications.firstOrNull { it.id == notificationId }?.notification
                             }.getOrNull()
                             (active ?: frame.notification).clone().apply {
+                                val actionTitles = actions.orEmpty().map { it.title.toString() }
                                 actions = emptyArray()
-                                extras.remove("miui.focus.param")
+                                extras.putString("miui.focus.param",
+                                    HyperIslandPayload.dismissSystem(frame.snapshot, actionTitles))
                                 extras.remove("miui.focus.actions")
                                 extras.putString("miui.focus.param.custom",
                                     HyperIslandPayload.dismissCustom(frame.snapshot))
