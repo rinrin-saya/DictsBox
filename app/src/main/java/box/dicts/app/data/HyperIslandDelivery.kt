@@ -111,10 +111,9 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
                 putParcelable("miui.focus.pic_progress_dark", progressRing(percent, compact = true, dark = true))
             }
         })
-        val confirmationActions = notification.actions.orEmpty().takeIf {
-            frame.snapshot.category == TaskCategory.UPLOAD && frame.snapshot.confirmationTitle != null
-        }?.take(2).orEmpty()
-        if (confirmationActions.isEmpty()) {
+        val confirmation = frame.snapshot.category == TaskCategory.UPLOAD && frame.snapshot.confirmationTitle != null
+        val confirmationActions = notification.actions.orEmpty().take(2)
+        if (!confirmation) {
             val expandedLight = expandedView(frame.snapshot, notification, dark = false)
             val expandedDark = expandedView(frame.snapshot, notification, dark = true)
             notification.extras.putParcelable("miui.focus.rv.island.expand", expandedLight)
@@ -293,7 +292,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
                         enrich(frame).apply {
                             val actionTitles = actions.orEmpty().map { it.title.toString() }
                             val nativeConfirmation = frame.snapshot.category == TaskCategory.UPLOAD &&
-                                frame.snapshot.confirmationTitle != null && actionTitles.isNotEmpty()
+                                frame.snapshot.confirmationTitle != null
                             actions = emptyArray()
                             if (nativeConfirmation) {
                                 extras.remove("miui.focus.rv.island.expand")
