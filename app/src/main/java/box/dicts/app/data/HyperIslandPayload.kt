@@ -7,6 +7,8 @@ import org.json.JSONObject
 internal object HyperIslandPayload {
     fun compactPercent(percent: Int): String = "$percent%"
 
+    private fun summaryTitle(snapshot: TaskNotification): String = snapshot.category.title
+
     fun dismissSystem(
         snapshot: TaskNotification, actionTitles: List<String>, description: String? = null, title: String? = null,
     ): String = JSONObject(build(snapshot, actionTitles, description = description, title = title)).apply {
