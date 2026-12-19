@@ -113,7 +113,7 @@ class NotificationSettingsTest {
             val param = org.json.JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "暂停")))
                 .getJSONObject("param_v2")
             assertEquals("已暂停", param.getString("ticker"))
-            assertEquals(snapshot.text, param.getJSONObject("coverInfo").getString("content"))
+            assertFalse(param.getJSONObject("coverInfo").has("content"))
             val buttons = if (param.has("textButton")) param.getJSONArray("textButton") else org.json.JSONArray()
             assertEquals(if (category == TaskCategory.DICTIONARY) 1 else 2, buttons.length())
             assertEquals("取消", buttons.getJSONObject(0).getString("actionTitle"))
@@ -175,8 +175,10 @@ class NotificationSettingsTest {
                     publish.invoke(delivery, last.get(delivery), island, HyperIslandSettings.get(context).mode.value)
                     val sent = manager.activeNotifications.single { it.id == id }.notification
                     if (!island) return sent.extras.containsKey("miui.focus.param")
-                    val param = org.json.JSONObject(sent.extras.getString("miui.focus.param"))
-                        .getJSONObject("param_v2")
+                    val native = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
+                    val key = if (native) "miui.focus.param" else "miui.focus.param.custom"
+                    val parsed = org.json.JSONObject(requireNotNull(sent.extras.getString(key)))
+                    val param = if (parsed.has("param_v2")) parsed.getJSONObject("param_v2") else parsed
                     val expand = param.getBoolean("enableFloat")
                     assertEquals(expand, param.getBoolean("islandFirstFloat"))
                     assertEquals(!expand, sent.extras.getBoolean("miui.island.updateNoFloat"))
@@ -246,8 +248,8 @@ class NotificationSettingsTest {
                 assertTrue(first.close(removeNotification = true))
             }
             val closing = manager.activeNotifications.single { it.id == id }.notification
-            val island = org.json.JSONObject(closing.extras.getString("miui.focus.param"))
-                .getJSONObject("param_v2").getJSONObject("param_island")
+            val parsed = org.json.JSONObject(requireNotNull(closing.extras.getString("miui.focus.param.custom")))
+            val island = parsed.getJSONObject("param_island")
             assertTrue(island.getBoolean("dismissIsland"))
             assertTrue(island.getBoolean("needCloseAnimation"))
             assertTrue(closing.actions.isEmpty())

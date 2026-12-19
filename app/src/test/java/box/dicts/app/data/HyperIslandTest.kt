@@ -15,16 +15,16 @@ class HyperIslandTest {
         assertEquals("已暂停", param.getString("ticker"))
         val big = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
         val leftText = big.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
-        assertEquals(snapshot.title, leftText.getString("title"))
-        assertEquals(snapshot.text, leftText.getString("content"))
+        assertEquals(TaskCategory.UPLOAD.title, leftText.getString("title"))
+        assertFalse(leftText.has("content"))
         val ring = big.getJSONObject("progressTextInfo")
         assertEquals(65, ring.getJSONObject("progressInfo").getInt("progress"))
         assertEquals("65%", ring.getJSONObject("textInfo").getString("title"))
         val expanded = param.getJSONObject("coverInfo")
         assertEquals("miui.focus.pic_logo", expanded.getString("picCover"))
         assertFalse(param.has("chatInfo"))
-        assertEquals(snapshot.title, expanded.getString("title"))
-        assertEquals(snapshot.text, expanded.getString("content"))
+        assertEquals(TaskCategory.UPLOAD.title, expanded.getString("title"))
+        assertFalse(expanded.has("content"))
         assertFalse(param.getBoolean("showSmallIcon"))
         assertFalse(param.has("actions"))
         val actions = param.getJSONArray("textButton")
@@ -45,7 +45,7 @@ class HyperIslandTest {
         assertFalse(param.has("picInfo"))
         assertFalse(param.getJSONObject("param_island").getJSONObject("bigIslandArea").has("picInfo"))
         assertFalse(param.has("textButton"))
-        assertEquals(snapshot.title, param.getJSONObject("coverInfo").getString("title"))
+        assertEquals(TaskCategory.DICTIONARY.title, param.getJSONObject("coverInfo").getString("title"))
         assertEquals("处理中", param.getString("ticker"))
     }
 
@@ -138,6 +138,24 @@ class HyperIslandTest {
         assertTrue(dismiss.getJSONObject("param_island").getBoolean("dismissIsland"))
     }
 
+
+    @Test fun collapsedPayloadKeepsCategoryWidthAndDropsChangingStageText() {
+        val first = JSONObject(HyperIslandPayload.build(
+            TaskNotification("下载中 · 任务 1/2", "下载中 · 任务 1/2 · 12%", WorkProgress("下载中", 12), category = TaskCategory.DOWNLOAD),
+            emptyList())).getJSONObject("param_v2")
+        val second = JSONObject(HyperIslandPayload.build(
+            TaskNotification("解压中 · 任务 1/2", "解压中 · 任务 1/2", WorkProgress("解压中", 12), category = TaskCategory.DOWNLOAD),
+            emptyList())).getJSONObject("param_v2")
+        for (param in listOf(first, second)) {
+            val left = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
+                .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
+            assertEquals(TaskCategory.DOWNLOAD.title, left.getString("title"))
+            assertFalse(left.has("content"))
+            assertFalse(param.getJSONObject("coverInfo").has("content"))
+            assertEquals("#1B2430", left.getString("colorTitle"))
+            assertEquals("#FFFFFF", left.getString("colorTitleDark"))
+        }
+    }
     @Test fun partiallyFailedArmStillRestoresAndDoesNotPublish() = runBlocking {
         val calls = mutableListOf<String>()
         try {
