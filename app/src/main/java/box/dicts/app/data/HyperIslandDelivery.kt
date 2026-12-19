@@ -142,12 +142,11 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     }
     internal fun expandedView(snapshot: TaskNotification, notification: Notification, dark: Boolean = false): RemoteViews =
         RemoteViews(context.packageName, R.layout.notification_island_expanded).apply {
-            setInt(R.id.island_root, "setBackgroundColor", if (dark) Color.rgb(21, 26, 34) else Color.WHITE)
-            setTextColor(R.id.island_title, if (dark) Color.WHITE else Color.rgb(27, 36, 48))
+            // The native Focus template owns the card background, title, icon, buttons, and chrome.
+            // This RemoteViews only supplies the dynamic description and progress artwork.
             setTextColor(R.id.island_description, if (dark) Color.rgb(194, 204, 219) else Color.rgb(83, 97, 118))
-            setTextViewText(R.id.island_title, snapshot.title)
             setTextViewText(R.id.island_description, expandedDescription(snapshot))
-            notification.contentIntent?.let { setOnClickPendingIntent(R.id.island_content, it) }
+            notification.contentIntent?.let { setOnClickPendingIntent(R.id.island_root, it) }
             val percent = snapshot.progress?.percent?.coerceIn(0, 100)
             val confirmation = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
             val checking = snapshot.category == TaskCategory.UPLOAD && snapshot.progress != null && !confirmation
@@ -157,24 +156,6 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
                 val showPercent = percent != null
                 setImageViewIcon(R.id.island_progress, progressRing(percent ?: -1, showPercent = showPercent, dark = dark))
                 setContentDescription(R.id.island_progress, percent?.toString() ?: "检查中")
-            }
-            val actions = notification.actions.orEmpty().filter {
-                snapshot.category != TaskCategory.DICTIONARY || it.title.toString() == "取消"
-            }.take(2)
-            setViewVisibility(R.id.island_buttons, if (actions.isEmpty()) View.GONE else View.VISIBLE)
-            val ids = listOf(R.id.island_action_first, R.id.island_action_second)
-            ids.forEachIndexed { index, id ->
-                val action = actions.getOrNull(index)
-                setViewVisibility(id, if (action == null) View.GONE else View.VISIBLE)
-                if (action != null) {
-                    setTextViewText(id, action.title)
-                    setTextColor(id, if (snapshot.category == TaskCategory.DICTIONARY || index == 1 || dark)
-                        Color.WHITE else Color.rgb(27, 36, 48))
-                    setOnClickPendingIntent(id, action.actionIntent)
-                    val blue = snapshot.category == TaskCategory.DICTIONARY || index == 1
-                    val neutral = if (dark) R.drawable.island_button_neutral else R.drawable.island_button_neutral_light
-                    setInt(id, "setBackgroundResource", if (blue) R.drawable.island_button_blue else neutral)
-                }
             }
         }
 
