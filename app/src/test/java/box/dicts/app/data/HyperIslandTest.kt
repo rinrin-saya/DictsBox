@@ -16,7 +16,7 @@ class HyperIslandTest {
         val big = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
         val leftText = big.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
         assertEquals(TaskCategory.UPLOAD.title, leftText.getString("title"))
-        assertFalse(leftText.has("content"))
+        assertEquals("上传文件", leftText.getString("content"))
         val ring = big.getJSONObject("progressTextInfo")
         assertEquals(65, ring.getJSONObject("progressInfo").getInt("progress"))
         assertEquals("65%", ring.getJSONObject("textInfo").getString("title"))
@@ -47,6 +47,8 @@ class HyperIslandTest {
         assertFalse(param.has("textButton"))
         assertEquals(TaskCategory.DICTIONARY.title, param.getJSONObject("coverInfo").getString("title"))
         assertEquals("测试", param.getJSONObject("coverInfo").getString("content"))
+        assertEquals("测试", param.getJSONObject("param_island").getJSONObject("bigIslandArea")
+            .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getString("content"))
         assertEquals("处理中", param.getString("ticker"))
     }
 
@@ -60,8 +62,10 @@ class HyperIslandTest {
         assertEquals("miui.focus.action_0", buttons.getJSONObject(0).getString("action"))
         assertEquals("#3482FF", buttons.getJSONObject(0).getString("actionBgColorString"))
         assertEquals(3, buttons.getJSONObject(0).getInt("actionIntentType"))
-        assertFalse(param.getJSONObject("param_island").getJSONObject("bigIslandArea")
-            .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getBoolean("narrowFont"))
+        val leftText = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
+            .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
+        assertEquals("处理第 1 个文件", leftText.getString("content"))
+        assertFalse(leftText.getBoolean("narrowFont"))
     }
 
     @Test fun uploadOptionUsesItsOriginalNotificationAction() {
@@ -154,7 +158,7 @@ class HyperIslandTest {
             val left = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
                 .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
             assertEquals(TaskCategory.DOWNLOAD.title, left.getString("title"))
-            assertFalse(left.has("content"))
+            assertEquals(expectedDescription, left.getString("content"))
             assertEquals(expectedDescription, param.getJSONObject("coverInfo").getString("content"))
             assertEquals("#1B2430", left.getString("colorTitle"))
             assertEquals("#FFFFFF", left.getString("colorTitleDark"))

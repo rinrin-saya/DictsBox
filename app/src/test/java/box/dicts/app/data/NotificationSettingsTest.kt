@@ -118,6 +118,7 @@ class NotificationSettingsTest {
             assertEquals(if (category == TaskCategory.DICTIONARY) 1 else 2, buttons.length())
             assertEquals("取消", buttons.getJSONObject(0).getString("actionTitle"))
             val area = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
+            assertEquals(snapshot.text, area.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getString("content"))
             assertEquals(65, area.getJSONObject("progressTextInfo").getJSONObject("progressInfo").getInt("progress"))
             assertFalse(area.has("picInfo"))
         }
@@ -221,7 +222,11 @@ class NotificationSettingsTest {
                 assertFalse(published.extras.containsKey("miui.focus.param.custom"))
                 val native = org.json.JSONObject(requireNotNull(published.extras.getString("miui.focus.param")))
                     .getJSONObject("param_v2")
-                return native.getJSONObject("coverInfo").getString("content")
+                val coverContent = native.getJSONObject("coverInfo").getString("content")
+                val islandContent = native.getJSONObject("param_island").getJSONObject("bigIslandArea")
+                    .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getString("content")
+                assertEquals(coverContent, islandContent)
+                return islandContent
             }
             val transfer = DownloadTransfer(1_572_864, 4_194_304, 524_288)
             val progress = WorkProgress("下载中 · 任务 1/2", 37, download = transfer)
@@ -273,6 +278,8 @@ class NotificationSettingsTest {
             val param = parsed.getJSONObject("param_v2")
             val island = param.getJSONObject("param_island")
             assertEquals("检查文件", param.getJSONObject("coverInfo").getString("content"))
+            assertEquals("检查文件", island.getJSONObject("bigIslandArea").getJSONObject("imageTextInfoLeft")
+                .getJSONObject("textInfo").getString("content"))
             assertFalse(closing.extras.containsKey("miui.focus.rv"))
             assertFalse(closing.extras.containsKey("miui.focus.param.custom"))
             assertTrue(island.getBoolean("dismissIsland"))

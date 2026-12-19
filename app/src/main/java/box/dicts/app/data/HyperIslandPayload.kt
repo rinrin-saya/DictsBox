@@ -30,6 +30,7 @@ internal object HyperIslandPayload {
             confirmation -> "确认上传"
             else -> percent?.let(::compactPercent) ?: "处理中"
         }
+        val expandedDescription = (description ?: snapshot.text).take(100)
         val pic = JSONObject()
             .put("type", 1)
             .put("pic", "miui.focus.pic_logo")
@@ -40,8 +41,8 @@ internal object HyperIslandPayload {
             .put("showHighlightColor", false)
             .put("colorTitle", "#1B2430")
             .put("colorTitleDark", "#FFFFFF")
-        if (confirmation && snapshot.text.isNotBlank()) {
-            textInfo.put("content", snapshot.text.take(100))
+        if (expandedDescription.isNotBlank()) {
+            textInfo.put("content", expandedDescription)
                 .put("colorContent", "#536176")
                 .put("colorContentDark", "#C2CCDB")
         }
@@ -94,7 +95,6 @@ internal object HyperIslandPayload {
             .put("title", summaryTitle(snapshot))
             .put("colorTitle", "#1B2430")
             .put("colorTitleDark", "#FFFFFF")
-        val expandedDescription = (description ?: snapshot.text).take(100)
         if (expandedDescription.isNotBlank()) {
             cover.put("content", expandedDescription)
                 .put("colorContent", "#536176")
