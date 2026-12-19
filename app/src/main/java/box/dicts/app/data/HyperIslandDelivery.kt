@@ -125,7 +125,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
 
     internal fun expandedView(snapshot: TaskNotification, notification: Notification, dark: Boolean = false): RemoteViews =
         RemoteViews(context.packageName, R.layout.notification_island_expanded).apply {
-            val titleColor = if (dark) Color.WHITE else Color.rgb(27, 36, 48)
+            val titleColor = Color.WHITE
             val descriptionColor = if (dark) Color.rgb(194, 204, 219) else Color.rgb(83, 97, 118)
             val title = notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
                 ?.takeIf { it.isNotBlank() } ?: snapshot.title

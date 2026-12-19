@@ -3,6 +3,6 @@
     <color name="cimu_blue">#FF3582FF</color>
     <color name="cimu_icon_background">#FF16261B</color>
     <color name="island_expanded_background">#FFFFFFFF</color>
-    <color name="island_expanded_title">#FF1B2430</color>
+    <color name="island_expanded_title">#FFFFFFFF</color>
     <color name="island_expanded_content">#FF536176</color>
 </resources>
