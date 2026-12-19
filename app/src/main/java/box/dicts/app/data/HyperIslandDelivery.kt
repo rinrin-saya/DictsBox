@@ -288,23 +288,33 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             if (!removeNotification) false else synchronized(removalOwners) {
                 if (removalOwners[notificationId] !== ownership) false else {
                     val dismiss = if (islandPublished && frame != null) runCatching {
-                        enrich(frame).apply {
-                            val actionTitles = actions.orEmpty().map { it.title.toString() }
-                            val nativeConfirmation = frame.snapshot.category == TaskCategory.UPLOAD &&
-                                frame.snapshot.confirmationTitle != null
-                            actions = emptyArray()
-                            if (nativeConfirmation) {
+                        val nativeConfirmation = frame.snapshot.category == TaskCategory.UPLOAD &&
+                            frame.snapshot.confirmationTitle != null
+                        if (nativeConfirmation) {
+                            enrich(frame).apply {
+                                val actionTitles = actions.orEmpty().map { it.title.toString() }
+                                actions = emptyArray()
                                 extras.remove("miui.focus.rv.island.expand")
                                 extras.remove("miui.focus.rv")
                                 extras.remove("miui.focus.rvNight")
                                 extras.remove("miui.focus.param.custom")
                                 extras.putString("miui.focus.param",
                                     HyperIslandPayload.dismissSystem(frame.snapshot, actionTitles))
-                            } else {
-                                // Keep the already-built light/dark RemoteViews; the custom payload controls the exit animation.
-                                extras.putString("miui.focus.param.custom", HyperIslandPayload.dismissCustom(frame.snapshot))
+                                extras.remove("miui.focus.actions")
                             }
-                            extras.remove("miui.focus.actions")
+                        } else {
+                            // Reuse the card that SystemUI already received. Tests and fallback paths may have no
+                            // active copy, in which case the custom dismissal payload is sufficient on its own.
+                            val active = runCatching {
+                                manager.activeNotifications.firstOrNull { it.id == notificationId }?.notification
+                            }.getOrNull()
+                            (active ?: frame.notification).clone().apply {
+                                actions = emptyArray()
+                                extras.remove("miui.focus.param")
+                                extras.remove("miui.focus.actions")
+                                extras.putString("miui.focus.param.custom",
+                                    HyperIslandPayload.dismissCustom(frame.snapshot))
+                            }
                         }
                     }.getOrNull() else null
                     val sent = dismiss != null && runCatching { manager.notify(notificationId, dismiss) }.isSuccess
