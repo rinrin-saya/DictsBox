@@ -1,6 +1,7 @@
 package box.dicts.app.data
 
 import android.content.Context
+import box.dicts.app.R
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -176,6 +177,7 @@ class NotificationSettingsTest {
                     publish.invoke(delivery, last.get(delivery), island, HyperIslandSettings.get(context).mode.value)
                     val sent = manager.activeNotifications.single { it.id == id }.notification
                     if (!island) return sent.extras.containsKey("miui.focus.param")
+                    val native = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
                     if (native) {
                         assertFalse(sent.extras.containsKey("miui.focus.rv"))
                         assertFalse(sent.extras.containsKey("miui.focus.rv.island.expand"))
