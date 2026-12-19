@@ -185,7 +185,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         }
         val total = transfer.totalBytes?.let(::islandSize) ?: "总大小未知"
         val speed = transfer.bytesPerSecond?.let { "${islandSize(it)}/s" } ?: "—"
-        val percent = snapshot.progress?.percent?.coerceIn(0, 100)?.let(::compactPercent)
+        val percent = snapshot.progress?.percent?.coerceIn(0, 100)?.let(HyperIslandPayload::compactPercent)
         val transferText = "${islandSize(transfer.downloadedBytes)}/$total｜$speed"
         return listOfNotNull(percent, transferText).joinToString(" · ")
     }
