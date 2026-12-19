@@ -174,8 +174,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     private fun expandedDescription(snapshot: TaskNotification): String {
         val transfer = snapshot.progress?.download
         if (snapshot.category != TaskCategory.DOWNLOAD || transfer == null || snapshot.paused) {
-            return snapshot.text.replace(
-                Regex("""(?:\s*·\s*)?-?\d+(?:\.\d+)?\s*[%％]"""), "").trim()
+            return snapshot.text
         }
         val total = transfer.totalBytes?.let(::islandSize) ?: "总大小未知"
         val speed = transfer.bytesPerSecond?.let { "${islandSize(it)}/s" } ?: "—"
