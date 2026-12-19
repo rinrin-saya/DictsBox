@@ -62,8 +62,10 @@ class HyperIslandTest {
         val snapshot = TaskNotification("词库处理", "处理第 1 个文件", WorkProgress("处理", 15))
         val param = JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "暂停")))
             .getJSONObject("param_v2")
-        val buttons = param.getJSONArray("actions")
+        assertFalse(param.has("actions"))
+        val buttons = param.getJSONArray("textButton")
         assertEquals(1, buttons.length())
+        assertEquals(1, buttons.getJSONObject(0).getInt("type"))
         assertEquals("取消", buttons.getJSONObject(0).getString("actionTitle"))
         assertEquals("miui.focus.action_0", buttons.getJSONObject(0).getString("action"))
         assertEquals("#3482FF", buttons.getJSONObject(0).getString("actionBgColorString"))
@@ -72,6 +74,21 @@ class HyperIslandTest {
             .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
         assertFalse(leftText.has("content"))
         assertFalse(leftText.getBoolean("narrowFont"))
+    }
+
+    @Test fun dictionaryTextButtonKeepsTheOriginalCancelActionIndex() {
+        val snapshot = TaskNotification("词库处理", "处理中", WorkProgress("处理", 15))
+        val param = JSONObject(HyperIslandPayload.build(snapshot, listOf("暂停", "取消")))
+            .getJSONObject("param_v2")
+        val button = param.getJSONArray("textButton").getJSONObject(0)
+        assertEquals(1, button.getInt("type"))
+        assertEquals("取消", button.getString("actionTitle"))
+        assertEquals("miui.focus.action_1", button.getString("action"))
+        assertEquals("miui.focus.action_1", button.getString("actionIntent"))
+        val nonCancellable = JSONObject(HyperIslandPayload.build(snapshot, listOf("暂停")))
+            .getJSONObject("param_v2")
+        assertFalse(nonCancellable.has("textButton"))
+        assertFalse(nonCancellable.has("actions"))
     }
 
     @Test fun nativeChatInfoCarriesExpandedTextAndDismissalRemovesActions() {
@@ -84,7 +101,8 @@ class HyperIslandTest {
         assertEquals(snapshot.title, chatInfo.getString("title"))
         assertEquals(snapshot.text, chatInfo.getString("content"))
         assertFalse(param.has("coverInfo"))
-        val actions = param.getJSONArray("actions")
+        assertFalse(param.has("actions"))
+        val actions = param.getJSONArray("textButton")
         assertEquals(1, actions.length())
         assertEquals("取消", actions.getJSONObject(0).getString("actionTitle"))
         val dismissed = JSONObject(HyperIslandPayload.dismissSystem(snapshot, listOf("取消")))

@@ -116,7 +116,9 @@ class NotificationSettingsTest {
             assertEquals("已暂停", param.getString("ticker"))
             assertEquals(snapshot.title, param.getJSONObject("chatInfo").getString("title"))
             assertEquals(snapshot.text, param.getJSONObject("chatInfo").getString("content"))
-            val buttons = if (param.has("actions")) param.getJSONArray("actions") else org.json.JSONArray()
+            val buttonKey = if (category == TaskCategory.DICTIONARY) "textButton" else "actions"
+            val buttons = param.getJSONArray(buttonKey)
+            assertFalse(param.has(if (buttonKey == "textButton") "actions" else "textButton"))
             assertEquals(if (category == TaskCategory.DICTIONARY) 1 else 2, buttons.length())
             assertEquals("取消", buttons.getJSONObject(0).getString("actionTitle"))
             val area = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
@@ -203,39 +205,64 @@ class NotificationSettingsTest {
         } finally { delivery.close() }
     }
 
-    @Test fun dictionaryExpandedBodyKeepsTheNativeCancelAction() {
+    @Test fun dictionaryExpandedBodyShowsPercentAndKeepsTheNativeTextCancelAction() {
         val context = RuntimeEnvironment.getApplication()
         val delivery = HyperIslandDelivery(context, 19005)
         try {
-            val pending = android.app.PendingIntent.getBroadcast(context, 19005,
-                android.content.Intent("box.dicts.app.TEST_ISLAND_CANCEL").setPackage(context.packageName),
+            val pending = android.app.PendingIntent.getService(context, 19005,
+                android.content.Intent(context, ForegroundTaskService::class.java)
+                    .setAction("box.dicts.app.TEST_ISLAND_CANCEL"),
                 android.app.PendingIntent.FLAG_IMMUTABLE)
+            val text = "处理阶段 · 第 1 个文件"
             val notification = android.app.Notification.Builder(context, TaskCategory.DICTIONARY.channelId)
                 .setSmallIcon(context.applicationInfo.icon)
-                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "取消", pending)
+                .setContentText(text)
+                .addAction(0, "取消", pending)
                 .build()
-            val text = "处理阶段 · 第 1 个文件 · 15%"
             val snapshot = TaskNotification("词库处理", text, WorkProgress("处理阶段", 15),
                 category = TaskCategory.DICTIONARY)
             val frameType = Class.forName(HyperIslandDelivery::class.java.name + Char(36) + "Frame")
             val frameConstructor = frameType.declaredConstructors.single().apply { isAccessible = true }
             val enrich = HyperIslandDelivery::class.java
                 .getDeclaredMethod("enrich", frameType, java.lang.Boolean.TYPE).apply { isAccessible = true }
-            val published = enrich.invoke(delivery, frameConstructor.newInstance(snapshot, notification), false)
-                as android.app.Notification
-            val native = org.json.JSONObject(requireNotNull(published.extras.getString("miui.focus.param")))
-                .getJSONObject("param_v2")
-            val action = native.getJSONArray("actions").getJSONObject(0)
-            assertEquals("取消", action.getString("actionTitle"))
-            assertTrue(published.extras.getBundle("miui.focus.actions")?.containsKey("miui.focus.action_0") == true)
-            val chatInfo = native.getJSONObject("chatInfo")
-            assertEquals(snapshot.title, chatInfo.getString("title"))
-            assertEquals(text, chatInfo.getString("content"))
-            assertFalse(native.has("coverInfo"))
-            assertFalse(published.extras.containsKey("miui.focus.rv"))
-            assertFalse(published.extras.containsKey("miui.focus.rv.island.expand"))
-            assertFalse(published.extras.containsKey("miui.focus.rvNight"))
-            assertFalse(published.extras.containsKey("miui.focus.param.custom"))
+            fun nativeContent(current: TaskNotification): String {
+                val published = enrich.invoke(delivery, frameConstructor.newInstance(current, notification), false)
+                    as android.app.Notification
+                val native = org.json.JSONObject(requireNotNull(published.extras.getString("miui.focus.param")))
+                    .getJSONObject("param_v2")
+                assertFalse(native.has("actions"))
+                val buttons = native.getJSONArray("textButton")
+                assertEquals(1, buttons.length())
+                val action = buttons.getJSONObject(0)
+                assertEquals(1, action.getInt("type"))
+                assertEquals("取消", action.getString("actionTitle"))
+                assertEquals("miui.focus.action_0", action.getString("action"))
+                assertEquals("miui.focus.action_0", action.getString("actionIntent"))
+                assertEquals(3, action.getInt("actionIntentType"))
+                val retained = published.extras.getBundle("miui.focus.actions")
+                    ?.getParcelable<android.app.Notification.Action>("miui.focus.action_0")
+                assertEquals(pending, retained?.actionIntent)
+                val chatInfo = native.getJSONObject("chatInfo")
+                assertEquals(current.title, chatInfo.getString("title"))
+                assertFalse(native.has("coverInfo"))
+                assertFalse(published.extras.containsKey("miui.focus.rv"))
+                assertFalse(published.extras.containsKey("miui.focus.rv.island.expand"))
+                assertFalse(published.extras.containsKey("miui.focus.rvNight"))
+                assertFalse(published.extras.containsKey("miui.focus.param.custom"))
+                return chatInfo.getString("content")
+            }
+            assertEquals("15%", nativeContent(snapshot))
+            for (percent in listOf(-1, 0, 42, 100, 200)) {
+                assertEquals("${percent.coerceIn(0, 100)}%",
+                    nativeContent(snapshot.copy(progress = WorkProgress("处理阶段", percent))))
+            }
+            val paused = snapshot.copy(text = "处理阶段 · 15% · 已暂停", paused = true)
+            assertEquals(paused.text, nativeContent(paused))
+            for (stage in listOf("保存中", "汇总结果")) {
+                assertEquals(stage, nativeContent(snapshot.copy(text = stage, progress = WorkProgress(stage))))
+            }
+            assertEquals("等待开始", nativeContent(snapshot.copy(text = "等待开始", progress = null)))
+            assertEquals(text, notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString())
         } finally { delivery.close() }
     }
 

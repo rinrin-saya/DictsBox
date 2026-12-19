@@ -121,6 +121,10 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             ?.takeIf { it.isNotBlank() } ?: snapshot.title
 
     private fun expandedDescription(snapshot: TaskNotification): String {
+        if (snapshot.category == TaskCategory.DICTIONARY && !snapshot.paused) {
+            return snapshot.progress?.percent?.coerceIn(0, 100)?.let(HyperIslandPayload::compactPercent)
+                ?: snapshot.text
+        }
         val transfer = snapshot.progress?.download
         if (snapshot.category != TaskCategory.DOWNLOAD || transfer == null || snapshot.paused) {
             return snapshot.text

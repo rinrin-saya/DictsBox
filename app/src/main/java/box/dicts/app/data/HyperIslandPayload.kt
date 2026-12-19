@@ -28,6 +28,7 @@ internal object HyperIslandPayload {
     ): String {
         val percent = snapshot.progress?.percent?.coerceIn(0, 100)
         val confirmation = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
+        val textButtons = confirmation || snapshot.category == TaskCategory.DICTIONARY
         val short = when {
             snapshot.paused -> "已暂停"
             confirmation -> "确认上传"
@@ -84,6 +85,7 @@ internal object HyperIslandPayload {
                     .put("actionTitle", title)
                     .put("action", actionKey)
                 action.put("actionIntent", actionKey).put("actionIntentType", 3)
+                if (textButtons) action.put("type", 1)
                 if (buttonIndex == 1 || (snapshot.category == TaskCategory.DICTIONARY && buttonIndex == 0)) {
                     action.put("actionBgColorString", "#3482FF")
                         .put("actionBgColorDark", "#3482FF")
@@ -112,7 +114,7 @@ internal object HyperIslandPayload {
             .put("showSmallIcon", false)
             .put("chatInfo", chatInfo)
             .put("param_island", island)
-        if (actions.length() > 0) param.put(if (confirmation) "textButton" else "actions", actions)
+        if (actions.length() > 0) param.put(if (textButtons) "textButton" else "actions", actions)
         return JSONObject().put("param_v2", param).toString()
     }
 }
