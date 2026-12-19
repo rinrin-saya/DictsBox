@@ -301,10 +301,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
                                 extras.putString("miui.focus.param",
                                     HyperIslandPayload.dismissSystem(frame.snapshot, actionTitles))
                             } else {
-                                val inactive = expandedView(frame.snapshot, this)
-                                extras.putParcelable("miui.focus.rv.island.expand", inactive)
-                                extras.putParcelable("miui.focus.rv", inactive)
-                                extras.putParcelable("miui.focus.rvNight", inactive)
+                                // Keep the already-built light/dark RemoteViews; the custom payload controls the exit animation.
                                 extras.putString("miui.focus.param.custom", HyperIslandPayload.dismissCustom(frame.snapshot))
                             }
                             extras.remove("miui.focus.actions")
