@@ -205,7 +205,7 @@ class NotificationSettingsTest {
         } finally { delivery.close() }
     }
 
-    @Test fun dictionaryExpandedBodyShowsPercentAndKeepsTheNativeTextCancelAction() {
+    @Test fun dictionaryExpandedBodyShowsPercentAndQueueDetailsAndKeepsTheNativeTextCancelAction() {
         val context = RuntimeEnvironment.getApplication()
         val delivery = HyperIslandDelivery(context, 19005)
         try {
@@ -213,13 +213,14 @@ class NotificationSettingsTest {
                 android.content.Intent(context, ForegroundTaskService::class.java)
                     .setAction("box.dicts.app.TEST_ISLAND_CANCEL"),
                 android.app.PendingIntent.FLAG_IMMUTABLE)
-            val text = "处理阶段 · 第 1 个文件"
+            val stage = "处理中 · 第 1 个文件 · 待处理 2 个"
+            val text = "$stage · 15%"
             val notification = android.app.Notification.Builder(context, TaskCategory.DICTIONARY.channelId)
                 .setSmallIcon(context.applicationInfo.icon)
                 .setContentText(text)
                 .addAction(0, "取消", pending)
                 .build()
-            val snapshot = TaskNotification("词库处理", text, WorkProgress("处理阶段", 15),
+            val snapshot = TaskNotification("词库处理", text, WorkProgress(stage, 15),
                 category = TaskCategory.DICTIONARY)
             val frameType = Class.forName(HyperIslandDelivery::class.java.name + Char(36) + "Frame")
             val frameConstructor = frameType.declaredConstructors.single().apply { isAccessible = true }
@@ -251,15 +252,23 @@ class NotificationSettingsTest {
                 assertFalse(published.extras.containsKey("miui.focus.param.custom"))
                 return chatInfo.getString("content")
             }
-            assertEquals("15%", nativeContent(snapshot))
+            assertEquals("15% · 第 1 个文件 · 待处理 2 个", nativeContent(snapshot))
             for (percent in listOf(-1, 0, 42, 100, 200)) {
-                assertEquals("${percent.coerceIn(0, 100)}%",
-                    nativeContent(snapshot.copy(progress = WorkProgress("处理阶段", percent))))
+                assertEquals("${percent.coerceIn(0, 100)}% · 第 1 个文件 · 待处理 2 个",
+                    nativeContent(snapshot.copy(text = "$stage · $percent%", progress = WorkProgress(stage, percent))))
             }
-            val paused = snapshot.copy(text = "处理阶段 · 15% · 已暂停", paused = true)
+            val detailedStage = "处理中 · 阶段说明 50% · 剩余 2 项"
+            assertEquals("42% · 阶段说明 50% · 剩余 2 项", nativeContent(snapshot.copy(
+                text = "$detailedStage · 42%", progress = WorkProgress(detailedStage, 42))))
+            for (simpleStage in listOf("处理中", "处理中 · ")) {
+                assertEquals("42%", nativeContent(snapshot.copy(
+                    text = "$simpleStage · 42%", progress = WorkProgress(simpleStage, 42))))
+            }
+            val paused = snapshot.copy(text = "$text · 已暂停", paused = true)
             assertEquals(paused.text, nativeContent(paused))
-            for (stage in listOf("保存中", "汇总结果")) {
-                assertEquals(stage, nativeContent(snapshot.copy(text = stage, progress = WorkProgress(stage))))
+            for (unknownStage in listOf("保存中 · 第 1 个文件 · 待处理 2 个", "汇总结果")) {
+                assertEquals(unknownStage, nativeContent(snapshot.copy(
+                    text = unknownStage, progress = WorkProgress(unknownStage))))
             }
             assertEquals("等待开始", nativeContent(snapshot.copy(text = "等待开始", progress = null)))
             assertEquals(text, notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString())

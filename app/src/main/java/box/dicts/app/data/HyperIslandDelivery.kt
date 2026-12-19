@@ -122,8 +122,12 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
 
     private fun expandedDescription(snapshot: TaskNotification): String {
         if (snapshot.category == TaskCategory.DICTIONARY && !snapshot.paused) {
-            return snapshot.progress?.percent?.coerceIn(0, 100)?.let(HyperIslandPayload::compactPercent)
-                ?: snapshot.text
+            val progress = snapshot.progress ?: return snapshot.text
+            val percent = progress.percent?.coerceIn(0, 100) ?: return snapshot.text
+            // reportFile supplies the phase followed by the file/queue description.
+            val details = progress.stage.substringAfter(" · ", "")
+            return listOf(HyperIslandPayload.compactPercent(percent), details)
+                .filter { it.isNotBlank() }.joinToString(" · ")
         }
         val transfer = snapshot.progress?.download
         if (snapshot.category != TaskCategory.DOWNLOAD || transfer == null || snapshot.paused) {
