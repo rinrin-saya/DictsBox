@@ -9,19 +9,8 @@ internal object HyperIslandPayload {
 
     private fun summaryTitle(snapshot: TaskNotification): String = snapshot.category.title
 
-    fun buildCustom(snapshot: TaskNotification, expand: Boolean = false): String {
-        val param = JSONObject(build(snapshot, emptyList(), expand, systemTextButtons = false)).getJSONObject("param_v2")
-        param.remove("coverInfo")
-        param.remove("picInfo")
-        return param.toString()
-    }
-
-    fun dismissCustom(snapshot: TaskNotification): String = JSONObject(buildCustom(snapshot)).apply {
-        getJSONObject("param_island").put("dismissIsland", true).put("needCloseAnimation", true)
-    }.toString()
-
-    fun dismissSystem(snapshot: TaskNotification, actionTitles: List<String>): String =
-        JSONObject(build(snapshot, actionTitles, systemTextButtons = true)).apply {
+    fun dismissSystem(snapshot: TaskNotification, actionTitles: List<String>, description: String? = null): String =
+        JSONObject(build(snapshot, actionTitles, description = description)).apply {
             getJSONObject("param_v2").apply {
                 remove("textButton")
                 getJSONObject("param_island").put("dismissIsland", true).put("needCloseAnimation", true)
@@ -32,7 +21,7 @@ internal object HyperIslandPayload {
         snapshot: TaskNotification,
         actionTitles: List<String>,
         expand: Boolean = false,
-        systemTextButtons: Boolean = true,
+        description: String? = null,
     ): String {
         val percent = snapshot.progress?.percent?.coerceIn(0, 100)
         val confirmation = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
@@ -90,25 +79,13 @@ internal object HyperIslandPayload {
                 val action = JSONObject()
                     .put("actionTitle", title)
                     .put("action", actionKey)
-                if (systemTextButtons) {
-                    action.put("actionIntent", actionKey).put("actionIntentType", 3)
-                    if (buttonIndex == 1 || (snapshot.category == TaskCategory.DICTIONARY && buttonIndex == 0)) {
-                        action.put("actionBgColorString", "#3482FF")
-                            .put("actionBgColorDark", "#3482FF")
-                            .put("actionBgPressColor", "#2868CC")
-                            .put("actionBgPressColorDark", "#2868CC")
-                            .put("actionTitleColorString", "#FFFFFF")
-                    }
-                } else {
-                    action.put("type", 2).put("clickWithCollapse", false)
-                    if (buttonIndex == 1 || (snapshot.category == TaskCategory.DICTIONARY && buttonIndex == 0)) {
-                        action.put("actionBgColor", "#3482FF")
-                            .put("actionBgColorDark", "#3482FF")
-                            .put("actionBgPressColor", "#2868CC")
-                            .put("actionBgPressColorDark", "#2868CC")
-                            .put("actionTitleColor", "#FFFFFF")
-                            .put("actionTitleColorDark", "#FFFFFF")
-                    }
+                action.put("actionIntent", actionKey).put("actionIntentType", 3)
+                if (buttonIndex == 1 || (snapshot.category == TaskCategory.DICTIONARY && buttonIndex == 0)) {
+                    action.put("actionBgColorString", "#3482FF")
+                        .put("actionBgColorDark", "#3482FF")
+                        .put("actionBgPressColor", "#2868CC")
+                        .put("actionBgPressColorDark", "#2868CC")
+                        .put("actionTitleColorString", "#FFFFFF")
                 }
                 actions.put(action)
             }
@@ -117,8 +94,9 @@ internal object HyperIslandPayload {
             .put("title", summaryTitle(snapshot))
             .put("colorTitle", "#1B2430")
             .put("colorTitleDark", "#FFFFFF")
-        if (confirmation && snapshot.text.isNotBlank()) {
-            cover.put("content", snapshot.text.take(100))
+        val expandedDescription = (description ?: snapshot.text).take(100)
+        if (expandedDescription.isNotBlank()) {
+            cover.put("content", expandedDescription)
                 .put("colorContent", "#536176")
                 .put("colorContentDark", "#C2CCDB")
         }

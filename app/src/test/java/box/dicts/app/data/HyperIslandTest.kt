@@ -24,7 +24,7 @@ class HyperIslandTest {
         assertEquals("miui.focus.pic_logo", expanded.getString("picCover"))
         assertFalse(param.has("chatInfo"))
         assertEquals(TaskCategory.UPLOAD.title, expanded.getString("title"))
-        assertFalse(expanded.has("content"))
+        assertEquals("上传文件", expanded.getString("content"))
         assertFalse(param.getBoolean("showSmallIcon"))
         assertFalse(param.has("actions"))
         val actions = param.getJSONArray("textButton")
@@ -46,6 +46,7 @@ class HyperIslandTest {
         assertFalse(param.getJSONObject("param_island").getJSONObject("bigIslandArea").has("picInfo"))
         assertFalse(param.has("textButton"))
         assertEquals(TaskCategory.DICTIONARY.title, param.getJSONObject("coverInfo").getString("title"))
+        assertEquals("测试", param.getJSONObject("coverInfo").getString("content"))
         assertEquals("处理中", param.getString("ticker"))
     }
 
@@ -139,19 +140,22 @@ class HyperIslandTest {
     }
 
 
-    @Test fun collapsedPayloadKeepsCategoryWidthAndDropsChangingStageText() {
+    @Test fun nativeSummaryKeepsCategoryWidthWhileExpandedCoverCarriesChangingText() {
         val first = JSONObject(HyperIslandPayload.build(
             TaskNotification("下载中 · 任务 1/2", "下载中 · 任务 1/2 · 12%", WorkProgress("下载中", 12), category = TaskCategory.DOWNLOAD),
             emptyList())).getJSONObject("param_v2")
         val second = JSONObject(HyperIslandPayload.build(
             TaskNotification("解压中 · 任务 1/2", "解压中 · 任务 1/2", WorkProgress("解压中", 12), category = TaskCategory.DOWNLOAD),
             emptyList())).getJSONObject("param_v2")
-        for (param in listOf(first, second)) {
+        for ((param, expectedDescription) in listOf(
+            first to "下载中 · 任务 1/2 · 12%",
+            second to "解压中 · 任务 1/2",
+        )) {
             val left = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
                 .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
             assertEquals(TaskCategory.DOWNLOAD.title, left.getString("title"))
             assertFalse(left.has("content"))
-            assertFalse(param.getJSONObject("coverInfo").has("content"))
+            assertEquals(expectedDescription, param.getJSONObject("coverInfo").getString("content"))
             assertEquals("#1B2430", left.getString("colorTitle"))
             assertEquals("#FFFFFF", left.getString("colorTitleDark"))
         }

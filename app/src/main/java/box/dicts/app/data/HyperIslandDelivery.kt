@@ -3,20 +3,11 @@ package box.dicts.app.data
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Rect
-import android.graphics.RectF
-import android.graphics.Typeface
+import android.graphics.drawable.Icon
 import android.graphics.drawable.Icon
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.View
-import android.widget.RemoteViews
-import box.dicts.app.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -39,7 +30,6 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     @Volatile private var islandPublished = false
     private var last: Frame? = null
     private var expandedConfirmation: Long? = null
-    private val ringArtwork = mutableMapOf<Triple<Boolean, Boolean, Boolean>, Pair<Int, Icon>>()
     @Volatile private var failedMode: IslandMode? = null
     @Volatile private var validatedMode: IslandMode? = null
     private val modeJob = scope.launch {
@@ -97,67 +87,30 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
     }
     private fun enrich(frame: Frame, expand: Boolean = false): Notification {
         val notification = NotificationAppearance.apply(context, frame.snapshot, frame.notification).clone()
-        val resources = Bundle()
+        notification.extras.remove("miui.focus.rv.island.expand")
+        notification.extras.remove("miui.focus.rv")
+        notification.extras.remove("miui.focus.rvNight")
+        notification.extras.remove("miui.focus.param.custom")
+        val actions = Bundle()
         notification.actions.orEmpty().forEachIndexed { index, action ->
-            resources.putParcelable("miui.focus.action_$index", action)
+            actions.putParcelable("miui.focus.action_$index", action)
         }
-        notification.extras.putBundle("miui.focus.actions", resources)
+        notification.extras.putBundle("miui.focus.actions", actions)
+        val logo = Icon.createWithResource(context, context.applicationInfo.icon)
         notification.extras.putBundle("miui.focus.pics", Bundle().apply {
-            val logo = Icon.createWithResource(context, context.applicationInfo.icon)
             putParcelable("miui.focus.pic_logo", logo)
             putParcelable("miui.focus.pic_logo_dark", logo)
-            frame.snapshot.progress?.percent?.coerceIn(0, 100)?.let { percent ->
-                putParcelable("miui.focus.pic_progress", progressRing(percent, compact = true, dark = false))
-                putParcelable("miui.focus.pic_progress_dark", progressRing(percent, compact = true, dark = true))
-            }
         })
-        val confirmation = frame.snapshot.category == TaskCategory.UPLOAD && frame.snapshot.confirmationTitle != null
-        val confirmationActions = notification.actions.orEmpty().take(2)
-        if (!confirmation) {
-            val expandedLight = expandedView(frame.snapshot, notification, dark = false)
-            val expandedDark = expandedView(frame.snapshot, notification, dark = true)
-            notification.extras.putParcelable("miui.focus.rv.island.expand", expandedLight)
-            notification.extras.putParcelable("miui.focus.rv", expandedLight)
-            notification.extras.putParcelable("miui.focus.rvNight", expandedDark)
-            // Keep the native payload for the title, icon, buttons, collapsed island, and system chrome.
-            // The custom RemoteViews supplies only the dynamic description and progress artwork.
-            notification.extras.putString("miui.focus.param", HyperIslandPayload.build(
-                frame.snapshot,
-                notification.actions.orEmpty().map { it.title.toString() },
-                expand,
-                systemTextButtons = true,
-            ))
-            notification.extras.putString("miui.focus.param.custom", HyperIslandPayload.buildCustom(frame.snapshot, expand))
-        } else {
-            // Native Focus template actions let SystemUI draw and theme the confirmation buttons.
-            notification.extras.remove("miui.focus.rv.island.expand")
-            notification.extras.remove("miui.focus.rv")
-            notification.extras.remove("miui.focus.rvNight")
-            notification.extras.remove("miui.focus.param.custom")
-            notification.extras.putString("miui.focus.param", HyperIslandPayload.build(
-                frame.snapshot, confirmationActions.map { it.title.toString() }, expand, systemTextButtons = true))
-        }
+        // Use one native Focus payload so SystemUI owns the theme-aware card and its actions.
+        notification.extras.putString("miui.focus.param", HyperIslandPayload.build(
+            frame.snapshot,
+            notification.actions.orEmpty().map { it.title.toString() },
+            expand,
+            description = expandedDescription(frame.snapshot),
+        ))
         notification.extras.putBoolean("miui.island.updateNoFloat", !expand)
         return notification
     }
-    internal fun expandedView(snapshot: TaskNotification, notification: Notification, dark: Boolean = false): RemoteViews =
-        RemoteViews(context.packageName, R.layout.notification_island_expanded).apply {
-            // The native Focus template owns the card background, title, icon, buttons, and chrome.
-            // This RemoteViews only supplies the dynamic description and progress artwork.
-            setTextColor(R.id.island_description, if (dark) Color.rgb(194, 204, 219) else Color.rgb(83, 97, 118))
-            setTextViewText(R.id.island_description, expandedDescription(snapshot))
-            notification.contentIntent?.let { setOnClickPendingIntent(R.id.island_root, it) }
-            val percent = snapshot.progress?.percent?.coerceIn(0, 100)
-            val confirmation = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
-            val checking = snapshot.category == TaskCategory.UPLOAD && snapshot.progress != null && !confirmation
-            val showProgress = !confirmation && (percent != null || checking)
-            setViewVisibility(R.id.island_progress, if (showProgress) View.VISIBLE else View.GONE)
-            if (showProgress) {
-                val showPercent = percent != null
-                setImageViewIcon(R.id.island_progress, progressRing(percent ?: -1, showPercent = showPercent, dark = dark))
-                setContentDescription(R.id.island_progress, percent?.toString() ?: "检查中")
-            }
-        }
 
     private fun expandedDescription(snapshot: TaskNotification): String {
         val transfer = snapshot.progress?.download
@@ -178,45 +131,6 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         while (value >= 1024 && unit < units.lastIndex) { value /= 1024; unit++ }
         val number = String.format(java.util.Locale.ROOT, "%.2f", value).trimEnd('0').trimEnd('.')
         return "$number ${units[unit]}"
-    }
-
-    // Keep the compact picture resource consistent with the native percentage label.
-    @Synchronized private fun progressRing(percent: Int, compact: Boolean = false, showPercent: Boolean = compact, dark: Boolean = false): Icon {
-        val artworkKey = Triple(compact, showPercent, dark)
-        ringArtwork[artworkKey]?.takeIf { it.first == percent }?.let { return it.second }
-        val bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = if (compact) 26f else 12f
-            strokeCap = Paint.Cap.ROUND
-            color = if (dark) Color.rgb(64, 81, 108) else Color.rgb(205, 216, 231)
-        }
-        val inset = if (compact) 13f else 10f
-        val bounds = RectF(inset, inset, 192f - inset, 192f - inset)
-        canvas.drawOval(bounds, paint)
-        paint.color = Color.rgb(52, 130, 255)
-        // Canvas zero degrees is the right-hand, three-o'clock position; positive sweeps stay clockwise.
-        if (percent != 0) canvas.drawArc(bounds, 0f, if (percent < 0) 90f else percent * 3.6f, false, paint)
-        paint.style = Paint.Style.FILL
-        paint.color = if (dark) Color.WHITE else Color.rgb(27, 36, 48)
-        if (showPercent) {
-            val text = HyperIslandPayload.compactPercent(percent)
-            // Match the expanded title TextView: default sans-serif, bold.
-            paint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            paint.textSize = 84f
-            val ink = Rect()
-            paint.getTextBounds(text, 0, text.length, ink)
-            // Fit the entire ink rectangle inside the ring, including the corners of 100%.
-            val diameter = bounds.width() - paint.strokeWidth - 8f
-            val diagonal = Math.hypot(ink.width().toDouble(), ink.height().toDouble()).toFloat()
-            if (diagonal > diameter) {
-                paint.textSize *= diameter / diagonal
-                paint.getTextBounds(text, 0, text.length, ink)
-            }
-            canvas.drawText(text, bounds.centerX() - ink.exactCenterX(), bounds.centerY() - ink.exactCenterY(), paint)
-        }
-        return Icon.createWithBitmap(bitmap).also { ringArtwork[artworkKey] = percent to it }
     }
 
     private suspend fun deliver(frame: Frame) {
@@ -278,35 +192,19 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             if (!removeNotification) false else synchronized(removalOwners) {
                 if (removalOwners[notificationId] !== ownership) false else {
                     val dismiss = if (islandPublished && frame != null) runCatching {
-                        val nativeConfirmation = frame.snapshot.category == TaskCategory.UPLOAD &&
-                            frame.snapshot.confirmationTitle != null
-                        if (nativeConfirmation) {
-                            enrich(frame).apply {
-                                val actionTitles = actions.orEmpty().map { it.title.toString() }
-                                actions = emptyArray()
-                                extras.remove("miui.focus.rv.island.expand")
-                                extras.remove("miui.focus.rv")
-                                extras.remove("miui.focus.rvNight")
-                                extras.remove("miui.focus.param.custom")
-                                extras.putString("miui.focus.param",
-                                    HyperIslandPayload.dismissSystem(frame.snapshot, actionTitles))
-                                extras.remove("miui.focus.actions")
-                            }
-                        } else {
-                            // Reuse the card that SystemUI already received. Tests and fallback paths may have no
-                            // active copy, in which case the custom dismissal payload is sufficient on its own.
-                            val active = runCatching {
-                                manager.activeNotifications.firstOrNull { it.id == notificationId }?.notification
-                            }.getOrNull()
-                            (active ?: frame.notification).clone().apply {
-                                val actionTitles = actions.orEmpty().map { it.title.toString() }
-                                actions = emptyArray()
-                                extras.putString("miui.focus.param",
-                                    HyperIslandPayload.dismissSystem(frame.snapshot, actionTitles))
-                                extras.remove("miui.focus.actions")
-                                extras.putString("miui.focus.param.custom",
-                                    HyperIslandPayload.dismissCustom(frame.snapshot))
-                            }
+                        val active = runCatching {
+                            manager.activeNotifications.firstOrNull { it.id == notificationId }?.notification
+                        }.getOrNull()
+                        (active ?: frame.notification).clone().apply {
+                            val actionTitles = actions.orEmpty().map { it.title.toString() }
+                            actions = emptyArray()
+                            extras.remove("miui.focus.rv.island.expand")
+                            extras.remove("miui.focus.rv")
+                            extras.remove("miui.focus.rvNight")
+                            extras.remove("miui.focus.param.custom")
+                            extras.putString("miui.focus.param", HyperIslandPayload.dismissSystem(
+                                frame.snapshot, actionTitles, expandedDescription(frame.snapshot)))
+                            extras.remove("miui.focus.actions")
                         }
                     }.getOrNull() else null
                     val sent = dismiss != null && runCatching { manager.notify(notificationId, dismiss) }.isSuccess

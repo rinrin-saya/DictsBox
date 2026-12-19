@@ -113,7 +113,7 @@ class NotificationSettingsTest {
             val param = org.json.JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "暂停")))
                 .getJSONObject("param_v2")
             assertEquals("已暂停", param.getString("ticker"))
-            assertFalse(param.getJSONObject("coverInfo").has("content"))
+            assertEquals(snapshot.text, param.getJSONObject("coverInfo").getString("content"))
             val buttons = if (param.has("textButton")) param.getJSONArray("textButton") else org.json.JSONArray()
             assertEquals(if (category == TaskCategory.DICTIONARY) 1 else 2, buttons.length())
             assertEquals("取消", buttons.getJSONObject(0).getString("actionTitle"))
@@ -175,10 +175,12 @@ class NotificationSettingsTest {
                     publish.invoke(delivery, last.get(delivery), island, HyperIslandSettings.get(context).mode.value)
                     val sent = manager.activeNotifications.single { it.id == id }.notification
                     if (!island) return sent.extras.containsKey("miui.focus.param")
-                    val native = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
-                    val key = if (native) "miui.focus.param" else "miui.focus.param.custom"
-                    val parsed = org.json.JSONObject(requireNotNull(sent.extras.getString(key)))
-                    val param = if (parsed.has("param_v2")) parsed.getJSONObject("param_v2") else parsed
+                    assertFalse(sent.extras.containsKey("miui.focus.rv"))
+                    assertFalse(sent.extras.containsKey("miui.focus.rv.island.expand"))
+                    assertFalse(sent.extras.containsKey("miui.focus.rvNight"))
+                    assertFalse(sent.extras.containsKey("miui.focus.param.custom"))
+                    val param = org.json.JSONObject(requireNotNull(sent.extras.getString("miui.focus.param")))
+                        .getJSONObject("param_v2")
                     val expand = param.getBoolean("enableFloat")
                     assertEquals(expand, param.getBoolean("islandFirstFloat"))
                     assertEquals(!expand, sent.extras.getBoolean("miui.island.updateNoFloat"))
@@ -206,26 +208,45 @@ class NotificationSettingsTest {
             val id = registry.add("下载中", {}, null, {}, {}, null, TaskCategory.DOWNLOAD)
             val expandedDescription = HyperIslandDelivery::class.java
                 .getDeclaredMethod("expandedDescription", TaskNotification::class.java).apply { isAccessible = true }
+            val frameType = Class.forName(HyperIslandDelivery::class.java.name + Char(36) + "Frame")
+            val frameConstructor = frameType.declaredConstructors.single().apply { isAccessible = true }
+            val enrich = HyperIslandDelivery::class.java
+                .getDeclaredMethod("enrich", frameType, java.lang.Boolean.TYPE).apply { isAccessible = true }
             fun description(snapshot: TaskNotification): String =
                 expandedDescription.invoke(delivery, snapshot) as String
+            fun nativeDescription(snapshot: TaskNotification): String {
+                val frame = frameConstructor.newInstance(snapshot, notification)
+                val published = enrich.invoke(delivery, frame, false) as android.app.Notification
+                assertFalse(published.extras.containsKey("miui.focus.rv"))
+                assertFalse(published.extras.containsKey("miui.focus.param.custom"))
+                val native = org.json.JSONObject(requireNotNull(published.extras.getString("miui.focus.param")))
+                    .getJSONObject("param_v2")
+                return native.getJSONObject("coverInfo").getString("content")
+            }
             val transfer = DownloadTransfer(1_572_864, 4_194_304, 524_288)
             val progress = WorkProgress("下载中 · 任务 1/2", 37, download = transfer)
             registry.update(id, progress)
             val snapshot = registry.snapshot()
             assertEquals("下载中 · 任务 1/2 · 37%", snapshot.text)
             assertEquals("37% · 1.5 MiB/4 MiB｜512 KiB/s", description(snapshot))
+            assertEquals("37% · 1.5 MiB/4 MiB｜512 KiB/s", nativeDescription(snapshot))
             assertEquals("下载中 · 任务 1/2 · 37%", description(snapshot.copy(category = TaskCategory.UPLOAD)))
+            assertEquals("下载中 · 任务 1/2 · 37%", nativeDescription(snapshot.copy(category = TaskCategory.UPLOAD)))
             assertTrue(registry.update(id, progress.copy(download = transfer.copy(downloadedBytes = 1_589_248))))
             assertEquals("37% · 1.52 MiB/4 MiB｜512 KiB/s", description(registry.snapshot()))
+            assertEquals("37% · 1.52 MiB/4 MiB｜512 KiB/s", nativeDescription(registry.snapshot()))
             registry.pause(id)
             assertEquals("下载中 · 任务 1/2 · 37% · 已暂停", description(registry.snapshot()))
+            assertEquals("下载中 · 任务 1/2 · 37% · 已暂停", nativeDescription(registry.snapshot()))
             registry.resume(id)
             registry.update(id, WorkProgress("下载中", download = DownloadTransfer(0, null, null)))
             assertEquals("0 B/总大小未知｜—", description(registry.snapshot()))
+            assertEquals("0 B/总大小未知｜—", nativeDescription(registry.snapshot()))
             registry.update(id, WorkProgress("下载中", download = DownloadTransfer(512, null, 256)))
             assertEquals("512 B/总大小未知｜256 B/s", description(registry.snapshot()))
             registry.update(id, WorkProgress("解压中 · 任务 1/2"))
             assertEquals("解压中 · 任务 1/2", description(registry.snapshot()))
+            assertEquals("解压中 · 任务 1/2", nativeDescription(registry.snapshot()))
         } finally { delivery.close() }
     }
 
@@ -248,8 +269,12 @@ class NotificationSettingsTest {
                 assertTrue(first.close(removeNotification = true))
             }
             val closing = manager.activeNotifications.single { it.id == id }.notification
-            val parsed = org.json.JSONObject(requireNotNull(closing.extras.getString("miui.focus.param.custom")))
-            val island = parsed.getJSONObject("param_island")
+            val parsed = org.json.JSONObject(requireNotNull(closing.extras.getString("miui.focus.param")))
+            val param = parsed.getJSONObject("param_v2")
+            val island = param.getJSONObject("param_island")
+            assertEquals("检查文件", param.getJSONObject("coverInfo").getString("content"))
+            assertFalse(closing.extras.containsKey("miui.focus.rv"))
+            assertFalse(closing.extras.containsKey("miui.focus.param.custom"))
             assertTrue(island.getBoolean("dismissIsland"))
             assertTrue(island.getBoolean("needCloseAnimation"))
             assertTrue(closing.actions.isEmpty())
