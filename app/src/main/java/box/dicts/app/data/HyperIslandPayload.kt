@@ -7,6 +7,18 @@ import org.json.JSONObject
 internal object HyperIslandPayload {
     fun compactPercent(percent: Int): String = "$percent%"
 
+    /** Stable island metadata; variable task text belongs to the expanded RemoteViews body. */
+    fun buildCustom(snapshot: TaskNotification, expand: Boolean = false): String {
+        val param = JSONObject(build(snapshot, emptyList(), expand)).getJSONObject("param_v2")
+        param.remove("coverInfo")
+        param.remove("picInfo")
+        return param.toString()
+    }
+
+    fun dismissCustom(snapshot: TaskNotification): String = JSONObject(buildCustom(snapshot)).apply {
+        getJSONObject("param_island").put("dismissIsland", true).put("needCloseAnimation", true)
+    }.toString()
+
     private fun summaryTitle(snapshot: TaskNotification): String = snapshot.category.title
 
     fun dismissSystem(snapshot: TaskNotification, actionTitles: List<String>, description: String? = null): String =
@@ -41,7 +53,7 @@ internal object HyperIslandPayload {
             .put("showHighlightColor", false)
             .put("colorTitle", "#1B2430")
             .put("colorTitleDark", "#FFFFFF")
-        if (expandedDescription.isNotBlank()) {
+        if (confirmation && expandedDescription.isNotBlank()) {
             textInfo.put("content", expandedDescription)
                 .put("colorContent", "#536176")
                 .put("colorContentDark", "#C2CCDB")
