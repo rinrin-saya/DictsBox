@@ -253,8 +253,18 @@ class NotificationSettingsTest {
         val context = RuntimeEnvironment.getApplication()
         val delivery = HyperIslandDelivery(context, 19004)
         try {
+            val cancelIntent = android.app.PendingIntent.getActivity(context, 19005,
+                android.content.Intent(context, box.dicts.app.MainActivity::class.java).setAction("test.cancel"),
+                android.app.PendingIntent.FLAG_IMMUTABLE)
+            val pauseIntent = android.app.PendingIntent.getActivity(context, 19006,
+                android.content.Intent(context, box.dicts.app.MainActivity::class.java).setAction("test.pause"),
+                android.app.PendingIntent.FLAG_IMMUTABLE)
             val notification = android.app.Notification.Builder(context, TaskCategory.DOWNLOAD.channelId)
-                .setSmallIcon(context.applicationInfo.icon).build()
+                .setSmallIcon(context.applicationInfo.icon)
+                .setContentTitle("下载中")
+                .addAction(0, "取消", cancelIntent)
+                .addAction(0, "暂停", pauseIntent)
+                .build()
             val registry = BackgroundTaskRegistry()
             val id = registry.add("下载中", {}, null, {}, {}, null, TaskCategory.DOWNLOAD)
             val expandedDescription = HyperIslandDelivery::class.java
@@ -274,6 +284,13 @@ class NotificationSettingsTest {
                 assertNotNull(published.extras.getParcelable<android.widget.RemoteViews>("miui.focus.rvNight"))
                 val rendered = remote.apply(context, android.widget.FrameLayout(context))
                 val body = rendered.findViewById<android.widget.TextView>(R.id.island_description).text.toString()
+                assertEquals("下载中", rendered.findViewById<android.widget.TextView>(R.id.island_title).text.toString())
+                assertNotNull(rendered.findViewById<android.widget.ImageView>(R.id.island_logo).drawable)
+                assertEquals("取消", rendered.findViewById<android.widget.TextView>(R.id.island_action_first).text.toString())
+                assertEquals("暂停", rendered.findViewById<android.widget.TextView>(R.id.island_action_second).text.toString())
+                assertTrue(rendered.findViewById<android.widget.TextView>(R.id.island_action_first).hasOnClickListeners())
+                assertTrue(rendered.findViewById<android.widget.TextView>(R.id.island_action_second).hasOnClickListeners())
+                assertEquals(android.view.View.VISIBLE, rendered.findViewById<android.view.View>(R.id.island_buttons).visibility)
                 assertEquals(android.view.View.GONE, rendered.findViewById<android.view.View>(R.id.island_progress).visibility)
                 val native = org.json.JSONObject(requireNotNull(published.extras.getString("miui.focus.param")))
                     .getJSONObject("param_v2")
@@ -312,6 +329,29 @@ class NotificationSettingsTest {
             registry.update(id, WorkProgress("解压中 · 任务 1/2"))
             assertEquals("解压中 · 任务 1/2", description(registry.snapshot()))
             assertEquals("解压中 · 任务 1/2", nativeDescription(registry.snapshot()))
+        } finally { delivery.close() }
+    }
+
+    @Test fun expandedViewShowsSingleFullWidthAction() {
+        val context = RuntimeEnvironment.getApplication()
+        val delivery = HyperIslandDelivery(context, 19006)
+        try {
+            val cancelIntent = android.app.PendingIntent.getActivity(context, 19007,
+                android.content.Intent(context, box.dicts.app.MainActivity::class.java).setAction("test.cancel.single"),
+                android.app.PendingIntent.FLAG_IMMUTABLE)
+            val notification = android.app.Notification.Builder(context, TaskCategory.DOWNLOAD.channelId)
+                .setSmallIcon(context.applicationInfo.icon)
+                .addAction(0, "取消", cancelIntent)
+                .build()
+            val snapshot = TaskNotification("下载中", "正在下载", category = TaskCategory.DOWNLOAD)
+            val rendered = delivery.expandedView(snapshot, notification)
+                .apply(context, android.widget.FrameLayout(context))
+            assertEquals(android.view.View.VISIBLE, rendered.findViewById<android.view.View>(R.id.island_buttons).visibility)
+            val action = rendered.findViewById<android.widget.TextView>(R.id.island_action_single)
+            assertEquals("取消", action.text.toString())
+            assertTrue(action.hasOnClickListeners())
+            assertEquals(android.view.View.GONE, rendered.findViewById<android.view.View>(R.id.island_action_first).visibility)
+            assertEquals(android.view.View.GONE, rendered.findViewById<android.view.View>(R.id.island_action_second).visibility)
         } finally { delivery.close() }
     }
 

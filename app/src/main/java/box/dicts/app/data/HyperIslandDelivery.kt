@@ -125,13 +125,53 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
 
     internal fun expandedView(snapshot: TaskNotification, notification: Notification, dark: Boolean = false): RemoteViews =
         RemoteViews(context.packageName, R.layout.notification_island_expanded).apply {
-            // SystemUI owns the native card shell and actions; this view only renders changing task detail.
-            setTextColor(R.id.island_description, if (dark) Color.rgb(194, 204, 219) else Color.rgb(83, 97, 118))
+            val titleColor = if (dark) Color.WHITE else Color.rgb(27, 36, 48)
+            val descriptionColor = if (dark) Color.rgb(194, 204, 219) else Color.rgb(83, 97, 118)
+            val title = notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+                ?.takeIf { it.isNotBlank() } ?: snapshot.title
+            setImageViewIcon(R.id.island_logo, Icon.createWithResource(context, context.applicationInfo.icon))
+            setTextViewText(R.id.island_title, title)
+            setTextColor(R.id.island_title, titleColor)
+            setTextColor(R.id.island_description, descriptionColor)
             setTextViewText(R.id.island_description, expandedDescription(snapshot))
             setViewVisibility(R.id.island_progress, View.GONE)
+
+            val actions = notification.actions.orEmpty()
+                .filter { snapshot.category != TaskCategory.DICTIONARY || it.title.toString() == "取消" }
+                .filter { it.actionIntent != null }
+                .take(2)
+            when (actions.size) {
+                0 -> setViewVisibility(R.id.island_buttons, View.GONE)
+                1 -> {
+                    val action = actions[0]
+                    setTextViewText(R.id.island_action_single, action.title)
+                    setOnClickPendingIntent(R.id.island_action_single, action.actionIntent)
+                    setViewVisibility(R.id.island_action_single, View.VISIBLE)
+                    setViewVisibility(R.id.island_action_first, View.GONE)
+                    setViewVisibility(R.id.island_action_second, View.GONE)
+                    setViewVisibility(R.id.island_buttons, View.VISIBLE)
+                }
+                else -> {
+                    setViewVisibility(R.id.island_action_single, View.GONE)
+                    actions.forEachIndexed { index, action ->
+                        val viewId = if (index == 0) R.id.island_action_first else R.id.island_action_second
+                        val primary = index == 1
+                        val background = when {
+                            primary -> R.drawable.island_button_blue
+                            dark -> R.drawable.island_button_neutral
+                            else -> R.drawable.island_button_neutral_light
+                        }
+                        setTextViewText(viewId, action.title)
+                        setInt(viewId, "setBackgroundResource", background)
+                        setTextColor(viewId, if (primary || dark) Color.WHITE else Color.rgb(27, 36, 48))
+                        setOnClickPendingIntent(viewId, action.actionIntent)
+                        setViewVisibility(viewId, View.VISIBLE)
+                    }
+                    setViewVisibility(R.id.island_buttons, View.VISIBLE)
+                }
+            }
             notification.contentIntent?.let { setOnClickPendingIntent(R.id.island_root, it) }
         }
-
     private fun expandedDescription(snapshot: TaskNotification): String {
         val transfer = snapshot.progress?.download
         if (snapshot.category != TaskCategory.DOWNLOAD || transfer == null || snapshot.paused) {
