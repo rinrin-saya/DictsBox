@@ -275,6 +275,11 @@ class NotificationSettingsTest {
                 .getDeclaredMethod("enrich", frameType, java.lang.Boolean.TYPE).apply { isAccessible = true }
             fun description(snapshot: TaskNotification): String =
                 expandedDescription.invoke(delivery, snapshot) as String
+            val themeTextColors = context.obtainStyledAttributes(intArrayOf(
+                android.R.attr.textColorPrimary, android.R.attr.textColorSecondary))
+            val primaryTextColor = themeTextColors.getColor(0, android.graphics.Color.BLACK)
+            val secondaryTextColor = themeTextColors.getColor(1, android.graphics.Color.BLACK)
+            themeTextColors.recycle()
             fun nativeDescription(snapshot: TaskNotification): String {
                 val frame = frameConstructor.newInstance(snapshot, notification)
                 val published = enrich.invoke(delivery, frame, false) as android.app.Notification
@@ -286,11 +291,15 @@ class NotificationSettingsTest {
                 val body = rendered.findViewById<android.widget.TextView>(R.id.island_description).text.toString()
                 val title = rendered.findViewById<android.widget.TextView>(R.id.island_title)
                 assertEquals("下载中", title.text.toString())
-                assertEquals(android.graphics.Color.WHITE, title.currentTextColor)
+                assertEquals(primaryTextColor, title.currentTextColor)
+                assertEquals(secondaryTextColor,
+                    rendered.findViewById<android.widget.TextView>(R.id.island_description).currentTextColor)
                 val night = requireNotNull(published.extras.getParcelable<android.widget.RemoteViews>("miui.focus.rvNight"))
                     .apply(context, android.widget.FrameLayout(context))
-                assertEquals(android.graphics.Color.WHITE,
+                assertEquals(primaryTextColor,
                     night.findViewById<android.widget.TextView>(R.id.island_title).currentTextColor)
+                assertEquals(secondaryTextColor,
+                    night.findViewById<android.widget.TextView>(R.id.island_description).currentTextColor)
                 assertNotNull(rendered.findViewById<android.widget.ImageView>(R.id.island_logo).drawable)
                 assertEquals("取消", rendered.findViewById<android.widget.TextView>(R.id.island_action_first).text.toString())
                 assertEquals("暂停", rendered.findViewById<android.widget.TextView>(R.id.island_action_second).text.toString())

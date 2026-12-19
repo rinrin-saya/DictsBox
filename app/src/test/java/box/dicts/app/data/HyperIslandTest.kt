@@ -175,7 +175,12 @@ class HyperIslandTest {
                 .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
             assertEquals(TaskCategory.DOWNLOAD.title, left.getString("title"))
             assertFalse(left.has("content"))
-            assertEquals(expectedDescription, param.getJSONObject("coverInfo").getString("content"))
+            val cover = param.getJSONObject("coverInfo")
+            assertEquals(expectedDescription, cover.getString("content"))
+            assertFalse(cover.has("colorTitle"))
+            assertFalse(cover.has("colorTitleDark"))
+            assertFalse(cover.has("colorContent"))
+            assertFalse(cover.has("colorContentDark"))
             assertEquals("#1B2430", left.getString("colorTitle"))
             assertEquals("#FFFFFF", left.getString("colorTitleDark"))
         }

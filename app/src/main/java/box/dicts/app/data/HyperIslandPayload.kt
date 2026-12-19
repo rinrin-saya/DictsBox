@@ -102,16 +102,11 @@ internal object HyperIslandPayload {
                 }
                 actions.put(action)
             }
+        // Leave expanded text colors unset so HyperOS applies its current template theme.
         val cover = JSONObject()
             .put("picCover", "miui.focus.pic_logo")
             .put("title", summaryTitle(snapshot))
-            .put("colorTitle", "#1B2430")
-            .put("colorTitleDark", "#FFFFFF")
-        if (expandedDescription.isNotBlank()) {
-            cover.put("content", expandedDescription)
-                .put("colorContent", "#536176")
-                .put("colorContentDark", "#C2CCDB")
-        }
+        if (expandedDescription.isNotBlank()) cover.put("content", expandedDescription)
         val param = JSONObject()
             .put("protocol", 3)
             .put("business", "dictsbox_" + snapshot.category.channelId)
