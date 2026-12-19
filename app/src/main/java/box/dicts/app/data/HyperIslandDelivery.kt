@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.graphics.drawable.Icon
 import android.os.Bundle
+import box.dicts.app.R
 import android.os.Handler
 import android.os.Looper
 import kotlinx.coroutines.CoroutineScope
@@ -85,32 +86,58 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         islandPublished = island
     }
     private fun enrich(frame: Frame, expand: Boolean = false): Notification {
-        val notification = NotificationAppearance.apply(context, frame.snapshot, frame.notification).clone()
-        val resources = Bundle()
-        notification.actions.orEmpty().forEachIndexed { index, action ->
-            resources.putParcelable("miui.focus.action_$index", action)
-        }
-        notification.extras.putBundle("miui.focus.actions", resources)
-        notification.extras.putBundle("miui.focus.pics", Bundle().apply {
-            putParcelable("miui.focus.pic_logo", Icon.createWithResource(context, context.applicationInfo.icon))
-        })
-        notification.extras.remove("miui.focus.rv.island.expand")
-        notification.extras.remove("miui.focus.rv")
-        notification.extras.remove("miui.focus.rvNight")
-        notification.extras.remove("miui.focus.param.custom")
+        val snapshot = frame.snapshot
+        val notification = NotificationAppearance.apply(context, snapshot, frame.notification).clone()
+        val extras = notification.extras
+        extras.remove("miui.focus.rv.island.expand")
+        extras.remove("miui.focus.rv")
+        extras.remove("miui.focus.rvNight")
+        extras.remove("miui.focus.param.custom")
+
         val actionTitles = notification.actions.orEmpty().map { it.title.toString() }
-        val nativeSnapshot = frame.snapshot.copy(text = expandedDescription(frame.snapshot))
-        notification.extras.putString("miui.focus.param", HyperIslandPayload.build(nativeSnapshot, actionTitles, expand))
-        notification.extras.putBoolean("miui.island.updateNoFloat", !expand)
+        val actions = Bundle()
+        notification.actions.orEmpty().forEachIndexed { index, action ->
+            actions.putParcelable("miui.focus.action_$index", action)
+        }
+        extras.putBundle("miui.focus.actions", actions)
+
+        val logo = Icon.createWithResource(context, context.applicationInfo.icon)
+        val badge = Icon.createWithResource(context, R.drawable.ic_island_badge_transparent)
+        extras.putBundle("miui.focus.pics", Bundle().apply {
+            putParcelable("miui.focus.pic_logo", logo)
+            putParcelable("miui.focus.pic_logo_dark", logo)
+            putParcelable("miui.focus.pic_dictsbox_badge", badge)
+        })
+        extras.putString("miui.focus.param", HyperIslandPayload.build(
+            snapshot, actionTitles, expand, description = expandedDescription(snapshot),
+            title = expandedTitle(snapshot, notification)))
+
+        extras.putBoolean("miui.island.updateNoFloat", !expand)
         return notification
     }
+
+    private fun expandedTitle(snapshot: TaskNotification, notification: Notification): String =
+        notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+            ?.takeIf { it.isNotBlank() } ?: snapshot.title
+
     private fun expandedDescription(snapshot: TaskNotification): String {
+        if (snapshot.category == TaskCategory.DICTIONARY && !snapshot.paused) {
+            val progress = snapshot.progress ?: return snapshot.text
+            val percent = progress.percent?.coerceIn(0, 100) ?: return snapshot.text
+            // reportFile supplies the phase followed by the file/queue description.
+            val details = progress.stage.substringAfter(" · ", "")
+            return listOf(HyperIslandPayload.compactPercent(percent), details)
+                .filter { it.isNotBlank() }.joinToString(" · ")
+        }
         val transfer = snapshot.progress?.download
-        if (snapshot.category != TaskCategory.DOWNLOAD || transfer == null || snapshot.paused) return snapshot.text
-        val percent = snapshot.progress?.percent?.coerceIn(0, 100)?.let { "$it% · " }.orEmpty()
+        if (snapshot.category != TaskCategory.DOWNLOAD || transfer == null || snapshot.paused) {
+            return snapshot.text
+        }
         val total = transfer.totalBytes?.let(::islandSize) ?: "总大小未知"
-        val speed = transfer.bytesPerSecond?.let { islandSize(it) + "/s" } ?: "—"
-        return percent + islandSize(transfer.downloadedBytes) + "/" + total + "｜" + speed
+        val speed = transfer.bytesPerSecond?.let { "${islandSize(it)}/s" } ?: "—"
+        val percent = snapshot.progress?.percent?.coerceIn(0, 100)?.let(HyperIslandPayload::compactPercent)
+        val transferText = "${islandSize(transfer.downloadedBytes)}/$total｜$speed"
+        return listOfNotNull(percent, transferText).joinToString(" · ")
     }
 
     private fun islandSize(bytes: Long): String {
@@ -119,7 +146,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
         var unit = 0
         while (value >= 1024 && unit < units.lastIndex) { value /= 1024; unit++ }
         val number = String.format(java.util.Locale.ROOT, "%.2f", value).trimEnd('0').trimEnd('.')
-        return number + " " + units[unit]
+        return "$number ${units[unit]}"
     }
 
     private suspend fun deliver(frame: Frame) {
@@ -181,16 +208,19 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             if (!removeNotification) false else synchronized(removalOwners) {
                 if (removalOwners[notificationId] !== ownership) false else {
                     val dismiss = if (islandPublished && frame != null) runCatching {
-                        val nativeSnapshot = frame.snapshot.copy(text = expandedDescription(frame.snapshot))
-                        enrich(frame).apply {
+                        val active = runCatching {
+                            manager.activeNotifications.firstOrNull { it.id == notificationId }?.notification
+                        }.getOrNull()
+                        (active ?: frame.notification).clone().apply {
                             val actionTitles = actions.orEmpty().map { it.title.toString() }
                             actions = emptyArray()
                             extras.remove("miui.focus.rv.island.expand")
                             extras.remove("miui.focus.rv")
                             extras.remove("miui.focus.rvNight")
+                            extras.putString("miui.focus.param", HyperIslandPayload.dismissSystem(
+                                frame.snapshot, actionTitles, expandedDescription(frame.snapshot),
+                                title = expandedTitle(frame.snapshot, this)))
                             extras.remove("miui.focus.param.custom")
-                            extras.putString("miui.focus.param",
-                                HyperIslandPayload.dismissSystem(nativeSnapshot, actionTitles))
                             extras.remove("miui.focus.actions")
                         }
                     }.getOrNull() else null
