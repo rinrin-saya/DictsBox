@@ -1,6 +1,2 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <color name="island_expanded_background">#FF151A22</color>
-    <color name="island_expanded_title">#FFFFFFFF</color>
-    <color name="island_expanded_content">#FFC2CCDB</color>
-</resources>
+<resources />

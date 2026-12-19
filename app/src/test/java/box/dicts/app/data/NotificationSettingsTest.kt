@@ -114,8 +114,9 @@ class NotificationSettingsTest {
             val param = org.json.JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "暂停")))
                 .getJSONObject("param_v2")
             assertEquals("已暂停", param.getString("ticker"))
-            assertEquals(snapshot.text, param.getJSONObject("coverInfo").getString("content"))
-            val buttons = if (param.has("textButton")) param.getJSONArray("textButton") else org.json.JSONArray()
+            assertEquals(snapshot.title, param.getJSONObject("chatInfo").getString("title"))
+            assertEquals(snapshot.text, param.getJSONObject("chatInfo").getString("content"))
+            val buttons = if (param.has("actions")) param.getJSONArray("actions") else org.json.JSONArray()
             assertEquals(if (category == TaskCategory.DICTIONARY) 1 else 2, buttons.length())
             assertEquals("取消", buttons.getJSONObject(0).getString("actionTitle"))
             val area = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
@@ -152,7 +153,7 @@ class NotificationSettingsTest {
         val area = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
         assertFalse(area.has("progressTextInfo"))
         assertEquals(summary, area.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getString("content"))
-        assertEquals(summary, param.getJSONObject("coverInfo").getString("content"))
+        assertEquals(summary, param.getJSONObject("chatInfo").getString("content"))
     }
 
     @Test fun uploadConfirmationRequestsExpansionOnlyOnItsFirstSuccessfulPublication() {
@@ -177,20 +178,14 @@ class NotificationSettingsTest {
                     publish.invoke(delivery, last.get(delivery), island, HyperIslandSettings.get(context).mode.value)
                     val sent = manager.activeNotifications.single { it.id == id }.notification
                     if (!island) return sent.extras.containsKey("miui.focus.param")
-                    val native = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
-                    if (native) {
-                        assertFalse(sent.extras.containsKey("miui.focus.rv"))
-                        assertFalse(sent.extras.containsKey("miui.focus.rv.island.expand"))
-                        assertFalse(sent.extras.containsKey("miui.focus.rvNight"))
-                        assertFalse(sent.extras.containsKey("miui.focus.param.custom"))
-                    } else {
-                        assertNotNull(sent.extras.getParcelable<android.widget.RemoteViews>("miui.focus.rv"))
-                        assertNotNull(sent.extras.getParcelable<android.widget.RemoteViews>("miui.focus.rv.island.expand"))
-                        assertNotNull(sent.extras.getParcelable<android.widget.RemoteViews>("miui.focus.rvNight"))
-                        assertNotNull(sent.extras.getString("miui.focus.param.custom"))
-                    }
+                    assertFalse(sent.extras.containsKey("miui.focus.rv"))
+                    assertFalse(sent.extras.containsKey("miui.focus.rv.island.expand"))
+                    assertFalse(sent.extras.containsKey("miui.focus.rvNight"))
+                    assertFalse(sent.extras.containsKey("miui.focus.param.custom"))
                     val param = org.json.JSONObject(requireNotNull(sent.extras.getString("miui.focus.param")))
                         .getJSONObject("param_v2")
+                    assertEquals(snapshot.title, param.getJSONObject("chatInfo").getString("title"))
+                    assertEquals(snapshot.text.take(100), param.getJSONObject("chatInfo").getString("content"))
                     val expand = param.getBoolean("enableFloat")
                     assertEquals(expand, param.getBoolean("islandFirstFloat"))
                     assertEquals(!expand, sent.extras.getBoolean("miui.island.updateNoFloat"))
@@ -230,26 +225,21 @@ class NotificationSettingsTest {
                 as android.app.Notification
             val native = org.json.JSONObject(requireNotNull(published.extras.getString("miui.focus.param")))
                 .getJSONObject("param_v2")
-            val button = native.getJSONArray("textButton").getJSONObject(0)
-            assertEquals("取消", button.getString("actionTitle"))
+            val action = native.getJSONArray("actions").getJSONObject(0)
+            assertEquals("取消", action.getString("actionTitle"))
             assertTrue(published.extras.getBundle("miui.focus.actions")?.containsKey("miui.focus.action_0") == true)
-            val islandText = native.getJSONObject("param_island").getJSONObject("bigIslandArea")
-                .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
-            assertFalse(islandText.has("content"))
-            val remote = requireNotNull(published.extras.getParcelable<android.widget.RemoteViews>(
-                "miui.focus.rv.island.expand"))
-            assertNotNull(published.extras.getParcelable<android.widget.RemoteViews>("miui.focus.rvNight"))
-            val rendered = remote.apply(context, android.widget.FrameLayout(context))
-            assertEquals(text, rendered.findViewById<android.widget.TextView>(R.id.island_description).text.toString())
-            assertEquals(android.view.View.GONE, rendered.findViewById<android.view.View>(R.id.island_progress).visibility)
-            val custom = org.json.JSONObject(requireNotNull(published.extras.getString("miui.focus.param.custom")))
-            assertFalse(custom.has("coverInfo"))
-            assertFalse(custom.getJSONObject("param_island").getJSONObject("bigIslandArea")
-                .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").has("content"))
+            val chatInfo = native.getJSONObject("chatInfo")
+            assertEquals(snapshot.title, chatInfo.getString("title"))
+            assertEquals(text, chatInfo.getString("content"))
+            assertFalse(native.has("coverInfo"))
+            assertFalse(published.extras.containsKey("miui.focus.rv"))
+            assertFalse(published.extras.containsKey("miui.focus.rv.island.expand"))
+            assertFalse(published.extras.containsKey("miui.focus.rvNight"))
+            assertFalse(published.extras.containsKey("miui.focus.param.custom"))
         } finally { delivery.close() }
     }
 
-    @Test fun expandedDownloadShowsSizesAndRateWhileOrdinaryTextKeepsTheStage() {
+    @Test fun expandedDownloadUsesNativeChatInfoForDynamicTransferText() {
         val context = RuntimeEnvironment.getApplication()
         val delivery = HyperIslandDelivery(context, 19004)
         try {
@@ -275,50 +265,35 @@ class NotificationSettingsTest {
                 .getDeclaredMethod("enrich", frameType, java.lang.Boolean.TYPE).apply { isAccessible = true }
             fun description(snapshot: TaskNotification): String =
                 expandedDescription.invoke(delivery, snapshot) as String
-            val themeTextColors = context.obtainStyledAttributes(intArrayOf(
-                android.R.attr.textColorPrimary, android.R.attr.textColorSecondary))
-            val primaryTextColor = themeTextColors.getColor(0, android.graphics.Color.BLACK)
-            val secondaryTextColor = themeTextColors.getColor(1, android.graphics.Color.BLACK)
-            themeTextColors.recycle()
             fun nativeDescription(snapshot: TaskNotification): String {
                 val frame = frameConstructor.newInstance(snapshot, notification)
                 val published = enrich.invoke(delivery, frame, false) as android.app.Notification
-                val remote = requireNotNull(published.extras.getParcelable<android.widget.RemoteViews>(
-                    "miui.focus.rv.island.expand"))
-                assertNotNull(published.extras.getParcelable<android.widget.RemoteViews>("miui.focus.rv"))
-                assertNotNull(published.extras.getParcelable<android.widget.RemoteViews>("miui.focus.rvNight"))
-                val rendered = remote.apply(context, android.widget.FrameLayout(context))
-                val body = rendered.findViewById<android.widget.TextView>(R.id.island_description).text.toString()
-                val title = rendered.findViewById<android.widget.TextView>(R.id.island_title)
-                assertEquals("下载中", title.text.toString())
-                assertEquals(primaryTextColor, title.currentTextColor)
-                assertEquals(secondaryTextColor,
-                    rendered.findViewById<android.widget.TextView>(R.id.island_description).currentTextColor)
-                val night = requireNotNull(published.extras.getParcelable<android.widget.RemoteViews>("miui.focus.rvNight"))
-                    .apply(context, android.widget.FrameLayout(context))
-                assertEquals(primaryTextColor,
-                    night.findViewById<android.widget.TextView>(R.id.island_title).currentTextColor)
-                assertEquals(secondaryTextColor,
-                    night.findViewById<android.widget.TextView>(R.id.island_description).currentTextColor)
-                assertNotNull(rendered.findViewById<android.widget.ImageView>(R.id.island_logo).drawable)
-                assertEquals("取消", rendered.findViewById<android.widget.TextView>(R.id.island_action_first).text.toString())
-                assertEquals("暂停", rendered.findViewById<android.widget.TextView>(R.id.island_action_second).text.toString())
-                assertTrue(rendered.findViewById<android.widget.TextView>(R.id.island_action_first).hasOnClickListeners())
-                assertTrue(rendered.findViewById<android.widget.TextView>(R.id.island_action_second).hasOnClickListeners())
-                assertEquals(android.view.View.VISIBLE, rendered.findViewById<android.view.View>(R.id.island_buttons).visibility)
-                assertEquals(android.view.View.GONE, rendered.findViewById<android.view.View>(R.id.island_progress).visibility)
-                val native = org.json.JSONObject(requireNotNull(published.extras.getString("miui.focus.param")))
+                val param = org.json.JSONObject(requireNotNull(published.extras.getString("miui.focus.param")))
                     .getJSONObject("param_v2")
-                val coverContent = native.getJSONObject("coverInfo").getString("content")
-                val islandText = native.getJSONObject("param_island").getJSONObject("bigIslandArea")
-                    .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
-                assertFalse(islandText.has("content"))
-                assertEquals(coverContent, body)
-                val custom = org.json.JSONObject(requireNotNull(published.extras.getString("miui.focus.param.custom")))
-                assertFalse(custom.has("coverInfo"))
-                assertFalse(custom.getJSONObject("param_island").getJSONObject("bigIslandArea")
-                    .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").has("content"))
-                return body
+                val chatInfo = param.getJSONObject("chatInfo")
+                assertEquals("下载中", chatInfo.getString("title"))
+                assertEquals(description(snapshot).take(100), chatInfo.getString("content"))
+                assertEquals("miui.focus.pic_logo", chatInfo.getString("picProfile"))
+                assertEquals("miui.focus.pic_logo_dark", chatInfo.getString("picProfileDark"))
+                assertEquals("miui.focus.pic_dictsbox_badge", chatInfo.getString("appIconPkg"))
+                assertEquals(chatInfo.getString("appIconPkg"), chatInfo.getString("appiconPkg"))
+                assertFalse(param.has("coverInfo"))
+                val actions = param.getJSONArray("actions")
+                assertEquals("取消", actions.getJSONObject(0).getString("actionTitle"))
+                assertEquals("暂停", actions.getJSONObject(1).getString("actionTitle"))
+                assertEquals("#3482FF", actions.getJSONObject(1).getString("actionBgColorString"))
+                val pictures = published.extras.getBundle("miui.focus.pics")
+                assertNotNull(pictures?.getParcelable<android.graphics.drawable.Icon>("miui.focus.pic_logo"))
+                assertNotNull(pictures?.getParcelable<android.graphics.drawable.Icon>("miui.focus.pic_logo_dark"))
+                assertNotNull(pictures?.getParcelable<android.graphics.drawable.Icon>("miui.focus.pic_dictsbox_badge"))
+                val actionBundle = published.extras.getBundle("miui.focus.actions")
+                assertNotNull(actionBundle?.getParcelable<android.app.Notification.Action>("miui.focus.action_0"))
+                assertNotNull(actionBundle?.getParcelable<android.app.Notification.Action>("miui.focus.action_1"))
+                assertFalse(published.extras.containsKey("miui.focus.rv.island.expand"))
+                assertFalse(published.extras.containsKey("miui.focus.rv"))
+                assertFalse(published.extras.containsKey("miui.focus.rvNight"))
+                assertFalse(published.extras.containsKey("miui.focus.param.custom"))
+                return chatInfo.getString("content")
             }
             val transfer = DownloadTransfer(1_572_864, 4_194_304, 524_288)
             val progress = WorkProgress("下载中 · 任务 1/2", 37, download = transfer)
@@ -341,32 +316,10 @@ class NotificationSettingsTest {
             assertEquals("0 B/总大小未知｜—", nativeDescription(registry.snapshot()))
             registry.update(id, WorkProgress("下载中", download = DownloadTransfer(512, null, 256)))
             assertEquals("512 B/总大小未知｜256 B/s", description(registry.snapshot()))
+            assertEquals("512 B/总大小未知｜256 B/s", nativeDescription(registry.snapshot()))
             registry.update(id, WorkProgress("解压中 · 任务 1/2"))
             assertEquals("解压中 · 任务 1/2", description(registry.snapshot()))
             assertEquals("解压中 · 任务 1/2", nativeDescription(registry.snapshot()))
-        } finally { delivery.close() }
-    }
-
-    @Test fun expandedViewShowsSingleFullWidthAction() {
-        val context = RuntimeEnvironment.getApplication()
-        val delivery = HyperIslandDelivery(context, 19006)
-        try {
-            val cancelIntent = android.app.PendingIntent.getActivity(context, 19007,
-                android.content.Intent(context, box.dicts.app.MainActivity::class.java).setAction("test.cancel.single"),
-                android.app.PendingIntent.FLAG_IMMUTABLE)
-            val notification = android.app.Notification.Builder(context, TaskCategory.DOWNLOAD.channelId)
-                .setSmallIcon(context.applicationInfo.icon)
-                .addAction(0, "取消", cancelIntent)
-                .build()
-            val snapshot = TaskNotification("下载中", "正在下载", category = TaskCategory.DOWNLOAD)
-            val rendered = delivery.expandedView(snapshot, notification)
-                .apply(context, android.widget.FrameLayout(context))
-            assertEquals(android.view.View.VISIBLE, rendered.findViewById<android.view.View>(R.id.island_buttons).visibility)
-            val action = rendered.findViewById<android.widget.TextView>(R.id.island_action_single)
-            assertEquals("取消", action.text.toString())
-            assertTrue(action.hasOnClickListeners())
-            assertEquals(android.view.View.GONE, rendered.findViewById<android.view.View>(R.id.island_action_first).visibility)
-            assertEquals(android.view.View.GONE, rendered.findViewById<android.view.View>(R.id.island_action_second).visibility)
         } finally { delivery.close() }
     }
 
@@ -392,15 +345,17 @@ class NotificationSettingsTest {
             val parsed = org.json.JSONObject(requireNotNull(closing.extras.getString("miui.focus.param")))
             val param = parsed.getJSONObject("param_v2")
             val island = param.getJSONObject("param_island")
-            assertEquals("检查文件", param.getJSONObject("coverInfo").getString("content"))
+            assertEquals("检查文件", param.getJSONObject("chatInfo").getString("content"))
+            assertEquals("上传", param.getJSONObject("chatInfo").getString("title"))
+            assertFalse(param.has("coverInfo"))
+            assertFalse(param.has("actions"))
+            assertFalse(param.has("textButton"))
             assertFalse(island.getJSONObject("bigIslandArea").getJSONObject("imageTextInfoLeft")
                 .getJSONObject("textInfo").has("content"))
             assertFalse(closing.extras.containsKey("miui.focus.rv"))
             assertFalse(closing.extras.containsKey("miui.focus.rv.island.expand"))
-            val customDismiss = org.json.JSONObject(requireNotNull(closing.extras.getString("miui.focus.param.custom")))
-                .getJSONObject("param_island")
-            assertTrue(customDismiss.getBoolean("dismissIsland"))
-            assertTrue(customDismiss.getBoolean("needCloseAnimation"))
+            assertFalse(closing.extras.containsKey("miui.focus.rvNight"))
+            assertFalse(closing.extras.containsKey("miui.focus.param.custom"))
             assertTrue(island.getBoolean("dismissIsland"))
             assertTrue(island.getBoolean("needCloseAnimation"))
             assertTrue(closing.actions.isEmpty())

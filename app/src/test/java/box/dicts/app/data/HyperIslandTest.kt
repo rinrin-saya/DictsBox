@@ -20,14 +20,17 @@ class HyperIslandTest {
         val ring = big.getJSONObject("progressTextInfo")
         assertEquals(65, ring.getJSONObject("progressInfo").getInt("progress"))
         assertEquals("65%", ring.getJSONObject("textInfo").getString("title"))
-        val expanded = param.getJSONObject("coverInfo")
-        assertEquals("miui.focus.pic_logo", expanded.getString("picCover"))
-        assertFalse(param.has("chatInfo"))
-        assertEquals(TaskCategory.UPLOAD.title, expanded.getString("title"))
+        val expanded = param.getJSONObject("chatInfo")
+        assertEquals("miui.focus.pic_logo", expanded.getString("picProfile"))
+        assertEquals("miui.focus.pic_logo_dark", expanded.getString("picProfileDark"))
+        assertEquals("miui.focus.pic_dictsbox_badge", expanded.getString("appIconPkg"))
+        assertEquals("miui.focus.pic_dictsbox_badge", expanded.getString("appiconPkg"))
+        assertEquals("上传中", expanded.getString("title"))
         assertEquals("上传文件", expanded.getString("content"))
+        assertFalse(param.has("coverInfo"))
         assertFalse(param.getBoolean("showSmallIcon"))
-        assertFalse(param.has("actions"))
-        val actions = param.getJSONArray("textButton")
+        assertFalse(param.has("textButton"))
+        val actions = param.getJSONArray("actions")
         assertEquals(2, actions.length())
         assertEquals("取消", actions.getJSONObject(0).getString("actionTitle"))
         assertEquals("继续", actions.getJSONObject(1).getString("actionTitle"))
@@ -44,9 +47,12 @@ class HyperIslandTest {
         assertFalse(param.has("progressInfo"))
         assertFalse(param.has("picInfo"))
         assertFalse(param.getJSONObject("param_island").getJSONObject("bigIslandArea").has("picInfo"))
+        val chatInfo = param.getJSONObject("chatInfo")
+        assertEquals(snapshot.title, chatInfo.getString("title"))
+        assertEquals("测试", chatInfo.getString("content"))
+        assertFalse(param.has("coverInfo"))
         assertFalse(param.has("textButton"))
-        assertEquals(TaskCategory.DICTIONARY.title, param.getJSONObject("coverInfo").getString("title"))
-        assertEquals("测试", param.getJSONObject("coverInfo").getString("content"))
+        assertFalse(param.has("actions"))
         assertFalse(param.getJSONObject("param_island").getJSONObject("bigIslandArea")
             .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").has("content"))
         assertEquals("处理中", param.getString("ticker"))
@@ -56,7 +62,7 @@ class HyperIslandTest {
         val snapshot = TaskNotification("词库处理", "处理第 1 个文件", WorkProgress("处理", 15))
         val param = JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "暂停")))
             .getJSONObject("param_v2")
-        val buttons = param.getJSONArray("textButton")
+        val buttons = param.getJSONArray("actions")
         assertEquals(1, buttons.length())
         assertEquals("取消", buttons.getJSONObject(0).getString("actionTitle"))
         assertEquals("miui.focus.action_0", buttons.getJSONObject(0).getString("action"))
@@ -68,26 +74,31 @@ class HyperIslandTest {
         assertFalse(leftText.getBoolean("narrowFont"))
     }
 
-    @Test fun customPayloadKeepsVariableTaskTextOutOfTheIslandArea() {
+    @Test fun nativeChatInfoCarriesExpandedTextAndDismissalRemovesActions() {
         val snapshot = TaskNotification("词库处理", "阶段二 · 第 2 个文件 · 42%",
             WorkProgress("阶段二", 42), category = TaskCategory.DICTIONARY)
-        val custom = JSONObject(HyperIslandPayload.buildCustom(snapshot, expand = true))
-        assertTrue(custom.getBoolean("enableFloat"))
-        assertFalse(custom.has("coverInfo"))
-        assertFalse(custom.has("textButton"))
-        val islandText = custom.getJSONObject("param_island").getJSONObject("bigIslandArea")
-            .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
-        assertEquals(TaskCategory.DICTIONARY.title, islandText.getString("title"))
-        assertFalse(islandText.has("content"))
-        val dismissed = JSONObject(HyperIslandPayload.dismissCustom(snapshot)).getJSONObject("param_island")
-        assertTrue(dismissed.getBoolean("dismissIsland"))
-        assertTrue(dismissed.getBoolean("needCloseAnimation"))
+        val param = JSONObject(HyperIslandPayload.build(snapshot, listOf("取消", "暂停"), expand = true))
+            .getJSONObject("param_v2")
+        assertTrue(param.getBoolean("enableFloat"))
+        val chatInfo = param.getJSONObject("chatInfo")
+        assertEquals(snapshot.title, chatInfo.getString("title"))
+        assertEquals(snapshot.text, chatInfo.getString("content"))
+        assertFalse(param.has("coverInfo"))
+        val actions = param.getJSONArray("actions")
+        assertEquals(1, actions.length())
+        assertEquals("取消", actions.getJSONObject(0).getString("actionTitle"))
+        val dismissed = JSONObject(HyperIslandPayload.dismissSystem(snapshot, listOf("取消")))
+            .getJSONObject("param_v2")
+        assertTrue(dismissed.getJSONObject("param_island").getBoolean("dismissIsland"))
+        assertTrue(dismissed.getJSONObject("param_island").getBoolean("needCloseAnimation"))
+        assertFalse(dismissed.has("actions"))
+        assertFalse(dismissed.has("textButton"))
     }
 
     @Test fun uploadOptionUsesItsOriginalNotificationAction() {
         val param = JSONObject(HyperIslandPayload.build(TaskNotification("上传", "", category = TaskCategory.UPLOAD), listOf("上传")))
             .getJSONObject("param_v2")
-        val button = param.getJSONArray("textButton").getJSONObject(0)
+        val button = param.getJSONArray("actions").getJSONObject(0)
         assertEquals("上传", button.getString("actionTitle"))
         assertEquals("miui.focus.action_0", button.getString("action"))
         assertEquals(3, button.getInt("actionIntentType"))
@@ -122,7 +133,7 @@ class HyperIslandTest {
         assertEquals("", ring.getJSONObject("textInfo").getString("title"))
         for (title in listOf("上传", "覆盖")) {
             val buttons = JSONObject(HyperIslandPayload.build(TaskNotification("确认上传", "", category = TaskCategory.UPLOAD),
-                listOf("取消", title))).getJSONObject("param_v2").getJSONArray("textButton")
+                listOf("取消", title))).getJSONObject("param_v2").getJSONArray("actions")
             assertEquals(title, buttons.getJSONObject(1).getString("actionTitle"))
             assertEquals("#3482FF", buttons.getJSONObject(1).getString("actionBgColorString"))
         }
@@ -152,35 +163,43 @@ class HyperIslandTest {
             assertEquals(expand, native.getBoolean("enableFloat"))
             assertEquals(expand, native.getBoolean("islandFirstFloat"))
             assertTrue(native.getBoolean("updatable"))
+            assertEquals("确认上传", native.getJSONObject("chatInfo").getString("title"))
+            assertEquals("等待确认上传", native.getJSONObject("chatInfo").getString("content"))
+            assertEquals(2, native.getJSONArray("textButton").length())
+            assertFalse(native.has("actions"))
         }
         val dismiss = JSONObject(HyperIslandPayload.dismissSystem(snapshot, listOf("取消", "上传"))).getJSONObject("param_v2")
         assertFalse(dismiss.getBoolean("enableFloat"))
         assertFalse(dismiss.getBoolean("islandFirstFloat"))
         assertTrue(dismiss.getJSONObject("param_island").getBoolean("dismissIsland"))
+        assertFalse(dismiss.has("actions"))
+        assertFalse(dismiss.has("textButton"))
     }
 
 
-    @Test fun summaryIslandKeepsStableShapeWhileExpandedCoverCarriesChangingText() {
+    @Test fun summaryIslandKeepsStableShapeWhileNativeChatInfoCarriesChangingText() {
         val first = JSONObject(HyperIslandPayload.build(
             TaskNotification("下载中 · 任务 1/2", "下载中 · 任务 1/2 · 12%", WorkProgress("下载中", 12), category = TaskCategory.DOWNLOAD),
             emptyList())).getJSONObject("param_v2")
         val second = JSONObject(HyperIslandPayload.build(
             TaskNotification("解压中 · 任务 1/2", "解压中 · 任务 1/2", WorkProgress("解压中", 12), category = TaskCategory.DOWNLOAD),
             emptyList())).getJSONObject("param_v2")
-        for ((param, expectedDescription) in listOf(
-            first to "下载中 · 任务 1/2 · 12%",
-            second to "解压中 · 任务 1/2",
+        for ((param, expectedTitle, expectedDescription) in listOf(
+            Triple(first, "下载中 · 任务 1/2", "下载中 · 任务 1/2 · 12%"),
+            Triple(second, "解压中 · 任务 1/2", "解压中 · 任务 1/2"),
         )) {
             val left = param.getJSONObject("param_island").getJSONObject("bigIslandArea")
                 .getJSONObject("imageTextInfoLeft").getJSONObject("textInfo")
             assertEquals(TaskCategory.DOWNLOAD.title, left.getString("title"))
             assertFalse(left.has("content"))
-            val cover = param.getJSONObject("coverInfo")
-            assertEquals(expectedDescription, cover.getString("content"))
-            assertFalse(cover.has("colorTitle"))
-            assertFalse(cover.has("colorTitleDark"))
-            assertFalse(cover.has("colorContent"))
-            assertFalse(cover.has("colorContentDark"))
+            val chatInfo = param.getJSONObject("chatInfo")
+            assertEquals(expectedTitle, chatInfo.getString("title"))
+            assertEquals(expectedDescription, chatInfo.getString("content"))
+            assertFalse(param.has("coverInfo"))
+            assertFalse(chatInfo.has("colorTitle"))
+            assertFalse(chatInfo.has("colorTitleDark"))
+            assertFalse(chatInfo.has("colorContent"))
+            assertFalse(chatInfo.has("colorContentDark"))
             assertEquals("#1B2430", left.getString("colorTitle"))
             assertEquals("#FFFFFF", left.getString("colorTitleDark"))
         }

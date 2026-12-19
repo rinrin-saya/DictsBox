@@ -7,23 +7,11 @@ import org.json.JSONObject
 internal object HyperIslandPayload {
     fun compactPercent(percent: Int): String = "$percent%"
 
-    /** Stable island metadata; variable task text belongs to the expanded RemoteViews body. */
-    fun buildCustom(snapshot: TaskNotification, expand: Boolean = false): String {
-        val param = JSONObject(build(snapshot, emptyList(), expand)).getJSONObject("param_v2")
-        param.remove("coverInfo")
-        param.remove("picInfo")
-        return param.toString()
-    }
-
-    fun dismissCustom(snapshot: TaskNotification): String = JSONObject(buildCustom(snapshot)).apply {
-        getJSONObject("param_island").put("dismissIsland", true).put("needCloseAnimation", true)
-    }.toString()
-
-    private fun summaryTitle(snapshot: TaskNotification): String = snapshot.category.title
-
-    fun dismissSystem(snapshot: TaskNotification, actionTitles: List<String>, description: String? = null): String =
-        JSONObject(build(snapshot, actionTitles, description = description)).apply {
+    fun dismissSystem(
+        snapshot: TaskNotification, actionTitles: List<String>, description: String? = null, title: String? = null,
+    ): String = JSONObject(build(snapshot, actionTitles, description = description, title = title)).apply {
             getJSONObject("param_v2").apply {
+                remove("actions")
                 remove("textButton")
                 getJSONObject("param_island").put("dismissIsland", true).put("needCloseAnimation", true)
             }
@@ -34,6 +22,7 @@ internal object HyperIslandPayload {
         actionTitles: List<String>,
         expand: Boolean = false,
         description: String? = null,
+        title: String? = null,
     ): String {
         val percent = snapshot.progress?.percent?.coerceIn(0, 100)
         val confirmation = snapshot.category == TaskCategory.UPLOAD && snapshot.confirmationTitle != null
@@ -102,11 +91,14 @@ internal object HyperIslandPayload {
                 }
                 actions.put(action)
             }
-        // Leave expanded text colors unset so HyperOS applies its current template theme.
-        val cover = JSONObject()
-            .put("picCover", "miui.focus.pic_logo")
-            .put("title", summaryTitle(snapshot))
-        if (expandedDescription.isNotBlank()) cover.put("content", expandedDescription)
+        // HyperOS renders chatInfo with its native expanded card template.
+        val chatInfo = JSONObject()
+            .put("picProfile", "miui.focus.pic_logo")
+            .put("picProfileDark", "miui.focus.pic_logo_dark")
+            .put("appIconPkg", "miui.focus.pic_dictsbox_badge")
+            .put("appiconPkg", "miui.focus.pic_dictsbox_badge")
+            .put("title", title?.takeIf { it.isNotBlank() } ?: snapshot.title)
+            .put("content", expandedDescription)
         val param = JSONObject()
             .put("protocol", 3)
             .put("business", "dictsbox_" + snapshot.category.channelId)
@@ -116,9 +108,9 @@ internal object HyperIslandPayload {
             .put("islandFirstFloat", expand)
             .put("isShowNotification", true)
             .put("showSmallIcon", false)
-            .put("coverInfo", cover)
+            .put("chatInfo", chatInfo)
             .put("param_island", island)
-        if (actions.length() > 0) param.put("textButton", actions)
+        if (actions.length() > 0) param.put(if (confirmation) "textButton" else "actions", actions)
         return JSONObject().put("param_v2", param).toString()
     }
 }
