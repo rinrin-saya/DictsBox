@@ -148,7 +148,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             val showProgress = !confirmation && (percent != null || checking)
             setViewVisibility(R.id.island_progress, if (showProgress) View.VISIBLE else View.GONE)
             if (showProgress) {
-                val showPercent = snapshot.category == TaskCategory.DOWNLOAD && percent != null
+                val showPercent = percent != null
                 setImageViewIcon(R.id.island_progress, progressRing(percent ?: -1, showPercent = showPercent, dark = dark))
                 setContentDescription(R.id.island_progress, percent?.toString() ?: "检查中")
             }
