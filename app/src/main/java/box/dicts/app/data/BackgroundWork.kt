@@ -50,6 +50,7 @@ internal data class WorkProgress(
     val percent: Int? = null,
     val confirmationTitle: String? = null,
     val download: DownloadTransfer? = null,
+    val detail: String? = null,
 ) {
     companion object {
         fun upload(completed: Int, total: Int): WorkProgress = when {
