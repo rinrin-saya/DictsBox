@@ -125,7 +125,7 @@ internal class HyperIslandDelivery(context: Context, private val notificationId:
             val progress = snapshot.progress ?: return snapshot.text
             val percent = progress.percent?.coerceIn(0, 100) ?: return snapshot.text
             // reportFile supplies the phase followed by the file/queue description.
-            val details = progress.stage.substringAfter(" · ", "")
+            val details = progress.detail.orEmpty()
             return listOf(HyperIslandPayload.compactPercent(percent), details)
                 .filter { it.isNotBlank() }.joinToString(" · ")
         }

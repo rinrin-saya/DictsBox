@@ -1584,7 +1584,7 @@ class MainViewModel(
                 fun reportFile(stage: String, percent: Int? = null) {
                     // Engine callbacks may run off Main. Only read the published queue snapshot.
                     val remaining = (_state.value.queueFiles.size - 1).coerceAtLeast(0)
-                    report(WorkProgress("$stage · 第 $number 个文件 · 待处理 $remaining 个", percent))
+                    report(WorkProgress(stage, percent, detail = "第 $number 个文件 · 待处理 $remaining 个"))
                 }
                 reportFile("处理中", 0)
                 val stagedDurableFiles = mutableListOf<File>()
