@@ -18,16 +18,21 @@ fun interface BackgroundWork {
         onPause: (() -> Unit)?,
         onResume: (() -> Unit)?,
         secondaryAction: String?,
+        onConfirm: (() -> Unit)? = null,
     ): Closeable = begin(label, onStop)
 
     fun beginCategorized(
         category: TaskCategory, label: String, onStop: () -> Unit,
         onCancel: (() -> Unit)?, onPause: (() -> Unit)?, onResume: (() -> Unit)?, secondaryAction: String?,
-    ): Closeable = begin(label, onStop, onCancel, onPause, onResume, secondaryAction)
+        onConfirm: (() -> Unit)? = null,
+    ): Closeable = begin(label, onStop, onCancel, onPause, onResume, secondaryAction, onConfirm)
 
     fun beginUploadConfirmation(label: String, confirmTitle: String, onCancel: () -> Unit, onConfirm: () -> Unit,
         summary: String? = null): Closeable =
-        beginCategorized(TaskCategory.UPLOAD, label, onCancel, onCancel, null, onConfirm, null).also { lease ->
+        beginCategorized(
+            category = TaskCategory.UPLOAD, label = label, onStop = onCancel, onCancel = onCancel,
+            onPause = null, onResume = null, secondaryAction = null, onConfirm = onConfirm,
+        ).also { lease ->
             (lease as? ProgressLease)?.update(WorkProgress(summary ?: "等待确认上传", confirmationTitle = confirmTitle))
         }
 
@@ -126,6 +131,7 @@ internal class BackgroundTaskRegistry {
         val onResume: (() -> Unit)?,
         val secondaryAction: String?,
         val category: TaskCategory,
+        val onConfirm: (() -> Unit)?,
         var progress: WorkProgress? = null,
         var paused: Boolean = false,
         var cancelling: Boolean = false,
@@ -145,10 +151,11 @@ internal class BackgroundTaskRegistry {
         onResume: (() -> Unit)?,
         secondaryAction: String?,
         category: TaskCategory = TaskCategory.DICTIONARY,
+        onConfirm: (() -> Unit)? = null,
     ): Long {
         check(!stopping) { "后台任务正在停止，请稍后重试" }
         val id = ++sequence
-        entries[id] = Entry(label, onStop, onCancel, onPause, onResume, secondaryAction, category)
+        entries[id] = Entry(label, onStop, onCancel, onPause, onResume, secondaryAction, category, onConfirm)
         return id
     }
     @Synchronized fun remove(id: Long) {
@@ -156,6 +163,10 @@ internal class BackgroundTaskRegistry {
         if (entries.isEmpty()) stopping = false
     }
     @Synchronized fun labels(): List<String> = entries.values.map { it.label }
+
+    private fun progressText(progress: WorkProgress): String =
+        listOf(progress.stage, progress.detail, progress.percent?.let { "$it%" })
+            .filter { !it.isNullOrBlank() }.joinToString(" · ")
     @Synchronized fun update(id: Long, progress: WorkProgress): Boolean {
         val entry = entries[id] ?: return false
         if (stopping || entry.cancelling || entry.progress == progress) return false
@@ -175,7 +186,7 @@ internal class BackgroundTaskRegistry {
         val progress = entry.progress
         val title = if (progress != null) entry.label + if (eligible.size > 1) " · 另有 " + (eligible.size - 1) + " 项" else ""
             else entry.category.title
-        val text = if (progress != null) progress.stage + progress.percent?.let { " · $it%" }.orEmpty()
+        val text = if (progress != null) progressText(progress)
             else eligible.values.map { it.label }.distinct().joinToString(" · ").ifEmpty { "任务进行中" }
         return TaskNotification(
             title = title,
@@ -220,7 +231,7 @@ internal class BackgroundTaskRegistry {
             val entry = entries[id] ?: return
             if (stopping || entry.cancelling || entry.progress?.confirmationTitle == null) return
             entry.cancelling = true
-            entry.onResume
+            entry.onConfirm
         }
         callback?.invoke()
     }
