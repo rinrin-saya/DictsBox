@@ -56,15 +56,17 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
         onPause: (() -> Unit)?,
         onResume: (() -> Unit)?,
         secondaryAction: String?,
-    ): ProgressLease = beginCategorized(TaskCategory.DICTIONARY, label, onStop, onCancel, onPause, onResume, secondaryAction)
+        onConfirm: (() -> Unit)?,
+    ): ProgressLease = beginCategorized(TaskCategory.DICTIONARY, label, onStop, onCancel, onPause, onResume, secondaryAction, onConfirm)
 
     override fun beginCategorized(
         category: TaskCategory, label: String, onStop: () -> Unit,
         onCancel: (() -> Unit)?, onPause: (() -> Unit)?, onResume: (() -> Unit)?, secondaryAction: String?,
+        onConfirm: (() -> Unit)?,
     ): ProgressLease {
         check(Looper.myLooper() == Looper.getMainLooper()) { "后台任务必须从主线程启动" }
         val first = registry.labels().isEmpty()
-        val id = registry.add(label, onStop, onCancel, onPause, onResume, secondaryAction, category)
+        val id = registry.add(label, onStop, onCancel, onPause, onResume, secondaryAction, category, onConfirm)
         try {
             if (first) ContextCompat.startForegroundService(context, Intent(context, ForegroundTaskService::class.java))
             _running.value = true
@@ -100,7 +102,10 @@ internal class ForegroundTasks(private val context: Context) : BackgroundWork {
     }
     override fun beginUploadConfirmation(label: String, confirmTitle: String, onCancel: () -> Unit, onConfirm: () -> Unit,
         summary: String?): ProgressLease =
-        beginCategorized(TaskCategory.UPLOAD, label, onCancel, onCancel, null, onConfirm, null).also {
+        beginCategorized(
+            category = TaskCategory.UPLOAD, label = label, onStop = onCancel, onCancel = onCancel,
+            onPause = null, onResume = null, secondaryAction = null, onConfirm = onConfirm,
+        ).also {
             it.update(WorkProgress(summary ?: "等待确认上传", confirmationTitle = confirmTitle))
         }
 

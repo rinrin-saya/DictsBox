@@ -213,14 +213,15 @@ class NotificationSettingsTest {
                 android.content.Intent(context, ForegroundTaskService::class.java)
                     .setAction("box.dicts.app.TEST_ISLAND_CANCEL"),
                 android.app.PendingIntent.FLAG_IMMUTABLE)
-            val stage = "处理中 · 第 1 个文件 · 待处理 2 个"
-            val text = "$stage · 15%"
+            val stage = "处理中"
+            val detail = "第 1 个文件 · 待处理 2 个"
+            val text = "$stage · $detail · 15%"
             val notification = android.app.Notification.Builder(context, TaskCategory.DICTIONARY.channelId)
                 .setSmallIcon(context.applicationInfo.icon)
                 .setContentText(text)
                 .addAction(0, "取消", pending)
                 .build()
-            val snapshot = TaskNotification("词库处理", text, WorkProgress(stage, 15),
+            val snapshot = TaskNotification("词库处理", text, WorkProgress(stage, 15, detail = detail),
                 category = TaskCategory.DICTIONARY)
             val frameType = Class.forName(HyperIslandDelivery::class.java.name + Char(36) + "Frame")
             val frameConstructor = frameType.declaredConstructors.single().apply { isAccessible = true }
@@ -255,12 +256,14 @@ class NotificationSettingsTest {
             assertEquals("15% · 第 1 个文件 · 待处理 2 个", nativeContent(snapshot))
             for (percent in listOf(-1, 0, 42, 100, 200)) {
                 assertEquals("${percent.coerceIn(0, 100)}% · 第 1 个文件 · 待处理 2 个",
-                    nativeContent(snapshot.copy(text = "$stage · $percent%", progress = WorkProgress(stage, percent))))
+                    nativeContent(snapshot.copy(text = "$stage · $detail · $percent%", progress = WorkProgress(stage, percent, detail = detail))))
             }
-            val detailedStage = "处理中 · 阶段说明 50% · 剩余 2 项"
-            assertEquals("42% · 阶段说明 50% · 剩余 2 项", nativeContent(snapshot.copy(
-                text = "$detailedStage · 42%", progress = WorkProgress(detailedStage, 42))))
-            for (simpleStage in listOf("处理中", "处理中 · ")) {
+            val detailedStage = "处理中"
+            val detailedDetail = "阶段说明 50% · 剩余 2 项"
+            assertEquals("42% · $detailedDetail", nativeContent(snapshot.copy(
+                text = "$detailedStage · $detailedDetail · 42%",
+                progress = WorkProgress(detailedStage, 42, detail = detailedDetail))))
+            for (simpleStage in listOf("保存中", "汇总结果")) {
                 assertEquals("42%", nativeContent(snapshot.copy(
                     text = "$simpleStage · 42%", progress = WorkProgress(simpleStage, 42))))
             }

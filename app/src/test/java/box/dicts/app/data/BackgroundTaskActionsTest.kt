@@ -47,7 +47,10 @@ class BackgroundTaskActionsTest {
         val registry = BackgroundTaskRegistry()
         var confirmations = 0
         var cancellations = 0
-        val id = registry.add("确认上传", {}, { cancellations++ }, null, { confirmations++ }, null, TaskCategory.UPLOAD)
+        val id = registry.add(
+            label = "确认上传", onStop = {}, onCancel = { cancellations++ }, onPause = null, onResume = null,
+            secondaryAction = null, category = TaskCategory.UPLOAD, onConfirm = { confirmations++ },
+        )
         registry.update(id, WorkProgress("等待确认", confirmationTitle = "覆盖"))
         assertEquals("覆盖", registry.snapshot().confirmationTitle)
         registry.confirm(id); registry.confirm(id); registry.cancel(id)

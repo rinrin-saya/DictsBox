@@ -129,7 +129,8 @@ class SessionRecoveryAndroidTest {
         override fun begin(label: String, onStop: () -> Unit): Closeable =
             begin(label, onStop, null, null, null, null)
         override fun begin(label: String, onStop: () -> Unit, onCancel: (() -> Unit)?,
-            onPause: (() -> Unit)?, onResume: (() -> Unit)?, secondaryAction: String?): ProgressLease {
+            onPause: (() -> Unit)?, onResume: (() -> Unit)?, secondaryAction: String?,
+            onConfirm: (() -> Unit)?): ProgressLease {
             val id = registry.add(label, onStop, onCancel, onPause, onResume, secondaryAction)
             active.update { it + (id to label) }
             return object : ProgressLease {
